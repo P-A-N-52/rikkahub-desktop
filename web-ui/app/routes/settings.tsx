@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import i18n from "~/i18n";
 
 import { ArrowLeft, Bot, CheckCircle2, CopyPlus, Database, FileClock, Globe, Heart, KeyRound, Loader2, Mic, Search, Settings2, UserRound, Brain } from "lucide-react";
-import { Link } from "react-router";
+import { useNavigate } from "react-router";
 
 import { WindowControlsBar, windowDragRegionProps } from "~/components/window-controls";
 import { SidebarBrandRow } from "~/components/sidebar-brand";
@@ -73,6 +73,7 @@ export function meta() {
 
 export default function SettingsPage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const streamedSettings = useSettingsStore((state) => state.settings);
   const setStreamedSettings = useSettingsStore((state) => state.setSettings);
   const [settings, setSettings] = React.useState<Settings | null>(streamedSettings);
@@ -134,6 +135,17 @@ export default function SettingsPage() {
       .catch((error: Error) => toast.error(error.message));
   }, [section]);
 
+  // 返回 = 回退到进入设置前的页面(会话/首页原样返回);直接以 /settings 冷启动
+  // (无历史栈)时兜底回首页,避免 navigate(-1) 跳出应用。
+  const handleBack = React.useCallback(() => {
+    const idx = (window.history.state as { idx?: number } | null)?.idx;
+    if (typeof idx === "number" && idx > 0) {
+      navigate(-1);
+    } else {
+      navigate("/");
+    }
+  }, [navigate]);
+
   if (!settings) {
     return (
       <div className="flex h-svh flex-col overflow-hidden bg-background">
@@ -165,14 +177,17 @@ export default function SettingsPage() {
             问题7回访:品牌行(Logo+RikkaHub,SidebarBrandRow 三页同源)延续主界面设计,
             pt-1 使品牌行距顶 4px——与主界面(SidebarHeader p-2 + -mt-1)同一几何;
             下方动作行放返回键+分区标题(text-sm font-semibold,与旧版大标题同级,
-            勿降为小字)。两行都是拖拽区(放行选择器已覆盖 asChild Link 的 <a>)。 */}
+            勿降为小字)。两行都是拖拽区(放行选择器覆盖 button 等交互元素)。 */}
         <div className="border-b border-divider px-4 pb-3 pt-1">
           <SidebarBrandRow />
           <div className="mt-2 flex items-center gap-2" {...windowDragRegionProps()}>
-            <Button asChild size="icon-sm" variant="ghost">
-              <Link to="/" aria-label={t("settings:nav.back")}>
-                <ArrowLeft className="size-4" />
-              </Link>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              onClick={handleBack}
+              aria-label={t("settings:nav.back")}
+            >
+              <ArrowLeft className="size-4" />
             </Button>
             <div className="text-sm font-semibold">{t("settings:nav.subtitle")}</div>
           </div>
