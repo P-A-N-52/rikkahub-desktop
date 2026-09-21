@@ -5,22 +5,23 @@ The macOS port shares the existing Tauri shell, Bun backend, React UI and data f
 ## Prerequisites
 
 - macOS with Xcode Command Line Tools and the macOS SDK.
-- Bun **1.4.0**, Rust/Cargo and the `aarch64-apple-darwin` target.
+- Bun **1.4.2**, Rust/Cargo and the `aarch64-apple-darwin` target.
 - The repository's existing frontend/backend lockfiles and the Pi vendor baseline below.
 
 From a fresh repository, restore Pi once:
 
 ```bash
 git clone --filter=blob:none --no-checkout https://github.com/earendil-works/pi.git pi
-git -C pi checkout 5cd93f688aaab89dbb6dfa4aca535f21796ae185
+git -C pi checkout d981de1229ef899957bbe968bc8dcda02a21f477
 (cd pi && git apply ../pi-patches/*.patch && bun install)
-(cd pi/packages/ai && bun run generate-models)
+mkdir -p pi/packages/ai/src/providers/data
+cp pi-model-data/*.json pi-model-data/.manifest.json pi/packages/ai/src/providers/data/
 (cd pc-server && bun install --frozen-lockfile)
 (cd web-ui && bun install --frozen-lockfile)
 rustup target add aarch64-apple-darwin
 ```
 
-Pi is a required source dependency. Do not repeat patch application in an already initialized checkout or delete `pi/` as an optional reference directory. Model manifest generation downloads public model metadata; it does not require provider credentials.
+Pi is a required source dependency. Do not repeat patch application in an already initialized checkout or delete `pi/` as an optional reference directory. The model catalog under `pi/packages/ai/src/providers/data/` comes from the tracked `pi-model-data/` snapshot paired with the pinned Pi baseline; do not run `generate-models` (it rebuilds from models.dev's live state and can delete shards that no longer exist upstream).
 
 ## Desktop development
 

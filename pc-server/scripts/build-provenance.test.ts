@@ -72,35 +72,6 @@ describe("macOS build provenance and signing boundaries", () => {
   });
 });
 
-test("public model source recorder captures exact bytes and refuses credentials or unrelated hosts", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "rikkahub-model-recorder-"));
-  try {
-    const script = join(dir, "fixture.ts");
-    const recorder = join(import.meta.dir, "model-fetch-recorder.ts");
-    writeFileSync(script, `
-      let fetches = 0;
-      globalThis.fetch = async () => { fetches++; return new Response('{"models":["public-fixture"]}', {status:200}); };
-      await import(${JSON.stringify(recorder)});
-      const payload = await (await fetch("https://models.dev/api.json")).json();
-      let rejected = 0;
-      for (const [url, options] of [["https://example.com/private", {}], ["https://models.dev/api.json", {headers:{Authorization:"fixture"}}]]) {
-        try { await fetch(url, options); } catch { rejected++; }
-      }
-      console.log(JSON.stringify({fetches,rejected,payload}));
-    `);
-    const child = Bun.spawn([process.execPath, script], { env: { ...process.env, RIKKAHUB_MODEL_SOURCE_DIR: join(dir, "sources") }, stdout: "pipe", stderr: "pipe" });
-    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    expect(stderr).toBe("");
-    expect(code).toBe(0);
-    expect(JSON.parse(stdout)).toEqual({ fetches: 1, rejected: 2, payload: { models: ["public-fixture"] } });
-    const sources = JSON.parse(readFileSync(join(dir, "sources/sources.json"), "utf8"));
-    expect(sources).toHaveLength(1);
-    const source = sources[0];
-    expect(source.url).toBe("https://models.dev/api.json");
-    expect(sha256(readFileSync(join(dir, "sources", source.file)))).toBe(source.sha256);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
 for (const failure of ["copy", "rename", "none"] as const) {
   test(`model restore ${failure === "none" ? "atomically replaces the catalog" : `preserves original bytes on ${failure} failure`}`, () => temporary((dir) => {
     const root = join(dir, "src");

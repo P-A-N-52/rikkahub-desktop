@@ -69,15 +69,15 @@ export function runModelCatalog(action: string) {
     // Never overwrite an earlier capture silently; a build should retain its exact catalog.
     if (existsSync(output)) throw new Error(`Model snapshot already exists: ${output}`);
     mkdirSync(output, { recursive: true });
-    const sourcesDir = join(output, "sources");
-    const child = Bun.spawnSync([process.execPath, "--preload", join(import.meta.dir, "model-fetch-recorder.ts"),
-      "scripts/generate-models.ts", "--strict"], {
-      cwd: join(repositoryDir, "pi/packages/ai"), env: { ...process.env, RIKKAHUB_MODEL_SOURCE_DIR: sourcesDir },
-      stdout: "inherit", stderr: "inherit",
-    });
-    if (child.exitCode !== 0) throw new Error("Pi model generation failed; source receipts retained for diagnosis");
-    const sources = JSON.parse(readFileSync(join(sourcesDir, "sources.json"), "utf8")) as { status: number }[];
-    if (!sources.length || sources.some((source) => source.status !== 200)) throw new Error("Incomplete public source receipts");
+    // v0.85.1 起 models.generated.ts 与 *.models.ts 分片由 pi 仓库直接跟踪,providers/data
+    // 由主仓库 pi-model-data/ 快照提供(restore-pi 已就位)。generate 不再运行
+    // generate-models:它按 models.dev 当天状态先删全部 *.models.ts 再重建,数据漂移会让
+    // 分片删后无人重建(2026-09-21 kimi-for-coding 摘除事故)。这里只把 pin 定检出中已
+    // 恢复好的确定内容登记成可在架构间共享的快照。
+    const snapshotRoot = join(repositoryDir, "pi-model-data");
+    const snapshotManifest = sha256(readFileSync(join(snapshotRoot, ".manifest.json")));
+    if (sha256(readFileSync(join(catalogRoot, "providers/data/.manifest.json"))) !== snapshotManifest)
+      throw new Error("Pi providers/data does not match the tracked pi-model-data snapshot; run restore-pi first");
     const files = modelCatalogFiles(repositoryDir);
     validateCatalogRecords(files);
     for (const { path } of files) {
@@ -87,10 +87,10 @@ export function runModelCatalog(action: string) {
     }
     const generated = JSON.parse(readFileSync(join(catalogRoot, "providers/data/.manifest.json"), "utf8"));
     writeFileSync(join(output, "provenance.json"), `${JSON.stringify({
-      schemaVersion: 1, status: "captured-public-sources", piCommit, bun: Bun.version,
+      schemaVersion: 1, status: "captured-pinned-vendor", piCommit, bun: Bun.version,
       capturedAt: new Date().toISOString(), generatedAt: generated.generatedAt ?? null,
-      generatorSha256: sha256(readFileSync(join(repositoryDir, "pi/packages/ai/scripts/generate-models.ts"))),
-      catalogSha256: sha256(JSON.stringify(files)), files, sources,
+      snapshotManifestSha256: snapshotManifest,
+      catalogSha256: sha256(JSON.stringify(files)), files,
     }, null, 2)}\n`);
   } else if (action === "restore") {
     const provenance = JSON.parse(readFileSync(join(output, "provenance.json"), "utf8"));

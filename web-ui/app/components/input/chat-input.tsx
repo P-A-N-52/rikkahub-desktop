@@ -1,7 +1,7 @@
 import * as React from "react";
 
 import { ArrowUp, File, FileDown, Image, LoaderCircle, Mic, PhoneCall, Plus, Scissors, Sparkles, Square, TriangleAlert, Undo2, Video, X, Zap } from "lucide-react";
-import { startMicCapture } from "~/lib/voice/mic-capture";
+import { startMicCapture, type MicCaptureHandle } from "~/lib/voice/mic-capture";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -17,7 +17,6 @@ import { useSlashCommand } from "~/hooks/use-slash-command";
 import { parseSlashCommand, type SlashCommandDto } from "~/lib/slash-commands";
 import { isComposingKeyEvent, shouldSendOnEnter } from "~/lib/input-keyboard";
 import { getSystemInfoSnapshot } from "~/lib/system-info";
-import { startMicCapture, type MicCaptureHandle } from "~/lib/voice/mic-capture";
 import { useChatInputStore, useSettingsStore } from "~/stores";
 import { Button } from "~/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "~/components/ui/dropdown-menu";
