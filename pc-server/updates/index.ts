@@ -12,5 +12,8 @@ export function writeSkippedVersion(version: string) {
   try { writeFileSync(skipVersionPath, version.trim()); } catch { /* best-effort */ }
 }
 
-// 版本号唯一修改入口：`bun run version:bump <x.y.z>`；check-version-sync 同时检查壳配置。
-export const APP_VERSION = "2.0.0";
+// 版本号唯一修改入口：`bun run version:bump <x.y.z>`（scripts/bump-version.ts），
+// 一次同步本处 + tauri.conf.json + Cargo.toml 三处；请勿手改单处（CI 的
+// check-version-sync.ts 会红灯）。更新检查用本值对比 GitHub release tag，
+// 关于页也原样展示。
+export const APP_VERSION = "2.0.0-preview-v3";
