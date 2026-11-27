@@ -393,6 +393,7 @@ function AppContent() {
       <ExposedBanner />
       <WebAuthGate />
       <StartupGate />
+      <DesktopMenuListener />
       <FontFaceInjector />
       <Toaster position="top-center" />
       <GlobalConfirmDialog />
