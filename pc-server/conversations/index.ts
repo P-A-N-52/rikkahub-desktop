@@ -565,6 +565,13 @@ export function persistConversation(conv: Conversation, options: ConversationFlu
   try {
     withDatabaseDeadline(db, options, (checkDeadline) => persistConversationInto(db, conv, checkDeadline));
     pendingReconciles.delete(conv.id);
+    const resident = peekConversation(conv.id);
+    if (!resident || resident === conv) {
+      // 这次整写已覆盖同一份脏数据；再跑流式写会删掉刚补好的索引。
+      dirtyConversationIds.delete(conv.id);
+      const prefix = `${conv.id}::`;
+      for (const key of dirtyNodeKeys) if (key.startsWith(prefix)) dirtyNodeKeys.delete(key);
+    }
   } catch (err) {
     pendingReconciles.set(conv.id, conv);
     throw err;

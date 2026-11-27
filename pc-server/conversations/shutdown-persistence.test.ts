@@ -194,6 +194,53 @@ describe("shutdown SQLite persistence", () => {
     });
   }
 
+  test("final reconciliation after a SQLite lock restores message search without dropping other dirty writes", async () => {
+    const result = await fixture(`
+      const { searchMessageFts } = await import(${JSON.stringify(join(import.meta.dir, "fts.ts"))});
+      const conv = create("reconciled");
+      const independent = create("independent");
+      const message = (id, text) => ({ id, role: "ASSISTANT", parts: [{ type: "text", text }] });
+      const node = conv.messages[0];
+      node.messages.push(message("recovered-reply", "prior fixture paragraph"));
+      persistConversation(conv);
+      const competingWriter = new Database(conversationsDbPath);
+      competingWriter.exec("BEGIN IMMEDIATE");
+      db.exec("PRAGMA busy_timeout = 10");
+      node.messages[0].parts[0].text = "final fixture recovery needle paragraph";
+      conv.title = "reconciled title";
+      markConversationRowDirty(conv.id);
+      markMessageNodeDirty(conv.id, node.id);
+      independent.title = "independent dirty title";
+      independent.messages[0].messages.push(message("independent-reply", "other dirty content"));
+      markConversationRowDirty(independent.id);
+      markMessageNodeDirty(independent.id, independent.messages[0].id);
+      const text = (connection, convId) => JSON.parse(connection.query("SELECT messages FROM pc_message_node WHERE conversation_id = ?").get(convId).messages)[0]?.parts[0].text;
+      flushConvDirtyNow();
+      const duringLock = text(db, conv.id);
+      let fullWriteError = "";
+      try { persistConversation(conv); } catch (error) { fullWriteError = error.message; }
+      competingWriter.exec("ROLLBACK");
+      competingWriter.close();
+      flushConvDirtyNow(strict());
+      checkpointConversationsDb(strict());
+      db.close();
+      const reopened = new Database(conversationsDbPath, { readonly: true });
+      console.log(JSON.stringify({ duringLock, fullWriteError, finalText: text(reopened, conv.id), independentText: text(reopened, independent.id),
+        independentTitle: reopened.query("SELECT title FROM pc_conversation WHERE id = ?").get(independent.id).title,
+        hits: searchMessageFts(reopened, "recovery needle"), staleHits: searchMessageFts(reopened, "prior fixture").length,
+      }));
+      reopened.close();
+    `);
+    expect(result.duringLock).toBe("prior fixture paragraph");
+    expect(result.fullWriteError).toMatch(/locked|busy/i);
+    expect(result.finalText).toBe("final fixture recovery needle paragraph");
+    expect(result.independentText).toBe("other dirty content");
+    expect(result.independentTitle).toBe("independent dirty title");
+    expect(result.staleHits).toBe(0);
+    expect(result.hits).toHaveLength(1);
+    expect(result.hits[0]).toMatchObject({ conversationId: "reconciled", nodeId: "reconciled-node", messageId: "recovered-reply" });
+  });
+
   test("deletion and full import invalidate pending reconciles instead of reviving old conversations", async () => {
     const result = await fixture(`
       const removed = create("removed");
