@@ -173,6 +173,41 @@ describe("启动与转发", () => {
   });
 });
 
+describe("overlapping engine host shutdown", () => {
+  for (const { name, exit, next } of [
+    { name: "clean exit", exit: { exitCode: 0, signal: null }, next: false },
+    { name: "nonzero exit with a pending restart", exit: { exitCode: 1, signal: null }, next: true },
+    { name: "signal exit", exit: { exitCode: null, signal: "SIGKILL" }, next: false },
+  ] as const) {
+    test(`strict dispose observes the same host's ${name} after a non-strict stop`, async () => {
+      const { supervisor, hosts } = supervise(() => new FakeHost());
+      const host = await supervisor.ensure();
+      host.stop = async () => { host.calls.push("stop"); await host.exited; };
+      const stopping = supervisor.stop();
+      expect(await until(() => host.calls.includes("stop"))).toBe(true);
+      const restart = next ? supervisor.ensure().catch((error: unknown) => error) : null;
+      let settled = false;
+      const checked = supervisor.dispose(100).then(
+        () => { settled = true; return null; },
+        (error: unknown) => { settled = true; return error; },
+      );
+      await Bun.sleep(0);
+      expect(settled).toBe(false);
+      host.exit(exit);
+      await stopping;
+      const outcome = await checked;
+      expect(host.calls).toEqual(["dispose", "stop"]);
+      expect(hosts).toEqual([host]);
+      if (restart) expect((await restart as CodedError).errorCode).toBe(ENGINE_HOST_EXITED);
+      if (exit.exitCode === 0 && !exit.signal) expect(outcome).toBeNull();
+      else {
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toContain("engine host did not exit cleanly");
+      }
+    });
+  }
+});
+
 describe("判活与卡死分级", () => {
   test("几十毫秒不答 → 无响应(不杀);主线程缓过来、答上那一句 → 回到就绪", async () => {
     const held: (() => void)[] = [];

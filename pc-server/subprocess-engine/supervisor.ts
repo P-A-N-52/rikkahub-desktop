@@ -115,7 +115,7 @@ export class EngineHostSupervisor<H extends SupervisedHost = SupervisedHost> {
   private stateValue: SupervisorState = "idle";
   private live: Live<H> | null = null;
   private starting: Promise<Live<H>> | null = null;
-  private stopping: Promise<void> | null = null;
+  private stopping: Promise<ExitInfo> | null = null;
   private readonly calls = new Set<CallRecord<H>>();
   /** 意外退出的时刻(单调时钟);有调用正常完成即清空——「连续」失败才算。 */
   private failures: number[] = [];
@@ -245,32 +245,38 @@ export class EngineHostSupervisor<H extends SupervisedHost = SupervisedHost> {
     }
   }
 
-  /** 正常停掉(空闲回收、主程序退出、换配置)。不抛错。 */
+  /** 同一宿主只停一次；严格调用方单独核对这个宿主的实际退出结果。 */
   async stop(stopTimeoutMs = this.timing.stopTimeoutMs, strict = false): Promise<void> {
     clearTimeout(this.idleTimer);
-    if (this.starting) {
+    let stopping = this.stopping;
+    if (!stopping && this.starting) {
       await this.starting.catch(() => {
         // 启动失败:没有要停的进程
       });
+      stopping = this.stopping;
     }
-    if (this.stopping) return this.stopping;
-    const live = this.live;
-    if (!live) return;
-    live.ending ??= "planned";
-    this.stopWatch();
-    this.setState("stopping");
-    this.stopping = (async () => {
-      const disposed = live.host.driver.dispose().catch(() => {
-        // 进程卡住或已退出:下面限期停掉或强杀
+    if (!stopping) {
+      const live = this.live;
+      if (!live) return;
+      live.ending ??= "planned";
+      this.stopWatch();
+      stopping = this.stopping = Promise.resolve().then(async () => {
+        const disposed = live.host.driver.dispose().catch(() => {
+          // 进程卡住或已退出:下面限期停掉或强杀
+        });
+        await Promise.race([disposed, Bun.sleep(stopTimeoutMs)]);
+        await live.host.stop(stopTimeoutMs);
+        return live.host.exited;
+      }).finally(() => {
+        this.stopping = null;
+        if (this.stateValue === "stopping") this.setState("idle");
       });
-      await Promise.race([disposed, Bun.sleep(stopTimeoutMs)]);
-      await live.host.stop(stopTimeoutMs);
-      if (strict && (await live.host.exited).exitCode !== 0) throw new Error(`${this.options.name} engine host did not exit cleanly`);
-    })().finally(() => {
-      this.stopping = null;
-      if (this.stateValue === "stopping") this.setState("idle");
-    });
-    return this.stopping;
+      this.setState("stopping");
+    }
+    const info = await stopping;
+    if (strict && (info.exitCode !== 0 || info.signal !== null)) {
+      throw new Error(`${this.options.name} engine host did not exit cleanly (${exitDetail(info)})`);
+    }
   }
 
   /** 主程序退出时:停掉进程,之后不再起。 */
