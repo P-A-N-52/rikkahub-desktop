@@ -20,6 +20,23 @@ async function until(check: () => boolean, ms = 5_000) {
 }
 
 describe("进程身份", () => {
+  test.skipIf(process.platform !== "darwin")("Darwin process birth uses UTC independently of the app timezone", async () => {
+    const spawn = Bun.spawn;
+    const launch: { timezone?: string; locale?: string } = {};
+    try {
+      Bun.spawn = ((_command: string[], options?: { env?: NodeJS.ProcessEnv }) => {
+        launch.timezone = options?.env?.TZ;
+        launch.locale = options?.env?.LC_ALL;
+        return { stdout: new Response("42 17 Fri Jan  2 03:04:05 2026  rkh-fixture\n").body, exited: Promise.resolve(0) };
+      }) as typeof Bun.spawn;
+      const identity = (await processIdentities([42])).get(42);
+      expect(launch).toEqual({ timezone: "UTC", locale: "C" });
+      expect(identity).toEqual({ commandLine: "rkh-fixture", startedAt: Date.UTC(2026, 0, 2, 3, 4, 5), parentPid: 17 });
+    } finally {
+      Bun.spawn = spawn;
+    }
+  });
+
   test("查到命令行(带启动参数)与启动时刻;不在的 pid 不出现在结果里", async () => {
     const before = Date.now();
     const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)", "--rikkahub-role=probe-marker"], { stdout: "ignore", stderr: "ignore" });

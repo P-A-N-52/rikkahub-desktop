@@ -48,8 +48,8 @@ function linuxIdentity(pid: number, bootMs: number | null): ProcessIdentity | nu
   }
 }
 
-async function run(cmd: string[]): Promise<string> {
-  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore", windowsHide: true });
+async function run(cmd: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  const proc = Bun.spawn(cmd, { env, stdout: "pipe", stderr: "ignore", windowsHide: true });
   const [out] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
   return out;
 }
@@ -70,12 +70,14 @@ async function macIdentities(pids: number[]): Promise<Map<number, ProcessIdentit
   const valid = pids.filter((pid) => Number.isInteger(pid) && pid > 0 && pid <= 99_999);
   const result = new Map<number, ProcessIdentity>();
   if (valid.length === 0) return result;
-  const out = await run(["/bin/ps", "-o", "pid=,ppid=,lstart=,command=", "-p", valid.join(",")]);
+  const out = await run(["/bin/ps", "-o", "pid=,ppid=,lstart=,command=", "-p", valid.join(",")], {
+    ...process.env, LC_ALL: "C", TZ: "UTC",
+  });
   for (const line of out.split("\n")) {
     // lstart 是定宽的五段:「Thu Nov 20 10:00:00 2026」
     const match = /^\s*(\d+)\s+(\d+)\s+(\S+ \S+\s+\d+ \S+ \d+)\s+(.*)$/.exec(line);
     if (!match) continue;
-    const startedAt = Date.parse(match[3]!);
+    const startedAt = Date.parse(`${match[3]!} UTC`);
     result.set(Number(match[1]), { commandLine: match[4]!, startedAt: Number.isFinite(startedAt) ? startedAt : null, parentPid: Number(match[2]) });
   }
   return result;
