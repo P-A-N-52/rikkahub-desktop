@@ -164,11 +164,16 @@ function Sidebar({
   collapsible?: "offcanvas" | "icon" | "none"
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
+  // 卡片态 = 默认 variant("sidebar"):桌面下做成浮在画布上的圆角卡片(首页形态);
+  // floating/inset 两个泛用变体维持上游原样。
+  const isPlainSidebar = variant === "sidebar"
 
   if (collapsible === "none") {
     return (
       <div
         data-slot="sidebar"
+        data-sidebar="sidebar"
+        data-sidebar-surface=""
         className={cn(
           "bg-sidebar text-sidebar-foreground flex h-full w-(--sidebar-width) flex-col",
           className
@@ -186,6 +191,7 @@ function Sidebar({
         <SheetContent
           data-sidebar="sidebar"
           data-slot="sidebar"
+          data-sidebar-surface=""
           data-mobile="true"
           className="bg-sidebar text-sidebar-foreground w-(--sidebar-width) p-0 [&>button]:hidden"
           style={
@@ -218,25 +224,38 @@ function Sidebar({
       <div
         data-slot="sidebar-gap"
         className={cn(
-          "relative w-(--sidebar-width) bg-transparent transition-[width] duration-200 ease-linear",
+          "relative bg-transparent transition-[width] duration-200 ease-linear",
           "group-data-[collapsible=offcanvas]:w-0",
           "group-data-[side=right]:rotate-180",
           variant === "floating" || variant === "inset"
-            ? "group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4)))]"
-            : "group-data-[collapsible=icon]:w-(--sidebar-width-icon)"
+            ? "w-(--sidebar-width) group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4)))]"
+            : "w-[calc(var(--sidebar-width)+0.5rem)] group-data-[collapsible=icon]:w-(--sidebar-width-icon)"
         )}
       />
       <div
         data-slot="sidebar-container"
         className={cn(
-          "fixed inset-y-0 z-10 hidden h-svh w-(--sidebar-width) transition-[left,right,width] duration-200 ease-linear md:flex",
+          "fixed z-10 hidden w-(--sidebar-width) transition-[left,right,width] duration-200 ease-linear md:flex",
+          // variant=sidebar(默认,首页唯一使用者):卡片态——自顶带下沿起、底留 8px、左留 8px,
+          // 收起时连同 8px 外边距一起滑出(不留缝);floating/inset 保持通顶贴边原样。
+          isPlainSidebar ? "top-[var(--app-band-h)] bottom-2" : "inset-y-0 h-svh",
           side === "left"
-            ? "left-0 group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-width)*-1)]"
-            : "right-0 group-data-[collapsible=offcanvas]:right-[calc(var(--sidebar-width)*-1)]",
+            ? cn(
+                isPlainSidebar ? "left-2" : "left-0",
+                isPlainSidebar
+                  ? "group-data-[collapsible=offcanvas]:left-[calc((var(--sidebar-width)+0.5rem)*-1)]"
+                  : "group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-width)*-1)]"
+              )
+            : cn(
+                isPlainSidebar ? "right-2" : "right-0",
+                isPlainSidebar
+                  ? "group-data-[collapsible=offcanvas]:right-[calc((var(--sidebar-width)+0.5rem)*-1)]"
+                  : "group-data-[collapsible=offcanvas]:right-[calc(var(--sidebar-width)*-1)]"
+              ),
           // Adjust the padding for floating and inset variants.
           variant === "floating" || variant === "inset"
             ? "p-2 group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4))+2px)]"
-            // I2:去掉侧栏分界线——底色与画布一致,与顶部窗控带无缝融合(NewMax 框架)
+            // I2:去掉侧栏分界线——卡片态由圆角+浮起投影立界
             : "group-data-[collapsible=icon]:w-(--sidebar-width-icon)",
           className
         )}
@@ -245,7 +264,12 @@ function Sidebar({
         <div
           data-sidebar="sidebar"
           data-slot="sidebar-inner"
-          className="bg-sidebar group-data-[variant=floating]:border-sidebar-border flex h-full w-full flex-col group-data-[variant=floating]:rounded-lg group-data-[variant=floating]:border group-data-[variant=floating]:shadow-sm"
+          data-sidebar-surface=""
+          className={cn(
+            "bg-sidebar flex h-full w-full flex-col",
+            isPlainSidebar && "overflow-hidden rounded-[18px] shadow-[var(--ds-elevation-100)]",
+            "group-data-[variant=floating]:border-sidebar-border group-data-[variant=floating]:rounded-lg group-data-[variant=floating]:border group-data-[variant=floating]:shadow-sm"
+          )}
         >
           {children}
         </div>
@@ -475,7 +499,7 @@ function SidebarMenuItem({ className, ...props }: React.ComponentProps<"li">) {
 }
 
 const sidebarMenuButtonVariants = cva(
-  // NewMax 侧栏导航项:hover 走 on-surface,激活态=白卡(surface-200)+elevation-100,无左指示条
+  // 侧栏导航项:hover 走 on-surface,激活态=白卡(surface-200)+elevation-100,无左指示条
   "peer/menu-button relative flex w-full items-center gap-2 overflow-hidden rounded-[10px] p-2 text-left text-sm outline-hidden ring-sidebar-ring transition-all duration-200 hover:bg-[var(--ds-on-surface)] focus-visible:ring-2 active:bg-[var(--ds-on-surface-active)] disabled:pointer-events-none disabled:opacity-50 group-has-data-[sidebar=menu-action]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-[var(--ds-surface-200)] data-[active=true]:font-medium data-[active=true]:shadow-[var(--ds-elevation-100)] data-[state=open]:hover:bg-[var(--ds-on-surface)] group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:p-2! [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
   {
     variants: {
@@ -563,7 +587,9 @@ function SidebarMenuAction({
       data-slot="sidebar-menu-action"
       data-sidebar="menu-action"
       className={cn(
-        "text-sidebar-foreground ring-sidebar-ring hover:bg-sidebar-accent hover:text-sidebar-accent-foreground peer-hover/menu-button:text-sidebar-accent-foreground absolute top-1.5 right-1 flex aspect-square w-5 items-center justify-center rounded-md p-0 outline-hidden transition-transform focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0",
+        // 悬停底色用主题无关的中性晕染 --ds-on-surface:有的主题(mx-brutalist)把
+        // --sidebar-accent 定义成不透明实色,这里若用 bg-sidebar-accent,「⋯」一悬停就成实心色块。
+        "text-sidebar-foreground ring-sidebar-ring hover:bg-[var(--ds-on-surface)] peer-hover/menu-button:text-sidebar-accent-foreground absolute top-1.5 right-1 flex aspect-square w-5 items-center justify-center rounded-md p-0 outline-hidden transition-[opacity,color,background-color] focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0",
         // Increases the hit area of the button on mobile.
         "after:absolute after:-inset-2 md:after:hidden",
         "peer-data-[size=sm]/menu-button:top-1",
@@ -571,7 +597,11 @@ function SidebarMenuAction({
         "peer-data-[size=lg]/menu-button:top-2.5",
         "group-data-[collapsible=icon]:hidden",
         showOnHover &&
-          "peer-data-[active=true]/menu-button:text-sidebar-accent-foreground group-focus-within/menu-item:opacity-100 group-hover/menu-item:opacity-100 data-[state=open]:opacity-100 md:opacity-0",
+          // 桌面常态隐藏;悬停/键盘聚焦/菜单打开/激活行时浮现。激活行常显——它必须有稳定的「⋯」入口,
+          // 否则鼠标移到别行时自己的「⋯」会消失(交互审查回归)。peer-data-active 从兄弟按钮读激活态。
+          // 聚焦态用 focus-visible-within(只认键盘焦点):鼠标点按「⋯」留下的 :focus 不该让「⋯」常显,
+          // 否则菜单关闭焦点还原后会滞留。
+          "peer-data-[active=true]/menu-button:text-sidebar-accent-foreground group-focus-visible-within/menu-item:opacity-100 group-hover/menu-item:opacity-100 data-[state=open]:opacity-100 peer-data-[active=true]/menu-button:opacity-100 md:opacity-0",
         className
       )}
       {...props}

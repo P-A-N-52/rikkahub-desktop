@@ -32,7 +32,7 @@ The native macOS command accepts only a matching DMG directly inside this applic
 
 ## Build records and CI
 
-Use Bun 1.4.0, the pinned Pi commit and patches documented in [macOS development](macos.md). ARM64 and Intel are separate builds. CI uses native `macos-15` and `macos-15-intel` runners, matching the [GitHub runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+Use Bun 1.4.5, the pinned Pi commit, patch and model snapshot documented in [macOS development](macos.md). ARM64 and Intel are separate builds. CI uses native `macos-15` and `macos-15-intel` runners, matching the [GitHub runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 
 Each target produces an app ZIP, a DMG, a JSON manifest and `SHA256SUMS`. The manifest records the source commit and dirty status, source/resource hashes, Bun/Rust/Pi inputs, model catalog information, executable architecture, minimum OS load commands and signing mode. A local dirty-tree build is reviewable through those hashes; it is not evidence that its changes have been committed or released.
 

@@ -34,12 +34,33 @@ import {
 } from "./lib/font-chain";
 import { toast } from "sonner";
 import { GlobalConfirmDialog } from "./components/global-confirm-dialog";
+import { SettingsDialog } from "./components/settings/settings-dialog";
+import { TitleBarOverlay } from "./components/titlebar-overlay";
 import { useAppErrorsStore } from "./stores/app-errors-store";
 import { startUsageActivityBeacon } from "./services/usage-activity";
 import { useApprovalNotifications } from "./lib/approval-notification";
+import { followPluginReinstalls } from "./lib/plugins-api";
 import api from "~/services/api";
+import {
+  LEGACY_RELAY_KEYS,
+  ORIGIN_RELAY_KEYS,
+  RELAY_QUERY_KEY,
+  RELAY_SCRIPT_ID,
+} from "@server/foundation/origin-relay";
 
 const queryClient = new QueryClient();
+
+// 【origin 接力·导入脚本】见 Layout 里 <head> 首个脚本的注释。内联串在模块装配期拼好:
+// 白名单/键名经 JSON.stringify 嵌入,无手拼引号;两个 try 各自兜底(隐私模式下
+// localStorage 抛错、非常规 URL),失败只是不导入/URL 留参,页面照常起。
+const ORIGIN_RELAY_KEYS_JSON = JSON.stringify([...ORIGIN_RELAY_KEYS, ...LEGACY_RELAY_KEYS]);
+const ORIGIN_RELAY_IMPORT_SCRIPT =
+  `try{var el=document.getElementById(${JSON.stringify(RELAY_SCRIPT_ID)});if(el){` +
+  `var d=JSON.parse(el.textContent||"{}"),k=${ORIGIN_RELAY_KEYS_JSON};` +
+  `for(var i=0;i<k.length;i++)if(typeof d[k[i]]==="string")localStorage.setItem(k[i],d[k[i]]);el.remove()}}catch(e){}` +
+  `try{var u=new URL(location.href);if(u.searchParams.has(${JSON.stringify(RELAY_QUERY_KEY)})){` +
+  `u.searchParams.delete(${JSON.stringify(RELAY_QUERY_KEY)});` +
+  `history.replaceState(history.state,"",u.pathname+u.search+u.hash)}}catch(e){}`;
 
 export const links: Route.LinksFunction = () => [
   { rel: "icon", href: "/favicon.ico", type: "image/x-icon", sizes: "any" },
@@ -61,6 +82,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        {/* 【origin 接力·导入】服务端在 <head> 开头注入过数据块时,同步写回白名单
+            localStorage 并删除数据块,再剥掉凭证查询参数。必须是 <head> 第一个脚本——
+            下方两段预绘制脚本要读到搬来的值,标签 store 模块初始化时读到的就是旧布局。
+            导入是覆盖(用户最后待在旧 origin,旧数据才是最新);无数据块时零操作,
+            日常启动恒走空路径。白名单与键名从服务端纯模块 @server 引用,单一来源。 */}
+        <script dangerouslySetInnerHTML={{ __html: ORIGIN_RELAY_IMPORT_SCRIPT }} />
+        {/* R1-1:Tauri 壳(lib.rs)用此旗标区分"本应用已加载"与"连接失败错误页",
+            决定是否需要重导航到 sidecar 实际端口。必须内联在 <head> 里尽早执行。 */}
+        <script dangerouslySetInnerHTML={{ __html: "window.__RIKKAHUB_APP__=1" }} />
         {/* 【预绘制·读侧】A 族闪动修复:重放上次会话由 AppContent 字体/缩放效果器
             (本文件,搜 "rikkahub.prepaint.v1" 写侧)算出的最终 CSS 值,让首帧根字号与
             字体链就是正确值 —— 根治"settings 快照到达后根字号突变、rem 布局(含侧边栏
@@ -71,7 +101,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <script
           dangerouslySetInnerHTML={{
             __html:
-              'try{var p=JSON.parse(localStorage.getItem("rikkahub.prepaint.v1"));if(p){var d=document.documentElement;if(typeof p.scale==="number"&&isFinite(p.scale)&&p.scale>0)d.style.setProperty("--rikkahub-ui-scale",String(p.scale));if(p.uiFont)d.style.setProperty("--rikkahub-ui-font",p.uiFont);if(p.chatFont)d.style.setProperty("--rikkahub-chat-font",p.chatFont)}}catch(e){}',
+              'try{var p=JSON.parse(localStorage.getItem("rikkahub.prepaint.v1"));if(p){var d=document.documentElement;if(typeof p.scale==="number"&&isFinite(p.scale)&&p.scale>0)d.style.setProperty("--rikkahub-ui-scale",String(p.scale));if(p.uiFont&&p.uiFont!=="inherit")d.style.setProperty("--rikkahub-ui-font",p.uiFont);if(p.chatFont&&p.chatFont!=="inherit")d.style.setProperty("--rikkahub-chat-font",p.chatFont)}}catch(e){}',
           }}
         />
         {/* 【预绘制·读侧】明暗模式:重放 ThemeProvider applyMode(写侧,搜同键名)上次
@@ -192,6 +222,7 @@ function AppContent() {
   useMemorySubscription();
   useAppErrorsSubscription();
   useMcpHealthSubscription();
+  React.useEffect(() => followPluginReinstalls(), []);
   // 域4-1(交互审查 2A):审批等待的桌面通知(窗口不可见时),琥珀点外显在侧栏/标签条。
   useApprovalNotifications();
   useHotkeys();
@@ -237,18 +268,20 @@ function AppContent() {
     ).trim();
     const uiCjk = String(displaySetting?.uiFontFamilyCjkCss ?? "").trim();
     const chatCjk = String(displaySetting?.chatFontFamilyCjkCss ?? "").trim();
-    // 默认(跟随系统)= var(--font-sans):即 NewMax 默认链(Inter Variable 起链,
+    // 默认(跟随系统)= var(--font-sans):即参考项目默认链(Inter Variable 起链,
     // 中文由链内 Noto Sans SC Variable 兜底)。曾把 Noto Sans SC/微软雅黑 排链首,
-    // 拉丁字形永远命中中文字体、轮不到 Inter,英文观感与 NewMax 不符(G10)。
+    // 拉丁字形永远命中中文字体、轮不到 Inter,英文观感与设计不符(G10)。
     const uiFont = composeFontChain(
       uiEn || "var(--font-sans)",
       UI_CJK_OVERRIDE_FAMILY,
       Boolean(uiCjk),
     );
-    // 对话字体:英文未设时基链取界面链(继承观感);都未设且无中文 → inherit(纯继承,零成本)。
+    // 对话字体:英文未设时基链取界面链(继承观感);都未设时取界面链实值而非
+    // "inherit"——该变量现被嵌入 --rikkahub-code-font 字体栈中间(代码中文字形
+    // 穿透到对话字体),"inherit" 混进栈里会毒化整条 font-family 声明。
     const chatFont = chatCjk
       ? composeFontChain(chatEn || uiFont, CHAT_CJK_OVERRIDE_FAMILY, true)
-      : chatEn || "inherit";
+      : chatEn || uiFont;
     document.body.style.setProperty("--rikkahub-ui-font", uiFont);
     document.body.style.setProperty("--rikkahub-chat-font", chatFont);
     // 界面字号缩放:写到 <html>(documentElement)上,app.css 的 :root 规则会用它计算根字号。
@@ -350,7 +383,13 @@ function AppContent() {
           成熟桌面应用的主区域切换均为即时切换 —— React 单次提交内旧页换新页,
           不存在中间帧,是唯一确定性零闪的形态。 */}
       <Outlet />
-      <DesktopMenuListener />
+      {/* 设置模态挂在 Outlet 之后、全局确认框之前:同为 z-50 的 portal 按挂载先后叠放,
+          分区里触发的确认框必须盖在设置模态之上。 */}
+      <SettingsDialog />
+      {/* 顶带替身:设置模态本体遮罩(z-50)压住真实顶带让它毛玻璃,本替身在更高层复刻
+          品牌行与 [-口×] 保持清晰可点(见 titlebar-overlay.tsx 头注)。挂在 SettingsDialog
+          之后,portal 同层后挂载者居上。 */}
+      <TitleBarOverlay />
       <ExposedBanner />
       <WebAuthGate />
       <StartupGate />

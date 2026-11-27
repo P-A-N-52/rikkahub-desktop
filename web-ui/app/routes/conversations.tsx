@@ -44,9 +44,12 @@ import { SidebarInset, SidebarProvider, SidebarTrigger, useSidebar } from "~/com
 import { useIsMobile } from "~/hooks/use-mobile";
 import { useAvailableCommands } from "~/hooks/use-available-commands";
 import { useConversationList } from "~/hooks/use-conversation-list";
-import { onHotkeyAction, type HotkeyBusAction } from "~/lib/hotkey-events";
+import { emitHotkeyAction, onHotkeyAction, type HotkeyBusAction } from "~/lib/hotkey-events";
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
+import { createClientCommandExecutors, type SlashCommandComposer, type SlashCommandExecutor } from "~/lib/client-commands";
+import { extractErrorMessage } from "~/lib/error";
 import type { SlashCommandDto } from "~/lib/slash-commands";
+import { openSettings } from "~/components/settings/settings-link";
 import {
   convertConversationToMarkdown,
   safeMarkdownFilename,
@@ -59,6 +62,7 @@ import api, { ApiError } from "~/services/api";
 import { useChatInputStore } from "~/stores";
 import {
   evictConversations,
+  useConversationEngineStatus,
   useConversationEntry,
   useConversationStore,
 } from "~/stores/conversation-store";
@@ -72,12 +76,19 @@ import {
 import { WorkbenchHost } from "~/components/workbench/workbench-host";
 import { ContainerPlusMenu } from "~/components/workspace/container-plus-menu";
 import { ContainerTabBar } from "~/components/workspace/container-tab-bar";
-import { WindowControlsBar } from "~/components/window-controls";
+import { SidebarBrandRow } from "~/components/sidebar-brand";
+import { WindowControlsBar, windowDragRegionProps } from "~/components/window-controls";
 import { ConversationTabStrip } from "~/components/workspace/conversation-tab-strip";
 import { EngineStatusBar } from "~/components/workspace/engine-status-bar";
+import { EnginePluginPanel } from "~/components/workspace/engine-plugin-panel";
 import { PaneContainerProvider } from "~/components/workspace/pane-container-context";
 import { WorkspaceEmptyState } from "~/components/workspace/workspace-empty-state";
 import { useCompressStore, useConversationCompressing } from "~/stores/compress-store";
+import {
+  useConversationEditingSession,
+  useEditingStore,
+  type EditingSession,
+} from "~/stores/editing-store";
 import { useWorkspaceStore } from "~/stores/workspace-store";
 import {
   CHAT_CONTAINER,
@@ -232,12 +243,6 @@ interface EditDraft {
   textPartIndex: number | null;
 }
 
-interface EditingSession {
-  messageId: string;
-  sourceParts: UIMessagePart[];
-  textPartIndex: number | null;
-}
-
 // 侧栏收起(offcanvas 全隐)或移动端时,正文列顶行需要一个展开入口;
 // 常态下折叠按钮在侧栏头部(前端重构A1,明暗切换同步迁往侧栏底部)。
 function CollapsedSidebarTrigger() {
@@ -299,6 +304,8 @@ function getQuickJumpPreview(
         : t("conversations.preview.tool_call");
     case "loading":
       return t("conversations.preview.thinking");
+    case "notice":
+      return truncatePreviewText(fallbackPart.title.trim().replace(/\s+/g, " "));
     case "text":
       return t("conversations.preview.empty_message");
   }
@@ -494,11 +501,15 @@ function useDraftInputController({
     // 双层标签(M2-1):新会话归属发起它的那一列的容器——工作区容器时把 workspaceId
     // 一并送给 ensureConversation,服务端据此挂载工作区工具与提示词段。并排后必须用
     // 列的容器而不是全局激活容器,否则在非聚焦列发第一句会挂到邻列的工作区上。
-    await api.post<{ status: string }>(
-      `conversations/${conversationId}/messages`,
-      container !== CHAT_CONTAINER ? { parts, workspaceId: container } : { parts },
-    );
+    // 左下角在发出前改过的拓展选择一并带上,作这个会话的初值(D19)。
+    const extensionSelection = useChatInputStore.getState().extensionDrafts[draftKey];
+    await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
+      parts,
+      ...(container !== CHAT_CONTAINER ? { workspaceId: container } : {}),
+      ...(extensionSelection ? { extensionSelection } : {}),
+    });
     clearDraft(draftKey);
+    useChatInputStore.getState().clearExtensionDraft(draftKey);
     useContainerTabsStore.getState().openConversation(container, conversationId);
 
     setActiveId(conversationId);
@@ -567,7 +578,11 @@ interface ChatInputAreaProps {
   onToggleVoiceMode?: () => void;
   voiceModeActive?: boolean;
   slashCommands?: SlashCommandDto[];
-  onSlashCommand?: (name: string, argument: string) => Promise<boolean | void> | boolean | void;
+  onSlashCommand?: (
+    command: SlashCommandDto,
+    argument: string,
+    composer: SlashCommandComposer,
+  ) => Promise<boolean | void> | boolean | void;
   getOptimizeContext?: () => string;
   /** 提示词优化回退用的当前会话 id(未配置优化模型时后端用它回退会话模型)。 */
   conversationId?: string | null;
@@ -652,6 +667,7 @@ const ChatInputArea = React.memo(function ChatInputArea({
       onSlashCommand={onSlashCommand}
       getOptimizeContext={getOptimizeContext}
       conversationId={conversationId}
+      draftKey={draftKey}
       queueSlot={queueSlot}
     />
   );
@@ -738,6 +754,7 @@ const ConversationTimeline = React.memo(
       approved: boolean,
       reason: string,
       answer?: string,
+      alwaysAllowInSession?: boolean,
     ) => Promise<void>;
   }) => {
     const { t } = useTranslation("page");
@@ -770,6 +787,9 @@ const ConversationTimeline = React.memo(
     const detailLoading = (entry?.subscribing ?? false) && detail === null;
     const detailError = entry?.error ?? null;
     const isGenerating = detail?.isGenerating ?? false;
+    // 域4-1 审批等待(本地订阅,同 colocation 原则):pending 工具卡的计时存活判据——
+    // 挂起仍在 = 等用户期间秒数照走(#59 刻意语义);重启后遗留的死 pending 卡不再走表。
+    const awaitingApproval = useConversationEngineStatus(activeId)?.phase === "awaiting_approval";
     const conversationTitle = detail?.title ?? "";
     const conversationAssistantId = detail?.assistantId ?? null;
     const selectedNodeMessages = React.useMemo<SelectedNodeMessage[]>(() => {
@@ -1232,6 +1252,7 @@ const ConversationTimeline = React.memo(
                     node={node}
                     message={message}
                     loading={isGenerating && isLastLoaded}
+                    awaitingApproval={awaitingApproval}
                     isLastMessage={isLastLoaded}
                     assistant={assistant}
                     model={model}
@@ -1417,7 +1438,11 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
   // 非聚焦列永远有会话(多窗格不变量:空窗格即收起),"新对话"态只属于聚焦列。
   const paneIsHome = focused && isHomeRoute;
 
-  const [editingSession, setEditingSession] = React.useState<EditingSession | null>(null);
+  // 编辑绑定按会话键控全局存活(editing-store,与 drafts 同款):切走再切回续编辑,
+  // 发送不再静默腐化成"发新消息"。窗格本地仅留 UI 瞬态。
+  const editingSession = useConversationEditingSession(activeId);
+  const beginEdit = useEditingStore((state) => state.beginEdit);
+  const endEdit = useEditingStore((state) => state.endEdit);
   const [compressDialogOpen, setCompressDialogOpen] = React.useState(false);
   const [compressTargetTokens, setCompressTargetTokens] = React.useState(2000);
   const [compressKeepRecent, setCompressKeepRecent] = React.useState(32);
@@ -1530,23 +1555,20 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
     Boolean(activeId) && !detailLoading && !detailError && chatSuggestions.length > 0;
   const displaySuggestions = showSuggestions ? chatSuggestions : EMPTY_SUGGESTIONS;
 
-  React.useEffect(() => {
-    setEditingSession(null);
-  }, [activeId]);
-
   /** 交互改路由前先聚焦本列(fork/新建等依赖"路由同步进聚焦列"的语义)。 */
   const focusSelf = React.useCallback(() => {
     useContainerTabsStore.getState().focusPane(container, paneIndex);
   }, [container, paneIndex]);
 
   const handleToolApproval = React.useCallback(
-    async (toolCallId: string, approved: boolean, reason: string, answer?: string) => {
+    async (toolCallId: string, approved: boolean, reason: string, answer?: string, alwaysAllowInSession?: boolean) => {
       if (!activeId) return;
       await api.post<{ status: string }>(`conversations/${activeId}/tool-approval`, {
         toolCallId,
         approved,
         reason,
         ...(answer != null ? { answer } : {}),
+        ...(alwaysAllowInSession ? { alwaysAllowInSession: true } : {}),
       });
     },
     [activeId],
@@ -1587,8 +1609,14 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
     async (messageId: string) => {
       if (!activeId) return;
       await api.delete<{ status: string }>(`conversations/${activeId}/messages/${messageId}`);
+      // 编辑目标被删:绑定成孤儿(提交会 404),连带清草稿——留着只会让下一次发送
+      // 打向已删除的消息。旧本地 state 实现同样隐式靠"切换会话清空"兜底,现在显式化。
+      if (useEditingStore.getState().byConversation[activeId]?.messageId === messageId) {
+        endEdit(activeId);
+        clearCurrentDraft();
+      }
     },
-    [activeId],
+    [activeId, clearCurrentDraft, endEdit],
   );
 
   const handleForkMessage = React.useCallback(
@@ -1639,29 +1667,29 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
       const draft = toEditDraft(message);
       if (!draft) return;
 
-      setEditingSession({
+      beginEdit(activeId, {
         messageId: message.id,
         sourceParts: draft.sourceParts,
         textPartIndex: draft.textPartIndex,
       });
       replaceDraft(draft.text, draft.attachments);
     },
-    [activeId, replaceDraft],
+    [activeId, beginEdit, replaceDraft],
   );
 
   const handleCancelEdit = React.useCallback(() => {
-    setEditingSession(null);
+    if (activeId) endEdit(activeId);
     clearCurrentDraft();
-  }, [clearCurrentDraft]);
+  }, [activeId, clearCurrentDraft, endEdit]);
 
   const handleClickSuggestion = React.useCallback(
     (suggestion: string) => {
-      if (editingSession) {
-        setEditingSession(null);
+      if (editingSession && activeId) {
+        endEdit(activeId);
       }
       if (draftKey) setDraftText(draftKey, suggestion);
     },
-    [draftKey, editingSession, setDraftText],
+    [activeId, draftKey, editingSession, endEdit, setDraftText],
   );
 
   const handleSend = React.useCallback(async () => {
@@ -1698,12 +1726,13 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
       { parts: stripEditDraftMetadata(nextParts) },
     );
 
-    setEditingSession(null);
+    endEdit(activeId);
     clearCurrentDraft();
   }, [
     activeId,
     clearCurrentDraft,
     editingSession,
+    endEdit,
     getCurrentSubmitParts,
     handleSubmit,
     refreshList,
@@ -1804,36 +1833,117 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
     });
   }, [compressAdditionalPrompt, compressKeepRecent, compressTargetTokens, performCompress]);
 
-  // ── 斜杠指令:清单(服务端权威)+ 执行分发表(实现池前端部分;方案 §3.4) ──────
-  const availableSlashCommands = useAvailableCommands(activeId);
+  // ── 斜杠指令:清单(服务端权威)+ 执行分发表(实现池前端部分;方案 §3.4 / §5.9) ──────
+  // 新对话页也列全部指令:按本列的工作区与左下角改过的插件选择取;作用对象还不在的(压缩、重命名、引擎指令)执行时报。
+  const draftEnginePluginIds = useChatInputStore((state) =>
+    !activeId && draftKey ? state.extensionDrafts[draftKey]?.enginePluginIds : undefined,
+  );
+  const availableSlashCommands = useAvailableCommands(activeId, {
+    workspaceId: container !== CHAT_CONTAINER ? container : null,
+    ...(draftEnginePluginIds ? { enginePluginIds: draftEnginePluginIds } : {}),
+  });
+  // 「创建分叉」挂在每条回复下;指令分叉的是选中路径上最新的那条回复。
+  const forkLatestReply = React.useCallback(async () => {
+    const detail = activeId ? useConversationStore.getState().entries[activeId]?.detail : null;
+    const latest = (detail?.messages ?? [])
+      .map((node) => node.messages[node.selectIndex] ?? node.messages[0])
+      .filter((message) => message?.role === "ASSISTANT")
+      .at(-1);
+    if (!latest) {
+      toast.info(t("conversations.commands.fork_nothing"));
+      return false;
+    }
+    try {
+      await handleForkMessage(latest.id);
+    } catch {
+      toast.error(i18n.t("message:chat_message.action_failed"));
+      return false;
+    }
+  }, [activeId, handleForkMessage, t]);
   // 域5-1(3F):执行器返回 false=未受理(如压缩占用),chat-input 据此回填原文;正常受理返回 void。
-  const slashExecutors: Record<string, (argument: string) => Promise<boolean | void>> = React.useMemo(
+  const slashExecutors: Record<string, SlashCommandExecutor> = React.useMemo(
     () => ({
       // /compact [额外指示] → 既有压缩链路;进行中再触发提示占用(复用现有互斥)并告知未受理。
       compact: async (argument: string) => {
+        if (!activeId) {
+          toast.info(t("conversations.commands.compact_nothing"));
+          return false;
+        }
         if (compressing) {
           toast.error(t("conversations.compress.busy"));
           return false;
         }
         await performCompress({ additionalPrompt: argument }, "/compact ");
       },
+      // 入口类:与对应按钮同一个处理函数。新建、重命名作用于聚焦列,先把本列设为聚焦。
+      ...createClientCommandExecutors({
+        newConversation: () => {
+          focusSelf();
+          emitHotkeyAction("newConversation");
+        },
+        renameConversation: () => {
+          if (!activeId) {
+            toast.info(t("conversations.commands.needs_conversation", { command: "/name" }));
+            return false;
+          }
+          focusSelf();
+          emitHotkeyAction("renameConversation");
+        },
+        openSettings: () => openSettings(navigate),
+        forkLatestReply,
+      }),
     }),
-    [compressing, performCompress, t],
+    [activeId, compressing, focusSelf, forkLatestReply, navigate, performCompress, t],
   );
-  // 防两表漂移(方案 §3.1):服务端说可用但前端无执行器的指令不展示,并留痕便于排查。
+  // 引擎特色指令(插件指令、引擎自带指令):交给引擎执行,执行中会话按生成中显示,停止键可中止。
+  // 接口要等指令跑完才返回(中间可能弹插件对话框),所以不等它:输入框立刻放手,停止键才按得到。
+  const runEngineCommand = React.useCallback(
+    (command: SlashCommandDto, argument: string) => {
+      if (!command.commandId) return false;
+      // 引擎指令在引擎的会话里跑,第一条消息发出前还没有这个会话。
+      if (!activeId) {
+        toast.info(t("conversations.commands.needs_conversation", { command: `/${command.invocation}` }));
+        return false;
+      }
+      // 生成中输入框本就不认指令;压缩中服务端会拒,先在这里拦下,原文回填不丢参数。
+      if (compressing) {
+        toast.info(t("conversations.commands.busy"));
+        return false;
+      }
+      const label = `/${command.invocation}`;
+      api
+        .post<{ status: string }>(
+          "commands/run",
+          { conversationId: activeId, commandId: command.commandId, args: argument },
+          { timeout: false },
+        )
+        .then((result) => {
+          if (result.status === "aborted") toast.info(t("conversations.commands.aborted", { command: label }));
+        })
+        .catch((error: unknown) => {
+          if (error instanceof ApiError && error.errorCode === "command_busy") toast.info(t("conversations.commands.busy"));
+          else toast.error(t("conversations.commands.failed", { command: label, error: extractErrorMessage(error, "") }));
+        });
+    },
+    [activeId, compressing, t],
+  );
+  // 防两表漂移(方案 §3.1):服务端说可用但前端无执行器的通用指令不展示,并留痕便于排查。
   const slashCommands = React.useMemo(() => {
-    const known = availableSlashCommands.filter((command) => command.name in slashExecutors);
+    const runnable = (command: SlashCommandDto) =>
+      command.executionTarget === "engine" ? Boolean(command.commandId) : command.name in slashExecutors;
+    const known = availableSlashCommands.filter(runnable);
     if (known.length !== availableSlashCommands.length) {
-      const missing = availableSlashCommands.filter((c) => !(c.name in slashExecutors)).map((c) => c.name);
+      const missing = availableSlashCommands.filter((c) => !runnable(c)).map((c) => `${c.source} /${c.invocation}`);
       console.warn("[slash-commands] 服务端清单存在前端未实现的指令,已隐藏:", missing);
     }
     return known;
   }, [availableSlashCommands, slashExecutors]);
   const handleSlashCommand = React.useCallback(
-    async (name: string, argument: string) => {
-      return await slashExecutors[name]?.(argument);
+    async (command: SlashCommandDto, argument: string, composer: SlashCommandComposer) => {
+      if (command.executionTarget === "engine") return await runEngineCommand(command, argument);
+      return await slashExecutors[command.name]?.(argument, composer);
     },
-    [slashExecutors],
+    [runEngineCommand, slashExecutors],
   );
 
   const handleStop = React.useCallback(async () => {
@@ -2077,6 +2187,8 @@ const ConversationPaneView = React.memo(function ConversationPaneView({
           {focused ? <TtsPlayBar /> : null}
           {/* pi 引擎瞬态状态条(P5):按窗格各自订阅本会话状态,分栏互不串扰。 */}
           <EngineStatusBar conversationId={activeId} />
+          {/* 插件界面(P5.5):对话框卡、状态条目、挂件。同样按窗格订阅。 */}
+          <EnginePluginPanel conversationId={activeId} />
           {/* 语音模式横幅(免提对话循环;关闭时不渲染)。 */}
           {voiceActive && activeId ? (
             <VoiceModeBanner onEnd={() => voiceMode.stop()} onRetry={handleToggleVoiceMode} />
@@ -2480,7 +2592,7 @@ function ConversationsPageInner() {
         undefined,
         { timeout: 120_000 },
       );
-      // 有活跃订阅(当前打开/未来其它页签)才需要重取,refreshConversation 对未订阅 id 空操作
+      // 有活跃订阅(本列/分栏其它列)才需要重取,refreshConversation 对未订阅 id 空操作
       refreshConversation(conversationId);
       refreshList();
     },
@@ -2517,6 +2629,7 @@ function ConversationsPageInner() {
       });
       evictConversations([conversationId]);
       useContainerTabsStore.getState().forgetConversation(conversationId);
+      useEditingStore.getState().endEditMany([conversationId]);
       if (conversationId === activeId) {
         setActiveId(null);
         setHomeDraftId(createHomeDraftId());
@@ -2535,6 +2648,7 @@ function ConversationsPageInner() {
         ids: conversationIds,
       });
       evictConversations(conversationIds);
+      useEditingStore.getState().endEditMany(conversationIds);
       for (const id of conversationIds) useContainerTabsStore.getState().forgetConversation(id);
       if (activeId && conversationIds.includes(activeId)) {
         setActiveId(null);
@@ -2718,221 +2832,236 @@ function ConversationsPageInner() {
   };
 
   return (
-    <SidebarProvider defaultOpen className="h-svh overflow-hidden">
-      <GlobalDropZone
-        draftKey={focusedDraftKey}
-        disabled={focusedDetailLoading || Boolean(focusedDetailError)}
-      />
-      <RenameConversationDialog
-        open={renameOpen}
-        onOpenChange={setRenameOpen}
-        currentTitle={conversations.find((c) => c.id === activeId)?.title ?? ""}
-        onConfirm={(nextTitle) => {
-          if (!activeId) return;
-          void handleUpdateConversationTitle(activeId, nextTitle);
-        }}
-      />
-      <ConversationSidebar
-        conversations={containerConversations}
-        activeId={activeId}
-        loading={loading}
-        error={error}
-        hasMore={hasMore}
-        loadMore={loadMore}
-        userName={
-          settings?.displaySetting.userNickname?.trim() || t("conversations.user.default_name")
-        }
-        userAvatar={settings?.displaySetting.userAvatar}
-        assistants={assistants}
-        assistantTags={settings?.assistantTags ?? []}
-        currentAssistantId={currentAssistantId}
-        onSelect={handleSelect}
-        onAssistantChange={handleAssistantChange}
-        onPin={handleTogglePinConversation}
-        onRegenerateTitle={handleRegenerateConversationTitle}
-        onMoveToAssistant={handleMoveConversation}
-        onUpdateTitle={handleUpdateConversationTitle}
-        onDelete={handleDeleteConversation}
-        onDeleteMany={handleDeleteConversations}
-        onCreateConversation={handleCreateConversation}
-        webAuthEnabled={settings?.webServerJwtEnabled === true}
-      />
-      <SidebarInset className="flex min-h-svh flex-col overflow-hidden bg-transparent pt-1.5 pr-2 pb-2 pl-2">
-        {/* I1 窗控带:与画布同色(透明露底),右缘窗控钮;I4 减高 1/3(pt-1.5+22=28px),
-            与侧栏品牌行(h-7 上提 4px)垂直中心平齐。浏览器预览下组件返回 null。 */}
-        <WindowControlsBar />
-        {/* NewMax 内容列 = on-surface 着色 wrapper(撞色带):一级标签行浮在带顶,
-            下方白面板盖住其余部分,于是"带"只在标签行处露出;四周 SidebarInset 的
-            pt/pr/pb/pl 留出画布边距(左侧即侧栏与面板之间的 gap)。
-            L 轮分区模型:分栏时每组是一块同款"撞色带 + 白面板"的独立单元(自己的一级
-            标签栏只列本组成员 + 自己的内容列),与二级分栏"每列一条会话标签栏"同构;
-            组间由画布色缝隙分隔 —— "两个组"是比"同组两列"更重的边界。 */}
-        {groups.length === 1 || isMobile ? (
-          <div className="relative isolate flex min-h-0 flex-1 flex-col rounded-[18px] bg-[var(--ds-on-surface)] pt-[2px]">
-            {/* 一级容器标签行:窗控/拖拽由上方 WindowControlsBar 负责,本行纯交互。
-                z-[3] 压过白面板的 elevation-100 外环阴影(NewMax 同款层级):否则那道
-                0.5px 暗环会横穿焦点标签与面板的连接处,连体处凭空多出一条缝。 */}
-            <div className="relative z-[3] flex h-[31px] shrink-0 items-end gap-1 px-1">
-              <CollapsedSidebarTrigger />
-              <div className="relative flex h-full min-w-0 flex-1 items-end">
-                <ContainerTabBar
-                  group={groups[0] ?? [CHAT_CONTAINER]}
-                  groupIndex={0}
-                  ghostTabs={ghostTabs}
-                  headerTrailing={<ContainerPlusMenu />}
-                />
-              </div>
-            </div>
-            {/* 白色圆角内容面板:surface-200 底 + elevation-100,盖住撞色带主体,
-                焦点页签经连接条与面板连体;底部圆角与 wrapper 的 18px 对齐。
-                分栏:面板内是 1..MAX_PANES 个会话列(同容器的二级窗格)+ 工作台面板的横向可调组。 */}
-            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] rounded-b-[18px] bg-[var(--ds-surface-200)] shadow-[var(--ds-elevation-100)]">
-              {!isMobile ? (
-                <ResizablePanelGroup orientation="horizontal" className="min-h-0 flex-1">
-                  {columns.map((column, index) => (
-                    <React.Fragment key={`${column.container}:${column.paneIndex}`}>
-                      {index > 0 ? <ResizableHandle /> : null}
-                      <ResizablePanel
-                        id={`conversation-column-${column.container}-${column.paneIndex}`}
-                        minSize="18%"
-                        className="flex min-h-0 flex-col"
-                      >
-                        {renderColumn(column)}
-                      </ResizablePanel>
-                    </React.Fragment>
-                  ))}
-                  <ResizableHandle
-                    withHandle
-                    className={cn(!hasWorkbenchPanel && "pointer-events-none opacity-0")}
+    <div className="flex h-svh flex-col overflow-hidden bg-background">
+      {/* 顶带(用户产品决策):Logo 品牌行 + 窗口控制钮直接坐在画布上,不属于任何卡片;
+          侧栏卡片自其下方(头像行)起。整带即窗口拖拽区,双击最大化行为不变。
+          data-app-titlebar:窗口 chrome 的标记——设置模态遮罩从带下缘起算,模态打开时
+          这条带豁免 body 级 pointer-events 锁(app.css),始终可拖可点。 */}
+      <div
+        data-app-titlebar=""
+        {...windowDragRegionProps()}
+        className="flex h-[var(--app-band-h)] shrink-0 select-none items-start"
+      >
+        {/* 三页同源坐标:品牌行左 16px/距顶 4px(= 设置/图像页的 px-4 pt-1),窗控
+            mt-1.5/mr-2 与两页逐字相同(距顶 6px/右 8px)——顶带只是换了宿主,Logo 与
+            [– □ ✕] 的位置高度不变。 */}
+        <SidebarBrandRow className="ml-4 mt-1" />
+        <WindowControlsBar className="ml-auto mt-1.5 mr-2" />
+      </div>
+      <SidebarProvider defaultOpen className="relative min-h-0 flex-1 overflow-hidden">
+        <GlobalDropZone
+          draftKey={focusedDraftKey}
+          disabled={focusedDetailLoading || Boolean(focusedDetailError)}
+        />
+        <RenameConversationDialog
+          open={renameOpen}
+          onOpenChange={setRenameOpen}
+          currentTitle={conversations.find((c) => c.id === activeId)?.title ?? ""}
+          onConfirm={(nextTitle) => {
+            if (!activeId) return;
+            void handleUpdateConversationTitle(activeId, nextTitle);
+          }}
+        />
+        <ConversationSidebar
+          conversations={containerConversations}
+          activeId={activeId}
+          loading={loading}
+          error={error}
+          hasMore={hasMore}
+          loadMore={loadMore}
+          userName={
+            settings?.displaySetting.userNickname?.trim() || t("conversations.user.default_name")
+          }
+          userAvatar={settings?.displaySetting.userAvatar}
+          assistants={assistants}
+          assistantTags={settings?.assistantTags ?? []}
+          currentAssistantId={currentAssistantId}
+          onSelect={handleSelect}
+          onAssistantChange={handleAssistantChange}
+          onPin={handleTogglePinConversation}
+          onRegenerateTitle={handleRegenerateConversationTitle}
+          onMoveToAssistant={handleMoveConversation}
+          onUpdateTitle={handleUpdateConversationTitle}
+          onDelete={handleDeleteConversation}
+          onDeleteMany={handleDeleteConversations}
+          onCreateConversation={handleCreateConversation}
+          webAuthEnabled={settings?.webServerJwtEnabled === true}
+        />
+        <SidebarInset className="flex min-h-0 flex-1 flex-col overflow-hidden bg-transparent pr-2 pb-2 pl-2">
+          {/* 窗控与品牌行已上移到画布顶带;此处只余主卡。 */}
+          {/* 内容列 = on-surface 着色 wrapper(撞色带):一级标签行浮在带顶,
+              下方白面板盖住其余部分,于是"带"只在标签行处露出;四周 SidebarInset 的
+              pt/pr/pb/pl 留出画布边距(左侧即侧栏与面板之间的 gap)。
+              L 轮分区模型:分栏时每组是一块同款"撞色带 + 白面板"的独立单元(自己的一级
+              标签栏只列本组成员 + 自己的内容列),与二级分栏"每列一条会话标签栏"同构;
+              组间由画布色缝隙分隔 —— "两个组"是比"同组两列"更重的边界。 */}
+          {groups.length === 1 || isMobile ? (
+            <div className="relative isolate flex min-h-0 flex-1 flex-col rounded-[18px] bg-[var(--ds-on-surface)] pt-[2px]">
+              {/* 一级容器标签行:窗控/拖拽由上方 WindowControlsBar 负责,本行纯交互。
+                  z-[3] 压过白面板的 elevation-100 外环阴影:否则那道
+                  0.5px 暗环会横穿焦点标签与面板的连接处,连体处凭空多出一条缝。 */}
+              <div className="relative z-[3] flex h-[31px] shrink-0 items-end gap-1 px-1">
+                <CollapsedSidebarTrigger />
+                <div className="relative flex h-full min-w-0 flex-1 items-end">
+                  <ContainerTabBar
+                    group={groups[0] ?? [CHAT_CONTAINER]}
+                    groupIndex={0}
+                    ghostTabs={ghostTabs}
+                    headerTrailing={<ContainerPlusMenu />}
                   />
-                  <ResizablePanel
-                    id="workbench-panel"
-                    defaultSize="0%"
-                    minSize={`${WORKBENCH_MIN_WIDTH_PCT}%`}
-                    maxSize="60%"
-                    collapsible
-                    collapsedSize="0%"
-                    panelRef={workbenchPanelRef}
-                    onResize={(size) => {
-                      // 只记有效宽度:关闭态/收起吸附产生的 0 不覆盖用户偏好。
-                      if (size.asPercentage >= WORKBENCH_MIN_WIDTH_PCT) {
-                        workbenchWidthRef.current = size.asPercentage;
+                </div>
+              </div>
+              {/* 白色圆角内容面板:surface-200 底 + elevation-100,盖住撞色带主体,
+                  焦点页签经连接条与面板连体;底部圆角与 wrapper 的 18px 对齐。
+                  分栏:面板内是 1..MAX_PANES 个会话列(同容器的二级窗格)+ 工作台面板的横向可调组。 */}
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] rounded-b-[18px] bg-[var(--ds-surface-200)] shadow-[var(--ds-elevation-100)]">
+                {!isMobile ? (
+                  <ResizablePanelGroup orientation="horizontal" className="min-h-0 flex-1">
+                    {columns.map((column, index) => (
+                      <React.Fragment key={`${column.container}:${column.paneIndex}`}>
+                        {index > 0 ? <ResizableHandle /> : null}
+                        <ResizablePanel
+                          id={`conversation-column-${column.container}-${column.paneIndex}`}
+                          minSize="18%"
+                          className="flex min-h-0 flex-col"
+                        >
+                          {renderColumn(column)}
+                        </ResizablePanel>
+                      </React.Fragment>
+                    ))}
+                    <ResizableHandle
+                      withHandle
+                      className={cn(!hasWorkbenchPanel && "pointer-events-none opacity-0")}
+                    />
+                    <ResizablePanel
+                      id="workbench-panel"
+                      defaultSize="0%"
+                      minSize={`${WORKBENCH_MIN_WIDTH_PCT}%`}
+                      maxSize="60%"
+                      collapsible
+                      collapsedSize="0%"
+                      panelRef={workbenchPanelRef}
+                      onResize={(size) => {
+                        // 只记有效宽度:关闭态/收起吸附产生的 0 不覆盖用户偏好。
+                        if (size.asPercentage >= WORKBENCH_MIN_WIDTH_PCT) {
+                          workbenchWidthRef.current = size.asPercentage;
+                        }
+                      }}
+                      className="flex min-h-0 flex-col"
+                    >
+                      {panel ? (
+                        <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
+                      ) : null}
+                    </ResizablePanel>
+                  </ResizablePanelGroup>
+                ) : (
+                  // 窄屏不分栏:只渲染焦点列(其它列的状态保留,回宽屏即恢复)。
+                  renderColumn(
+                    columns.find(
+                      (column) =>
+                        column.container === activeContainer && column.paneIndex === focusedPaneIndex,
+                    ) ?? columns[0]!,
+                  )
+                )}
+
+                {isMobile && panel ? (
+                  <Drawer
+                    open={hasWorkbenchPanel}
+                    onOpenChange={(open) => {
+                      if (!open) {
+                        closePanel();
                       }
                     }}
-                    className="flex min-h-0 flex-col"
+                    direction="bottom"
                   >
-                    {panel ? (
+                    <DrawerContent className="h-[85vh] max-h-[85vh]">
                       <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-                    ) : null}
-                  </ResizablePanel>
-                </ResizablePanelGroup>
-              ) : (
-                // 窄屏不分栏:只渲染焦点列(其它列的状态保留,回宽屏即恢复)。
-                renderColumn(
-                  columns.find(
-                    (column) =>
-                      column.container === activeContainer && column.paneIndex === focusedPaneIndex,
-                  ) ?? columns[0]!,
-                )
-              )}
-
-              {isMobile && panel ? (
-                <Drawer
-                  open={hasWorkbenchPanel}
-                  onOpenChange={(open) => {
-                    if (!open) {
-                      closePanel();
-                    }
-                  }}
-                  direction="bottom"
-                >
-                  <DrawerContent className="h-[85vh] max-h-[85vh]">
-                    <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-                  </DrawerContent>
-                </Drawer>
-              ) : null}
+                    </DrawerContent>
+                  </Drawer>
+                ) : null}
+              </div>
             </div>
-          </div>
-        ) : (
-          // L 轮分区模型分栏:每组 = 撞色带 wrapper(自己的一级标签栏,渲染本组全部
-          // 标签)+ 白面板(该组焦点容器的二级列);工作台面板与组并列可调。"新建容器"
-          // 入口只在全局焦点组的标签栏上。
-          <ResizablePanelGroup orientation="horizontal" className="relative isolate flex min-h-0 flex-1" groupRef={outerGroupRef}>
-            {groups.map((group, groupIndex) => {
-              const focus = group.includes(activeContainer) ? activeContainer : group[0]!;
-              const groupColumns = columns.filter((column) => column.container === focus);
-              return (
-                // 面板 id 按下标而非焦点容器命名:焦点容器随用户点击切换,若 id 跟着换,
-                // v4 视作新面板注册,宽度记忆全丢。
-                <React.Fragment key={groupIndex}>
-                  {groupIndex > 0 ? (
-                    <ResizableHandle className="w-1.5 bg-transparent after:w-1.5" />
-                  ) : null}
-                  <ResizablePanel
-                    id={`group-panel-${groupIndex}`}
-                    minSize="18%"
-                    className="flex min-h-0 flex-col"
-                  >
-                    <div className="relative isolate flex min-h-0 flex-1 flex-col rounded-[18px] bg-[var(--ds-on-surface)] pt-[2px]">
-                      {/* z-[3] 同单组分支:压过面板阴影外环,连体处不出缝(见上方注释) */}
-                      <div className="relative z-[3] flex h-[31px] shrink-0 items-end gap-1 px-1">
-                        <div className="relative flex h-full min-w-0 flex-1 items-end">
-                          <ContainerTabBar
-                            group={group}
-                            groupIndex={groupIndex}
-                            ghostTabs={group.includes(activeContainer) ? ghostTabs : []}
-                            headerTrailing={group.includes(activeContainer) ? <ContainerPlusMenu /> : null}
-                          />
+          ) : (
+            // L 轮分区模型分栏:每组 = 撞色带 wrapper(自己的一级标签栏,渲染本组全部
+            // 标签)+ 白面板(该组焦点容器的二级列);工作台面板与组并列可调。"新建容器"
+            // 入口只在全局焦点组的标签栏上。
+            <ResizablePanelGroup orientation="horizontal" className="relative isolate flex min-h-0 flex-1" groupRef={outerGroupRef}>
+              {groups.map((group, groupIndex) => {
+                const focus = group.includes(activeContainer) ? activeContainer : group[0]!;
+                const groupColumns = columns.filter((column) => column.container === focus);
+                return (
+                  // 面板 id 按下标而非焦点容器命名:焦点容器随用户点击切换,若 id 跟着换,
+                  // v4 视作新面板注册,宽度记忆全丢。
+                  <React.Fragment key={groupIndex}>
+                    {groupIndex > 0 ? (
+                      <ResizableHandle className="w-1.5 bg-transparent after:w-1.5" />
+                    ) : null}
+                    <ResizablePanel
+                      id={`group-panel-${groupIndex}`}
+                      minSize="18%"
+                      className="flex min-h-0 flex-col"
+                    >
+                      <div className="relative isolate flex min-h-0 flex-1 flex-col rounded-[18px] bg-[var(--ds-on-surface)] pt-[2px]">
+                        {/* z-[3] 同单组分支:压过面板阴影外环,连体处不出缝(见上方注释) */}
+                        <div className="relative z-[3] flex h-[31px] shrink-0 items-end gap-1 px-1">
+                          <div className="relative flex h-full min-w-0 flex-1 items-end">
+                            <ContainerTabBar
+                              group={group}
+                              groupIndex={groupIndex}
+                              ghostTabs={group.includes(activeContainer) ? ghostTabs : []}
+                              headerTrailing={group.includes(activeContainer) ? <ContainerPlusMenu /> : null}
+                            />
+                          </div>
+                        </div>
+                        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] rounded-b-[18px] bg-[var(--ds-surface-200)] shadow-[var(--ds-elevation-100)]">
+                          <ResizablePanelGroup orientation="horizontal" className="min-h-0 flex-1">
+                            {groupColumns.map((column, index) => (
+                              <React.Fragment key={`${column.container}:${column.paneIndex}`}>
+                                {index > 0 ? <ResizableHandle /> : null}
+                                <ResizablePanel
+                                  id={`conversation-column-${column.container}-${column.paneIndex}`}
+                                  minSize="18%"
+                                  className="flex min-h-0 flex-col"
+                                >
+                                  {renderColumn(column)}
+                                </ResizablePanel>
+                              </React.Fragment>
+                            ))}
+                          </ResizablePanelGroup>
                         </div>
                       </div>
-                      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] rounded-b-[18px] bg-[var(--ds-surface-200)] shadow-[var(--ds-elevation-100)]">
-                        <ResizablePanelGroup orientation="horizontal" className="min-h-0 flex-1">
-                          {groupColumns.map((column, index) => (
-                            <React.Fragment key={`${column.container}:${column.paneIndex}`}>
-                              {index > 0 ? <ResizableHandle /> : null}
-                              <ResizablePanel
-                                id={`conversation-column-${column.container}-${column.paneIndex}`}
-                                minSize="18%"
-                                className="flex min-h-0 flex-col"
-                              >
-                                {renderColumn(column)}
-                              </ResizablePanel>
-                            </React.Fragment>
-                          ))}
-                        </ResizablePanelGroup>
-                      </div>
-                    </div>
-                  </ResizablePanel>
-                </React.Fragment>
-              );
-            })}
-            <ResizableHandle
-              withHandle
-              className={cn("w-1.5 bg-transparent after:w-1.5", !hasWorkbenchPanel && "pointer-events-none opacity-0")}
-            />
-            <ResizablePanel
-              id="workbench-panel"
-              defaultSize="0%"
-              minSize={`${WORKBENCH_MIN_WIDTH_PCT}%`}
-              maxSize="60%"
-              collapsible
-              collapsedSize="0%"
-              panelRef={workbenchPanelRef}
-              onResize={(size) => {
-                // 只记有效宽度:关闭态/收起吸附产生的 0 不覆盖用户偏好。
-                if (size.asPercentage >= WORKBENCH_MIN_WIDTH_PCT) {
-                  workbenchWidthRef.current = size.asPercentage;
-                }
-              }}
-              className="flex min-h-0 flex-col"
-            >
-              {panel ? (
-                <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-              ) : null}
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        )}
-      </SidebarInset>
-    </SidebarProvider>
+                    </ResizablePanel>
+                  </React.Fragment>
+                );
+              })}
+              <ResizableHandle
+                withHandle
+                className={cn("w-1.5 bg-transparent after:w-1.5", !hasWorkbenchPanel && "pointer-events-none opacity-0")}
+              />
+              <ResizablePanel
+                id="workbench-panel"
+                defaultSize="0%"
+                minSize={`${WORKBENCH_MIN_WIDTH_PCT}%`}
+                maxSize="60%"
+                collapsible
+                collapsedSize="0%"
+                panelRef={workbenchPanelRef}
+                onResize={(size) => {
+                  // 只记有效宽度:关闭态/收起吸附产生的 0 不覆盖用户偏好。
+                  if (size.asPercentage >= WORKBENCH_MIN_WIDTH_PCT) {
+                    workbenchWidthRef.current = size.asPercentage;
+                  }
+                }}
+                className="flex min-h-0 flex-col"
+              >
+                {panel ? (
+                  <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
+                ) : null}
+              </ResizablePanel>
+            </ResizablePanelGroup>
+          )}
+        </SidebarInset>
+        </SidebarProvider>
+    </div>
   );
 }

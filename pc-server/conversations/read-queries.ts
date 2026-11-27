@@ -9,7 +9,7 @@
 // - 返回的对象是一次性快照，**不得修改**——它们不在 working set 里，改了既不持久化也不广播。
 import type { Database } from "bun:sqlite";
 import type { Conversation } from "../foundation/types";
-import { safeParseJsonArray } from "./index";
+import { parseExtensionSelection, safeParseJsonArray } from "./index";
 
 /** 会话元数据（messages 恒为空数组）。形状与 Conversation 一致以复用 toListDto 等既有转换。 */
 export type ConversationMeta = Conversation;
@@ -28,6 +28,7 @@ interface MetaRow {
   workspace_id: string | null;
   workspace_cwd: string | null;
   engine_compactions: string | null;
+  extension_selection: string | null;
 }
 
 function parseIdArray(raw: string | undefined): string[] {
@@ -60,10 +61,11 @@ function rowToMeta(row: MetaRow): ConversationMeta {
     workspaceId: row.workspace_id ?? null,
     workspaceCwd: row.workspace_cwd ?? null,
     engineCompactions: safeParseJsonArray(row.engine_compactions),
+    extensionSelection: parseExtensionSelection(row.extension_selection),
   };
 }
 
-const META_COLUMNS = "id, assistant_id, title, system_prompt, suggestions, is_pinned, create_at, update_at, mode_injection_ids, lorebook_ids, workspace_id, workspace_cwd, engine_compactions";
+const META_COLUMNS = "id, assistant_id, title, system_prompt, suggestions, is_pinned, create_at, update_at, mode_injection_ids, lorebook_ids, workspace_id, workspace_cwd, engine_compactions, extension_selection";
 
 /**
  * 某助手的全部会话元数据，ORDER BY create_at DESC, id DESC——
@@ -121,6 +123,15 @@ export function pagedConversationMetas(db: Database, assistantId: string, offset
 export function countConversations(db: Database): number {
   const row = db.prepare("SELECT COUNT(*) AS n FROM pc_conversation").get() as { n: number } | null;
   return row?.n ?? 0;
+}
+
+/** 会话记录引用的助手 id → 会话数(数据恢复页扫描用)。行内 assistant_id 恒非空
+ *  (建会话必填),无需过滤;排序按会话数降序让"恢复哪个"的优先级一目了然。 */
+export function countConversationsByAssistant(db: Database): { assistantId: string; count: number }[] {
+  const rows = db.prepare(
+    "SELECT assistant_id AS assistantId, COUNT(*) AS count FROM pc_conversation GROUP BY assistant_id ORDER BY count DESC",
+  ).all() as Array<{ assistantId: string; count: number }>;
+  return rows.map((row) => ({ assistantId: row.assistantId, count: row.count }));
 }
 
 export function conversationExistsInDb(db: Database, conversationId: string): boolean {

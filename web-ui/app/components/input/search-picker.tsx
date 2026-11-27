@@ -2,7 +2,7 @@ import * as React from "react";
 
 import { useMutation } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
-import { ChevronDown, Earth, LoaderCircle, Search, Sparkles } from "lucide-react";
+import { ChevronDown, Earth, LoaderCircle, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
@@ -50,6 +50,7 @@ const SEARCH_SERVICE_LABELS: Record<string, string> = {
   grok: "Grok",
   tinyfish: "Tinyfish",
   serper: "Serper",
+  deepseek: "DeepSeek",
   custom_js: "Custom JS",
 };
 
@@ -311,7 +312,7 @@ export function SearchPickerButtonImpl({ disabled = false, className }: SearchPi
                     if (visibleServices.length === 0) {
                       return (
                         <div className="rounded-md border border-dashed px-3 py-8 text-center text-sm text-muted-foreground">
-                          没有可用的搜索服务。请前往设置 → 搜索服务，配置 API Key 并通过测试。
+                          {t("search.empty_hint")}
                         </div>
                       );
                     }

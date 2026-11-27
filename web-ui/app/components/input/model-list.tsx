@@ -6,6 +6,9 @@ import { toast } from "sonner";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { ReasoningSubmenu, useCurrentReasoningLabel } from "~/components/input/reasoning-picker";
+import { usePaneContainer } from "~/components/workspace/pane-container-context";
+import { CHAT_CONTAINER } from "~/stores/container-tabs-store";
+import type { ComposerPickerRequest } from "~/lib/client-commands";
 import { getModelDisplayName } from "~/lib/display";
 import { refreshSettingsStore } from "~/lib/settings-sync";
 import { cn } from "~/lib/utils";
@@ -23,15 +26,17 @@ import {
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 
-// 模型选择(前端重构R2,复刻 NewMax ModelSelector):推翻 A2 的大弹层(供应商 chips+
+// 模型选择(前端重构R2,复刻参考项目 ModelSelector):推翻 A2 的大弹层(供应商 chips+
 // 模型卡列表+滑杆,会被推理区撑出窗口),改为紧凑级联菜单——供应商为父项、模型列表
 // 是子菜单,末尾分割线+思考强度子菜单。Radix DropdownMenuSub 原生做碰撞翻转与
-// 高度收敛,弹层溢出 bug 就此消除。收藏组置顶(NewMax 无此功能,保留我们的)。
+// 高度收敛,弹层溢出 bug 就此消除。收藏组置顶(参考项目无此功能,保留我们的)。
 
 export interface ModelListProps {
   disabled?: boolean;
   className?: string;
   onChanged?: (model: ProviderModel) => void;
+  /** /model、/thinking 指令打开菜单的请求(thinking 顺带展开思考强度子菜单)。 */
+  openRequest?: ComposerPickerRequest | null;
 }
 
 interface ModelSection {
@@ -40,7 +45,7 @@ interface ModelSection {
   models: ProviderModel[];
 }
 
-/** ds-menu-item 的左侧勾选槽(NewMax DsMenuItem 的 active 形态,18px 定宽)。 */
+/** ds-menu-item 的左侧勾选槽(参考项目 DsMenuItem 的 active 形态,18px 定宽)。 */
 function CheckSlot({ active }: { active: boolean }) {
   return (
     <span className="flex w-[18px] shrink-0 items-center justify-center">
@@ -108,15 +113,35 @@ function ModelMenuItem({
   );
 }
 
-export function ModelListImpl({ disabled = false, className, onChanged }: ModelListProps) {
+export function ModelListImpl({ disabled = false, className, onChanged, openRequest }: ModelListProps) {
   const { t } = useTranslation("input");
   const { settings, currentAssistant } = useCurrentAssistant();
-  // 模型胶囊尾缀展示当前思考强度(NewMax 形态);菜单末尾是思考强度子菜单。
+  // 模型胶囊尾缀展示当前思考强度(参考项目形态);菜单末尾是思考强度子菜单。
   const reasoningLabel = useCurrentReasoningLabel();
 
   const [updatingModelId, setUpdatingModelId] = React.useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const [reasoningOpen, setReasoningOpen] = React.useState(false);
+  // 只认新来的请求:挂载时已有的请求视为处理过,重挂载不会把菜单再弹一次。
+  const handledRequest = React.useRef(openRequest?.seq ?? 0);
+  React.useEffect(() => {
+    if (!openRequest || openRequest.seq === handledRequest.current) return;
+    handledRequest.current = openRequest.seq;
+    if (openRequest.picker !== "model" && openRequest.picker !== "thinking") return;
+    if (disabled || !currentAssistant) return;
+    setMenuOpen(true);
+    setReasoningOpen(openRequest.picker === "thinking");
+  }, [currentAssistant, disabled, openRequest]);
+  const handleMenuOpenChange = React.useCallback((open: boolean) => {
+    setMenuOpen(open);
+    if (!open) setReasoningOpen(false);
+  }, []);
 
   const currentModelId = currentAssistant?.chatModelId ?? settings?.chatModelId ?? null;
+  // Claude 订阅(Pro/Max,chatCapable=false)仅工作区可选:聊天列的选择器隐藏该供应商
+  // (宿主引擎的 resolve 闸门同样拒绝),工作区列走 pi 引擎不经宿主闸门,照常展示。
+  const paneContainer = usePaneContainer();
+  const isWorkspacePane = paneContainer !== CHAT_CONTAINER;
   const favoriteModelIds = React.useMemo(
     () => settings?.favoriteModels ?? [],
     [settings?.favoriteModels],
@@ -126,22 +151,30 @@ export function ModelListImpl({ disabled = false, className, onChanged }: ModelL
   const allModels = React.useMemo(() => {
     if (!settings) return [];
     return settings.providers
-      .filter((provider) => provider.enabled)
+      .filter(
+        (provider) =>
+          provider.enabled &&
+          (isWorkspacePane || provider.oauthStatus?.chatCapable !== false),
+      )
       .flatMap((provider) => provider.models)
       .filter((model) => model.type === "CHAT");
-  }, [settings]);
+  }, [settings, isWorkspacePane]);
 
   const sections = React.useMemo<ModelSection[]>(() => {
     if (!settings) return [];
     return settings.providers
-      .filter((provider) => provider.enabled)
+      .filter(
+        (provider) =>
+          provider.enabled &&
+          (isWorkspacePane || provider.oauthStatus?.chatCapable !== false),
+      )
       .map((provider) => ({
         providerId: provider.id,
         providerName: provider.name,
         models: provider.models.filter((model) => model.type === "CHAT"),
       }))
       .filter((section) => section.models.length > 0);
-  }, [settings]);
+  }, [settings, isWorkspacePane]);
 
   const favoriteModels = React.useMemo(
     () =>
@@ -229,7 +262,7 @@ export function ModelListImpl({ disabled = false, className, onChanged }: ModelL
     ));
 
   return (
-    <DropdownMenu>
+    <DropdownMenu open={menuOpen} onOpenChange={handleMenuOpenChange}>
       <DropdownMenuTrigger asChild>
         <Button
           type="button"
@@ -294,7 +327,7 @@ export function ModelListImpl({ disabled = false, className, onChanged }: ModelL
             ))}
           </>
         )}
-        <ReasoningSubmenu disabled={disabled} />
+        <ReasoningSubmenu disabled={disabled} open={reasoningOpen} onOpenChange={setReasoningOpen} />
       </DropdownMenuContent>
     </DropdownMenu>
   );

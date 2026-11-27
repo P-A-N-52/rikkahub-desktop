@@ -11,6 +11,9 @@
  * 默认键表与类型来自前后端共享的纯 TypeScript 模块。
  */
 import { KEYBINDING_ORDER } from "@server/shared/keybindings";
+import { getSystemInfoSnapshot } from "~/lib/system-info";
+export const IS_MAC_PLATFORM = getSystemInfoSnapshot().platform === "macos";
+
 export { defaultKeybindings, KEYBINDING_ORDER } from "@server/shared/keybindings";
 import type { KeybindingAction, KeybindingEntry } from "~/types/settings";
 
@@ -101,7 +104,7 @@ export function isValidBinding(tokens: string[]): boolean {
 }
 
 /** 单个 token 的显示文本。 */
-export function formatToken(token: string, platform: string): string {
+export function formatToken(token: string, platform = getSystemInfoSnapshot().platform): string {
   switch (token) {
     case "Ctrl": return "Ctrl";
     case "Alt": return platform === "macos" ? "Option" : "Alt";
@@ -111,18 +114,18 @@ export function formatToken(token: string, platform: string): string {
     case "Down": return "↓";
     case "Left": return "←";
     case "Right": return "→";
-    case "Enter": return "↵";
-    case "Backspace": return "⌫";
-    case "Delete": return "Del";
-    case "Escape": return "Esc";
+    case "Enter": return platform === "macos" ? "return" : "↵";
+    case "Backspace": return platform === "macos" ? "delete" : "⌫";
+    case "Delete": return platform === "macos" ? "delete" : "Del";
+    case "Escape": return platform === "macos" ? "esc" : "Esc";
     case "Tab": return "⇥";
-    case "Space": return "Space";
+    case "Space": return platform === "macos" ? "␣" : "Space";
     default: return token;
   }
 }
 
 /** 完整 binding 的显示文本,如 "Ctrl+N"、"Alt+↑"、"F2"。 */
-export function formatBinding(tokens: string[] | undefined, platform: string): string {
+export function formatBinding(tokens: string[] | undefined, platform = getSystemInfoSnapshot().platform): string {
   if (!tokens || tokens.length === 0) return "";
   return normalizeTokens(tokens).map((token) => formatToken(token, platform)).join("+");
 }

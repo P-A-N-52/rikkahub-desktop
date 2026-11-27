@@ -1,40 +1,36 @@
 {
   "commands": {
     "menu_label": "斜杠指令",
+    "group_app": "通用",
+    "group_engine": "引擎",
     "compact": {
       "description": "压缩当前会话上下文",
       "argument_hint": "[额外指示]"
+    },
+    "new": {
+      "description": "新建对话"
+    },
+    "fork": {
+      "description": "从最新一条回复创建分叉"
+    },
+    "name": {
+      "description": "编辑会话标题"
+    },
+    "model": {
+      "description": "切换模型"
+    },
+    "thinking": {
+      "description": "调整思考强度"
+    },
+    "mcp": {
+      "description": "选择本会话用的 MCP 服务"
+    },
+    "skill": {
+      "description": "选择本会话用的技能"
+    },
+    "settings": {
+      "description": "打开设置"
     }
-  },
-  "mcp": {
-    "title": "MCP",
-    "description": "选择当前助手可用的 MCP 服务器",
-    "update_failed": "更新 MCP 设置失败",
-    "unnamed_server": "未命名 MCP 服务器",
-    "tools_enabled": "已启用 {{enabled}}/{{total}} 个工具",
-    "empty": "暂无可用 MCP 服务器"
-  },
-  "injection": {
-    "title": "扩展",
-    "description": "为当前助手启用快捷消息、提示词注入和 Lorebook",
-    "update_failed": "更新扩展设置失败",
-    "tab_quickmessages": "快捷消息",
-    "tab_mode": "提示词注入",
-    "tab_lorebook": "Lorebook",
-    "unnamed_mode": "未命名提示词注入",
-    "unnamed_lorebook": "未命名 Lorebook",
-    "unnamed_quickmessage": "未命名快捷消息",
-    "disabled": "已禁用",
-    "empty_mode": "暂无提示词注入",
-    "empty_lorebook": "暂无 Lorebook",
-    "empty_quickmessages": "暂无快捷消息",
-    "tab_skills": "Skills",
-    "manage": "管理",
-    "empty_skills": "暂无 Skills",
-    "empty_hint": "点击“管理”添加或导入，再回来选择。",
-    "skills_loading": "正在加载 Skills…",
-    "skills_load_failed": "加载 Skills 失败",
-    "retry": "重试"
   },
   "reasoning": {
     "title": "推理",
@@ -91,18 +87,19 @@
   "search": {
     "default_service_label": "搜索",
     "update_search_failed": "更新网络搜索失败",
-    "switch_service_failed": "切换搜索服务失败",
+    "switch_service_failed": "切换搜索引擎失败",
     "update_builtin_failed": "更新内置搜索失败",
     "title": "网络搜索",
-    "description": "配置联网搜索与搜索服务",
+    "description": "配置联网搜索与搜索引擎",
     "builtin_title": "模型内置搜索",
     "builtin_desc": "使用模型原生搜索能力",
     "web_title": "联网搜索",
     "status_enabled": "已启用",
     "status_disabled": "已关闭",
     "unknown": "未知",
-    "empty": "暂无可用搜索服务",
-    "builtin_notice": "当前已启用模型内置搜索，应用搜索服务设置暂不生效。"
+    "empty": "暂无可用搜索引擎",
+    "builtin_notice": "当前已启用模型内置搜索，应用搜索引擎设置暂不生效。",
+    "empty_hint": "没有可用的搜索引擎。请前往「设置 → 网络 → 搜索引擎」，配置 API Key 并通过测试。"
   },
   "chat": {
     "attachment_image": "图片",
@@ -166,7 +163,6 @@
     "failed": "语音识别失败",
     "connect_failed": "语音识别连接失败",
     "mic_denied": "无法访问麦克风",
-    "unsupported": "当前环境不支持麦克风采集，请使用桌面应用或 HTTPS 页面。",
     "start": "语音识别",
     "stop": "停止语音识别",
     "insecure_context": "语音输入需要 HTTPS 或 localhost 环境(当前为非安全上下文,浏览器禁用了麦克风)。"
@@ -196,8 +192,9 @@
     "save_failed": "保存权限档位失败"
   },
   "integrations": {
-    "title": "MCP 与拓展",
-    "description": "为当前助手选择 MCP 工具与拓展能力",
-    "tab_mcp": "MCP"
+    "title": "拓展",
+    "description": "这里的开关只作用于当前会话；新会话默认开哪些，在助手的「拓展管理」里设。",
+    "update_failed": "更新会话的拓展选择失败",
+    "manage": "去设置"
   }
 }

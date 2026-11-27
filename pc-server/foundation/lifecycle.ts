@@ -96,16 +96,6 @@ export function createShutdown(operations: ShutdownOperations): () => Promise<Sh
   };
 }
 
-/** Installed only by server.ts; standalone library/test imports keep fetch unchanged. */
-export function installShutdownFetchInterceptor(): void {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-    const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    const signal = callerSignal ? AbortSignal.any([callerSignal, serverWork.signal]) : serverWork.signal;
-    return originalFetch(input, { ...init, signal });
-  }, originalFetch);
-}
-
 /** A live PPID relationship proves identity without probing an unrelated/reused PID. */
 export function desktopParentPid(value = process.env.RIKKAHUB_PARENT_PID, platform = process.platform, actualParent = process.ppid): number | null {
   if (platform !== "darwin" || value === undefined) return null;

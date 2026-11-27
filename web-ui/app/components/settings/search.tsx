@@ -1,8 +1,8 @@
-// components/settings/search.tsx — 搜索服务分区（19 种服务配置/测试/排序，纯搬迁自 routes/settings.tsx）
+// components/settings/search.tsx — 网络 › 搜索引擎(各类搜索服务的配置/测试/排序)
 
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, Database, Loader2, Plus, Search, Trash2, X, XCircle } from "lucide-react";
+import { CheckCircle2, Database, Link2, Loader2, Plus, X, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { AIIcon } from "~/components/ui/ai-icon";
 import { Button } from "~/components/ui/button";
@@ -12,17 +12,38 @@ import { Textarea } from "~/components/ui/textarea";
 import { useAutosaveDraft } from "~/hooks/use-autosave-draft";
 import { AutosaveStatusRow } from "~/components/settings/autosave-status";
 import { cn } from "~/lib/utils";
+import { copyItemName } from "~/lib/copy-name";
 import { createId } from "~/lib/id";
+import { patchSettingsLocal, upsertById } from "~/lib/settings-patch";
+import { refreshSettingsStore } from "~/lib/settings-sync";
 import api from "~/services/api";
 import { confirmDialog } from "~/stores/confirm-store";
 import type { SearchServiceOption, Settings } from "~/types";
+// 端点注册表(前后端单源):请求地址框的显隐/placeholder/落点字段/解析预览全部来自同一份拓扑。
+import {
+  customUrlFieldOf,
+  hasCustomServiceEndpoint,
+  hasServiceEndpoint,
+  resolveServiceEndpoint,
+  serviceEndpointBase,
+} from "@server/search/service-endpoints";
+import { resolveSearchDepth, searchDepthSpecOf } from "@server/search/service-depth";
+import { searchSelectionAfterDelete } from "@server/foundation/search-selection";
 import {
   clone,
+  copyRowAction,
+  deleteRowAction,
   moveItem,
   numberText,
   PasswordInput,
-  SectionHeader,
-  SortableRow,
+  SettingsAdvancedSection,
+  SettingsDetailFooter,
+  SettingsDetailHeader,
+  SettingsField,
+  SettingsListAddButton,
+  SettingsListRow,
+  SettingsSplit,
+  SettingsStack,
   textValue,
 } from "~/components/settings/shared";
 
@@ -48,6 +69,7 @@ const SEARCH_SERVICE_TYPE_LABELS: Record<string, string> = {
   grok: "Grok",
   tinyfish: "Tinyfish",
   serper: "Serper",
+  deepseek: "DeepSeek",
   custom_js: "Custom JS",
 };
 
@@ -72,6 +94,7 @@ const SEARCH_SERVICE_CREATABLE_TYPES = [
   "grok",
   "tinyfish",
   "serper",
+  "deepseek",
   "custom_js",
 ] as const;
 
@@ -198,7 +221,7 @@ function SearchApiKeyList({
         );
       })}
       {/* +号独立放底部:所有 key 框只有 input+叉号,等宽;末框不再被+号挤窄。 */}
-      <Button type="button" variant="outline" size="sm" onClick={add} className="w-full justify-center">
+      <Button type="button" variant="tertiary" size="compact" onClick={add} className="w-full justify-center">
         <Plus className="size-4" />
         {t("settings:search.key_add")}
       </Button>
@@ -243,7 +266,6 @@ function toSearchService(value: Record<string, unknown>): SearchServiceOption {
 
 export function SearchSection({
   settings,
-  onSettings,
 }: {
   settings: Settings;
   onSettings: (settings: Settings) => void;
@@ -266,6 +288,9 @@ export function SearchSection({
     Array<{ key: string; status: "ok" | "fail"; failCode?: string; detail?: string }>
   >([]);
   const { t } = useTranslation();
+  const fieldId = React.useId();
+  // 「高级设置」展开态:切换服务不收起,离开本页(重挂载)复位为收起。
+  const [advancedOpen, setAdvancedOpen] = React.useState(false);
 
   // R8-2:防抖自动保存统一走共享三件套 hook(保存窗口内键击不丢,语义见 hook 文件头)。
   const autosave = useAutosaveDraft(
@@ -275,15 +300,7 @@ export function SearchSection({
         draft,
       );
       const savedService = toSearchService(result.service);
-      const exists = settings.searchServices.some(
-        (item) => String(item.id) === String(savedService.id),
-      );
-      const searchServices = exists
-        ? settings.searchServices.map((item) =>
-            String(item.id) === String(savedService.id) ? savedService : item,
-          )
-        : [...settings.searchServices, savedService];
-      onSettings({ ...settings, searchServices });
+      patchSettingsLocal((current) => ({ searchServices: upsertById(current.searchServices, savedService) }));
     },
     { onSaveError: (error) => toast.error((error as Error).message || t("settings:search.autosave_failed")) },
   );
@@ -302,7 +319,7 @@ export function SearchSection({
 
   const patchDraft = (patch: Record<string, unknown>) => {
     autosave.markDirty();
-    setDraft({ ...draft, ...patch });
+    setDraft((current) => ({ ...current, ...patch }));
   };
 
   const moveSearchService = async (from: number, to: number) => {
@@ -312,17 +329,11 @@ export function SearchSection({
       0,
       searchServices.findIndex((item) => item.id === selectedId),
     );
-    const next = { ...settings, searchServices, searchServiceSelected };
-    onSettings(next);
+    patchSettingsLocal({ searchServices, searchServiceSelected });
     await api.post("settings/search/reorder", {
       ids: searchServices.map((item) => item.id),
       selectedId,
     });
-  };
-  const selectService = async (index: number) => {
-    setSelectedId(String(settings.searchServices[index]?.id ?? ""));
-    onSettings({ ...settings, searchServiceSelected: index });
-    await api.post("settings/search/service", { index });
   };
   // 测试前的"确保服务端拿到当前草稿"。原手动 save 与自动保存是两份重复的 POST+合并逻辑,
   // 现统一为 hook 的 persist 体;原顺带改写全局 searchServiceSelected 的行为是自动保存
@@ -334,12 +345,8 @@ export function SearchSection({
       .post<{ service: Record<string, unknown> }>("settings/search/service/detail", service)
       .then((result) => {
         const savedService = toSearchService(result.service);
-        const searchServices = [...settings.searchServices, savedService];
-        onSettings({
-          ...settings,
-          searchServices,
-          searchServiceSelected: searchServices.length - 1,
-        });
+        // 新建只追加并打开编辑,不改对话正在用的搜索服务(与后端一致)。
+        patchSettingsLocal((current) => ({ searchServices: upsertById(current.searchServices, savedService) }));
         setDraft(savedService as unknown as Record<string, unknown>);
         setSelectedId(String(savedService.id));
         setTestResult("");
@@ -387,7 +394,7 @@ export function SearchSection({
         }
         toast.success(t("settings:search.test_ok"));
         // Refresh settings so the "已通过测试" badge updates (server marks testPassed on success).
-        onSettings(await api.get<Settings>("settings"));
+        await refreshSettingsStore();
       } else {
         // 多 key 全部失败:展示汇总 + 每个 key 的失败明细;单 key 失败:直接给出友好原因
         // (如"密钥无效或已过期"),比原来的 "401: {body}" 更易懂。
@@ -416,53 +423,150 @@ export function SearchSection({
       setTesting(false);
     }
   };
-  const remove = async () => {
+  // 复制搜索服务:克隆配置(新 id、「原名 (N)」);testPassed 不随行——同 key 同端点
+  // 的副本照理也能过测,但测试结论是新条目自己的事,让用户自己点一次测试。
+  const copyServiceById = async (targetId: string) => {
+    const target = settings.searchServices.find((item) => String(item.id) === targetId);
+    if (!target) return;
+    const { testPassed: _p, testPassedAt: _t, ...rest } = target as Record<string, unknown>;
+    const next = {
+      ...clone(rest),
+      id: createId(),
+      name: copyItemName(
+        textValue(target.name) || searchServiceLabelForType(textValue(target.type)),
+        new Set(settings.searchServices.map((item) => textValue(item.name) || searchServiceLabelForType(textValue(item.type)))),
+      ),
+    } as Record<string, unknown>;
+    void api
+      .post<{ service: Record<string, unknown> }>("settings/search/service/detail", next)
+      .then((result) => {
+        // 新建只追加并打开编辑,不改对话正在用的搜索服务(与 addService 一致)。
+        patchSettingsLocal((current) => ({ searchServices: upsertById(current.searchServices, toSearchService(result.service)) }));
+        setDraft(toSearchService(result.service) as unknown as Record<string, unknown>);
+        setSelectedId(String(result.service.id));
+        setTestResult("");
+        toast.success(t("settings:search.copied", { name: textValue(next.name) }));
+      })
+      .catch((error: Error) => toast.error(error.message || t("settings:search.copy_failed")));
+  };
+
+  // 删除收口到列表行(右键/悬停「⋯」):按目标行 id 删,不再依赖右侧草稿。
+  const removeById = async (targetId: string) => {
+    const target = settings.searchServices.find((item) => String(item.id) === targetId);
+    if (!target) return;
     if (
       !(await confirmDialog({
         title: t("settings:search.delete_confirm", {
-          name: textValue(draft.name) || textValue(draft.type),
+          name: textValue(target.name) || textValue(target.type),
         }),
         danger: true,
       }))
     )
       return;
-    // 防复活:丢弃待保存脏编辑并等在飞保存收尾,DELETE 不与迟到 POST 乱序(复审 F1)
-    await autosave.discard();
-    await api.delete(`settings/search/service/${encodeURIComponent(String(draft.id))}`);
-    const searchServices = settings.searchServices.filter(
-      (item) => String(item.id) !== String(draft.id),
-    );
-    onSettings({ ...settings, searchServices, searchServiceSelected: 0 });
-    setSelectedId(String(searchServices[0]?.id ?? ""));
-    // 删到空:重对齐 effect 无条目可载,草稿若停留在已删实体上,再编辑一笔就会经
-    // 自动保存复活它。复位为挂载空列表时同款的空白新草稿(复审 F2)。
-    if (!searchServices.length) setDraft(createSearchService());
+    // 防复活:仅当删的是正在编辑的那条才 discard(丢脏编辑+等在飞保存,DELETE 不与迟到 POST 乱序)。
+    const removingActive = String(draft.id) === targetId;
+    if (removingActive) await autosave.discard();
+    await api.delete(`settings/search/service/${encodeURIComponent(targetId)}`);
+    let searchServices: Settings["searchServices"] = [];
+    patchSettingsLocal((current) => {
+      searchServices = current.searchServices.filter((item) => String(item.id) !== targetId);
+      return {
+        searchServices,
+        searchServiceSelected: searchSelectionAfterDelete(
+          current.searchServices,
+          current.searchServiceSelected,
+          targetId,
+        ),
+      };
+    });
+    if (removingActive) {
+      setSelectedId(String(searchServices[0]?.id ?? ""));
+      // 删到空:重对齐 effect 无条目可载,草稿若停留在已删实体上,再编辑一笔就会经
+      // 自动保存复活它。复位为挂载空列表时同款的空白新草稿(复审 F2)。
+      if (!searchServices.length) setDraft(createSearchService());
+    }
     toast.success(t("settings:search.deleted"));
   };
 
+  // B6-1:测试结果紧跟基础字段(测试钮在页头),不被展开的高级区推到页尾。
+  const testPanel =
+    testResult || keyTestEntries.length > 1 ? (
+      <div className="mt-4 space-y-3">
+        {testResult ? (
+          <pre className="max-h-56 overflow-auto rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] p-3 text-xs whitespace-pre-wrap">
+            {testResult}
+          </pre>
+        ) : null}
+        {keyTestEntries.length > 1 ? (
+          <div className="space-y-1.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] p-3">
+            <div className="text-xs font-medium text-[var(--ds-text-secondary)]">
+              {t("settings:search.key_status_title")}
+            </div>
+            {keyTestEntries.map((entry, index) => (
+              <div key={index} className="space-y-0.5">
+                <div className="flex items-center gap-2 text-xs">
+                  {entry.status === "ok" ? (
+                    <CheckCircle2 className="size-3.5 shrink-0 text-[var(--ds-success)]" />
+                  ) : (
+                    <XCircle className="size-3.5 shrink-0 text-[var(--ds-danger)]" />
+                  )}
+                  <code className="font-mono">{entry.key}</code>
+                  <span
+                    className={cn(
+                      "text-[var(--ds-text-secondary)]",
+                      entry.status === "fail" && "text-[var(--ds-danger)]",
+                    )}
+                  >
+                    {entry.status === "ok"
+                      ? t("settings:search.key_ok")
+                      : t(`settings:search.key_fail_${entry.failCode ?? "other"}`)}
+                  </span>
+                </div>
+                {/* issue11:失败时附底层错误原文,便于区分超时/证书/DNS/5xx */}
+                {entry.status === "fail" && entry.detail ? (
+                  <div className="pl-5.5 font-mono text-mini break-all text-[var(--ds-text-secondary)]">
+                    {entry.detail}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    ) : null;
+  const resultCountField = (
+    <SettingsField label={t("settings:search.result_count")} htmlFor={`${fieldId}-result-count`}>
+      <Input
+        id={`${fieldId}-result-count`}
+        className="w-24"
+        inputMode="numeric"
+        value={numberText(draft.resultSize ?? settings.searchCommonOptions.resultSize)}
+        onChange={(event) => patchDraft({ resultSize: Number(event.target.value) || 10 })}
+      />
+    </SettingsField>
+  );
+
   return (
     <>
-      <SectionHeader
-        icon={Search}
-        title={t("settings:search.title")}
-        subtitle={t("settings:search.subtitle")}
-      />
-      <div className="grid gap-6 lg:grid-cols-[280px_minmax(0,1fr)]">
-        <div className="space-y-2 rounded-lg border bg-card p-2">
-          <Button className="w-full justify-start" variant="outline" onClick={addService}>
-            <Plus className="size-4" />
-            {t("settings:search.add")}
-          </Button>
+      <SettingsSplit
+        scroll
+        list={
+          <div className="space-y-1">
+          <SettingsListAddButton label={t("settings:search.add")} onClick={addService} />
           {settings.searchServices.map((service, index) => (
-            <SortableRow
+            <SettingsListRow
               key={String(service.id ?? index)}
               id={String(service.id ?? index)}
               index={index}
               active={String(service.id) === String(draft.id)}
-              onSelect={() => selectService(index)}
+              onSelect={() => setSelectedId(String(service.id ?? ""))}
               onMove={moveSearchService}
+              actions={[
+                copyRowAction(() => copyServiceById(String(service.id ?? ""))),
+                deleteRowAction(() => removeById(String(service.id ?? ""))),
+              ]}
             >
-              <span className="grid min-w-0 grid-cols-[34px_minmax(0,1fr)_36px] items-center gap-3 text-left">
+              <span className="grid min-w-0 grid-cols-[34px_minmax(0,1fr)] items-center gap-3 text-left">
                 <AIIcon
                   name={searchServiceLabelForType(textValue(service.type))}
                   size={30}
@@ -496,44 +600,44 @@ export function SearchSection({
                       {textValue(service.name) ||
                         searchServiceLabelForType(textValue(service.type))}
                     </span>
+                    {hasCustomServiceEndpoint(service as Record<string, unknown>) ? (
+                      // 中转标识:该行配置了自定义请求地址(换根 ≠ 官方地址)。一屏扫过即可
+                      // 辨认哪些服务在走中转——多服务配置了中转的用户排障时是刚需可读性。
+                      <span title={t("settings:search.relay_badge")}>
+                        <Link2 aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+                      </span>
+                    ) : null}
                   </span>
                   <span className="block truncate text-xs text-muted-foreground">
-                    {textValue(service.type) || JSON.stringify(service)}
+                    {/* 缺 type 时绝不能回退成整条 JSON——里面有明文 apiKey。 */}
+                    {textValue(service.type) || t("settings:search.field.custom")}
                   </span>
                 </span>
-                {index === settings.searchServiceSelected ? (
-                  <span className="shrink-0 text-xs text-primary">
-                    {t("settings:search.current")}
-                  </span>
-                ) : null}
               </span>
-            </SortableRow>
+            </SettingsListRow>
           ))}
-        </div>
-        <div className="space-y-5 rounded-lg border bg-card p-5">
-          <div className="flex items-center gap-3">
-            <AIIcon name={searchServiceLabelForType(textValue(draft.type))} size={40} />
-            <div>
-              <div className="text-lg font-medium">
-                {textValue(draft.name) ||
-                  searchServiceLabelForType(textValue(draft.type)) ||
-                  t("settings:search.service_default")}
-              </div>
-              <div className="text-xs text-muted-foreground">
-                {textValue(draft.type) || "custom"}
-              </div>
-            </div>
           </div>
-          <div className="grid gap-4 md:grid-cols-2">
-            <label className="space-y-2">
-              <span className="text-sm font-medium">{t("settings:search.name")}</span>
-              <Input
-                value={textValue(draft.name)}
-                onChange={(event) => patchDraft({ name: event.target.value })}
-              />
-            </label>
-            <label className="space-y-2">
-              <span className="text-sm font-medium">{t("settings:search.type")}</span>
+        }
+      >
+        <div className="@container">
+        <SettingsStack>
+          <SettingsDetailHeader
+            leading={<AIIcon name={searchServiceLabelForType(textValue(draft.type))} size={40} />}
+            title={textValue(draft.name)}
+            titlePlaceholder={searchServiceLabelForType(textValue(draft.type)) || t("settings:search.service_default")}
+            titleLabel={t("settings:search.name")}
+            onTitleCommit={(name) => patchDraft({ name })}
+            description={textValue(draft.type) || t("settings:search.field.custom")}
+            action={
+              <Button variant="tertiary" size="compact" onClick={() => void test()} disabled={testing}>
+                {testing ? <Loader2 className="animate-spin" /> : <Database />}
+                {t("settings:search.test")}
+              </Button>
+            }
+          />
+          <section>
+          <div className="grid gap-4 @xl:grid-cols-2">
+            <SettingsField label={t("settings:search.type")} htmlFor={`${fieldId}-type`} className="@xl:col-span-2">
               <Select
                 value={textValue(draft.type) || "tavily"}
                 onValueChange={(type) => {
@@ -555,9 +659,12 @@ export function SearchSection({
                         }
                       : {}),
                   });
+                  // 切到 searxng 时请求地址是必填项且藏在折叠区里——自动展开,别让用户对着
+                  // 收起的「高级设置」找不到该填哪儿。
+                  if (type === "searxng") setAdvancedOpen(true);
                 }}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger id={`${fieldId}-type`} className="w-60 max-w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -575,84 +682,77 @@ export function SearchSection({
                   ))}
                 </SelectContent>
               </Select>
-            </label>
+            </SettingsField>
             {textValue(draft.type) !== "searxng" && textValue(draft.type) !== "custom_js" ? (
-              <div className="space-y-2 md:col-span-2">
-                <span className="text-sm font-medium">API Key</span>
+              <SettingsField label="API Key" hint={t("settings:search.api_key_hint")} className="@xl:col-span-2">
                 <SearchApiKeyList
                   value={textValue(draft.apiKey)}
                   onChange={(apiKey) => patchDraft({ apiKey })}
                   testEntries={keyTestEntries}
                 />
-                <span className="text-xs text-muted-foreground">{t("settings:search.api_key_hint")}</span>
-              </div>
+              </SettingsField>
             ) : null}
             {textValue(draft.type) === "doubao" ? (
               // 豆包(火山 Search-Infinity)两模:global=综合搜索(带图),custom=网页搜索。
               // 对齐 APP DoubaoOptions 的 Mode 分段选择器。
-              <label className="space-y-2">
-                <span className="text-sm font-medium">Mode</span>
+              <SettingsField label={t("settings:search.field.mode")} htmlFor={`${fieldId}-mode`}>
                 <Select
                   value={textValue(draft.mode) || "custom"}
                   onValueChange={(mode) => patchDraft({ mode })}
                 >
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger id={`${fieldId}-mode`} className="w-full">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="global">Global</SelectItem>
-                    <SelectItem value="custom">Custom</SelectItem>
+                    <SelectItem value="global">{t("settings:search.field.global")}</SelectItem>
+                    <SelectItem value="custom">{t("settings:search.field.custom")}</SelectItem>
                   </SelectContent>
                 </Select>
-              </label>
+              </SettingsField>
             ) : null}
             {textValue(draft.type) === "searxng" ? (
               <>
-                <label className="space-y-2 md:col-span-2">
-                  <span className="text-sm font-medium">SearXNG URL</span>
+                <SettingsField label={t("settings:search.field.engines")} htmlFor={`${fieldId}-engines`}>
                   <Input
-                    value={textValue(draft.url)}
-                    onChange={(event) => patchDraft({ url: event.target.value })}
-                    placeholder="https://search.example.com"
-                  />
-                </label>
-                <label className="space-y-2">
-                  <span className="text-sm font-medium">Engines</span>
-                  <Input
+                    id={`${fieldId}-engines`}
                     value={textValue(draft.engines)}
                     onChange={(event) => patchDraft({ engines: event.target.value })}
                     placeholder="google,bing"
                   />
-                </label>
-                <label className="space-y-2">
-                  <span className="text-sm font-medium">Language</span>
+                </SettingsField>
+                <SettingsField label={t("settings:search.field.language")} htmlFor={`${fieldId}-language`}>
                   <Input
+                    id={`${fieldId}-language`}
                     value={textValue(draft.language)}
                     onChange={(event) => patchDraft({ language: event.target.value })}
                     placeholder="zh-CN"
                   />
-                </label>
-                <label className="space-y-2">
-                  <span className="text-sm font-medium">Username</span>
+                </SettingsField>
+                <SettingsField label={t("settings:search.field.username")} htmlFor={`${fieldId}-username`}>
                   <Input
+                    id={`${fieldId}-username`}
                     value={textValue(draft.username)}
                     onChange={(event) => patchDraft({ username: event.target.value })}
                   />
-                </label>
-                <label className="space-y-2">
-                  <span className="text-sm font-medium">Password</span>
+                </SettingsField>
+                <SettingsField label={t("settings:search.field.password")} htmlFor={`${fieldId}-password`}>
                   <PasswordInput
+                    id={`${fieldId}-password`}
                     value={textValue(draft.password)}
                     onChange={(password) => patchDraft({ password })}
                   />
-                </label>
+                </SettingsField>
               </>
             ) : null}
             {textValue(draft.type) === "custom_js" ? (
               <>
-                <label className="space-y-2 md:col-span-2">
-                  <span className="text-sm font-medium">Search Script</span>
+                <SettingsField
+                  label={t("settings:search.field.search_script")}
+                  htmlFor={`${fieldId}-search-script`}
+                  className="@xl:col-span-2"
+                >
                   <Textarea
+                    id={`${fieldId}-search-script`}
                     value={textValue(draft.searchScript)}
                     onChange={(event) => patchDraft({ searchScript: event.target.value })}
                     className="min-h-56 font-mono text-xs"
@@ -660,10 +760,14 @@ export function SearchSection({
                       "async function search(query, resultSize) {\n  const res = await fetch('https://example.com/search?q=' + encodeURIComponent(query));\n  const data = await res.json();\n  return { items: data.results.map((r) => ({ title: r.title, url: r.url, text: r.snippet })) };\n}"
                     }
                   />
-                </label>
-                <label className="space-y-2 md:col-span-2">
-                  <span className="text-sm font-medium">Scrape Script</span>
+                </SettingsField>
+                <SettingsField
+                  label={t("settings:search.field.scrape_script")}
+                  htmlFor={`${fieldId}-scrape-script`}
+                  className="@xl:col-span-2"
+                >
                   <Textarea
+                    id={`${fieldId}-scrape-script`}
                     value={textValue(draft.scrapeScript)}
                     onChange={(event) => patchDraft({ scrapeScript: event.target.value })}
                     className="min-h-40 font-mono text-xs"
@@ -671,101 +775,107 @@ export function SearchSection({
                       "async function scrape(urls) {\n  return { urls: await Promise.all(urls.map(async (url) => {\n    const res = await fetch(url);\n    return { url, content: await res.text() };\n  })) };\n}"
                     }
                   />
-                </label>
+                </SettingsField>
               </>
             ) : null}
-            <label className="space-y-2">
-              <span className="text-sm font-medium">{t("settings:search.depth")}</span>
-              <Select
-                value={textValue(draft.depth) || "standard"}
-                onValueChange={(depth) => patchDraft({ depth })}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="basic">Basic</SelectItem>
-                  <SelectItem value="standard">Standard</SelectItem>
-                  <SelectItem value="advanced">Advanced</SelectItem>
-                </SelectContent>
-              </Select>
-            </label>
-            <label className="space-y-2">
-              <span className="text-sm font-medium">{t("settings:search.result_count")}</span>
-              <Input
-                value={numberText(
-                  draft.resultSize ?? settings.searchCommonOptions.resultSize,
-                )}
-                onChange={(event) => patchDraft({ resultSize: Number(event.target.value) || 10 })}
-              />
-            </label>
+            {textValue(draft.type) === "custom_js" ? (
+              // Custom JS 用户只可能是高级用户,结果数量不折叠直示(该类型也没有请求地址框)。
+              // 不给深度:脚本入参只有 (query, resultSize),深度传不进去。
+              resultCountField
+            ) : null}
           </div>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={test} disabled={testing}>
-              {testing ? (
-                <Loader2 className="size-4 animate-spin" />
-              ) : (
-                <Database className="size-4" />
-              )}
-              {t("settings:search.test")}
-            </Button>
-            <Button
-              variant="outline"
-              onClick={remove}
-              disabled={
-                !settings.searchServices.some((item) => String(item.id) === String(draft.id))
+          {testPanel}
+          {textValue(draft.type) !== "custom_js" ? (
+            <SettingsAdvancedSection
+              open={advancedOpen}
+              onOpenChange={setAdvancedOpen}
+              attention={
+                // 折叠藏配置的两类风险都要亮点:配了中转(用户自己的定制)+ searxng 必填地址还空着。
+                hasCustomServiceEndpoint(draft) ||
+                (textValue(draft.type) === "searxng" && !textValue(draft[customUrlFieldOf("searxng")]).trim())
               }
+              className="mt-4"
             >
-              <Trash2 className="size-4" />
-              {t("settings:search.delete")}
-            </Button>
-            <AutosaveStatusRow
-              status={autosave.status}
-              onRetry={() => void autosave.saveNow()}
-            />
-          </div>
-          {testResult ? (
-            <pre className="max-h-56 overflow-auto rounded-md border bg-muted p-3 text-xs whitespace-pre-wrap">
-              {testResult}
-            </pre>
-          ) : null}
-          {keyTestEntries.length > 1 ? (
-            <div className="space-y-1.5 rounded-md border bg-card p-3">
-              <div className="text-xs font-medium text-muted-foreground">
-                {t("settings:search.key_status_title")}
-              </div>
-              {keyTestEntries.map((entry, index) => (
-                <div key={index} className="space-y-0.5">
-                  <div className="flex items-center gap-2 text-xs">
-                    {entry.status === "ok" ? (
-                      <CheckCircle2 className="size-3.5 shrink-0 text-success" />
-                    ) : (
-                      <XCircle className="size-3.5 shrink-0 text-destructive" />
-                    )}
-                    <code className="font-mono">{entry.key}</code>
-                    <span
-                      className={cn(
-                        "text-muted-foreground",
-                        entry.status === "fail" && "text-destructive",
-                      )}
+              <div className="grid gap-4 pt-2 @xl:grid-cols-2">
+                {(() => {
+                  // 统一「请求地址」:凡登记了端点的服务皆可换址(searxng 必填、其余可选),落点
+                  // 字段/placeholder/预览全部由端点注册表裁决——与请求时 resolveServiceEndpoint
+                  // 同一单源,所见即所发。bing_local/custom_js 不登记,不显示。
+                  const type = textValue(draft.type);
+                  if (!hasServiceEndpoint(type)) return null;
+                  const field = customUrlFieldOf(type);
+                  const raw = textValue(draft[field]).trim();
+                  const official = serviceEndpointBase(type);
+                  const preview = raw ? resolveServiceEndpoint(draft as Record<string, unknown>) : "";
+                  const badScheme = raw.length > 0 && !/^https?:\/\//i.test(raw);
+                  return (
+                    <SettingsField
+                      label={
+                        type === "searxng"
+                          ? `${t("settings:search.request_url")} — ${t("settings:search.request_url_required")}`
+                          : t("settings:search.request_url")
+                      }
+                      htmlFor={`${fieldId}-request-url`}
+                      className="@xl:col-span-2"
                     >
-                      {entry.status === "ok"
-                        ? t("settings:search.key_ok")
-                        : t(`settings:search.key_fail_${entry.failCode ?? "other"}`)}
-                    </span>
-                  </div>
-                  {/* issue11:失败时附底层错误原文,便于区分超时/证书/DNS/5xx */}
-                  {entry.status === "fail" && entry.detail ? (
-                    <div className="pl-5.5 font-mono text-mini break-all text-muted-foreground">
-                      {entry.detail}
-                    </div>
-                  ) : null}
-                </div>
-              ))}
-            </div>
+                      <Input
+                        id={`${fieldId}-request-url`}
+                        value={raw}
+                        onChange={(event) => patchDraft({ [field]: event.target.value })}
+                        placeholder={official || "https://search.example.com"}
+                      />
+                      <span
+                        className={cn(
+                          "block break-all text-xs",
+                          badScheme ? "text-destructive" : "text-muted-foreground",
+                        )}
+                      >
+                        {badScheme
+                          ? t("settings:search.request_url_bad_scheme")
+                          : preview
+                            ? t("settings:search.request_url_preview", { endpoint: preview })
+                            : official
+                              ? t("settings:search.request_url_hint", { official })
+                              : t("settings:search.request_url_hint_selfhost")}
+                      </span>
+                    </SettingsField>
+                  );
+                })()}
+                {(() => {
+                  // 深度只对登记了的服务显示,选项与显示值都按后端实际发送的口径解析(所见即所发)。
+                  const depthSpec = searchDepthSpecOf(textValue(draft.type));
+                  if (!depthSpec) return null;
+                  return (
+                    <SettingsField label={t("settings:search.depth")} htmlFor={`${fieldId}-depth`}>
+                      <Select
+                        value={resolveSearchDepth(draft) ?? depthSpec.fallback}
+                        onValueChange={(depth) => patchDraft({ depth })}
+                      >
+                        <SelectTrigger id={`${fieldId}-depth`} className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {depthSpec.values.map((value) => (
+                            <SelectItem key={value} value={value}>
+                              {t(`settings:search.field.depth_${value}`)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </SettingsField>
+                  );
+                })()}
+                {resultCountField}
+              </div>
+            </SettingsAdvancedSection>
           ) : null}
+          </section>
+          <SettingsDetailFooter
+            status={<AutosaveStatusRow status={autosave.status} onRetry={() => void autosave.saveNow()} />}
+          />
+        </SettingsStack>
         </div>
-      </div>
+      </SettingsSplit>
     </>
   );
 }

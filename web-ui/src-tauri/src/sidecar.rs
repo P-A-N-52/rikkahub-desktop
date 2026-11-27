@@ -82,7 +82,7 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
         });
     let mut command = Command::new(&binary);
     command
-        .arg("--no-open")
+        .args(["--no-open", "--ui-shell"])
         .env("RIKKAHUB_PC_DATA_DIR", &data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -121,24 +121,28 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
     *app.state::<SidecarState>().child.lock().unwrap() = Some(child);
 
     let fatal = Arc::new(Mutex::new(None));
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<u16, String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<startup::UiStartup, String>>();
     let output_app = app.clone();
     let output_tx = ready_tx.clone();
     let output_fatal = fatal.clone();
     let mut reported_port = false;
+    let mut markers = startup::UiStartupMarkers::default();
     let stdout_reader = read_lines(stdout, move |line| {
-        eprintln!("[sidecar] {line}");
+        // The temporary relay URL carries a transfer ticket, not a log message.
+        if !line.starts_with("RIKKAHUB_UI_ENTRY:") {
+            eprintln!("[sidecar] {line}");
+        }
         if !reported_port {
-            if let Some(port) = startup::parse_port_marker(line) {
+            if let Some(ready) = markers.observe(line) {
                 reported_port = true;
-                if let Ok(port) = port.as_ref() {
+                if let Ok(ready) = ready.as_ref() {
                     output_app
                         .state::<SidecarState>()
                         .port
-                        .store(*port, Ordering::Release);
-                    startup::log(&format!("Sidecar ready on port {port}"));
+                        .store(ready.port, Ordering::Release);
+                    startup::log(&format!("Sidecar ready at {}", ready.origin));
                 }
-                let _ = output_tx.send(port);
+                let _ = output_tx.send(ready);
             }
         }
         if let Some(rest) = line.strip_prefix("RIKKAHUB_FATAL:") {
@@ -215,7 +219,7 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
                 Err(format!("后端未能报告监听端口：{error}。请查看启动日志。"))
             });
         match result {
-            Ok(port) => {
+            Ok(ready) => {
                 let state = ready_app.state::<SidecarState>();
                 if state.stopping.load(Ordering::Acquire)
                     || state.error_shown.load(Ordering::Acquire)
@@ -223,10 +227,9 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
                     return;
                 }
                 if let Some(window) = ready_app.get_webview_window("main") {
-                    let url = format!("http://localhost:{port}")
-                        .parse()
-                        .expect("valid loopback URL");
-                    if let Err(error) = window.navigate(url) {
+                    // The window starts on its embedded splash. This is the only navigation
+                    // by the shell; the relay page redirects to the final origin itself.
+                    if let Err(error) = window.navigate(ready.entry) {
                         show_failure(&ready_app, &format!("无法打开后端页面：{error}"));
                     }
                 }

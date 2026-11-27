@@ -8,6 +8,7 @@ import { ChainOfThought, type ChainOfThoughtProps } from "./chain-of-thought";
 import { AudioPart } from "./parts/audio-part";
 import { DocumentPart } from "./parts/document-part";
 import { ImagePart } from "./parts/image-part";
+import { NoticeStepPart } from "./parts/notice-part";
 import { ReasoningStepPart } from "./parts/reasoning-step-part";
 import { TextPart } from "./parts/text-part";
 import { ToolPart as ToolStepPart, PendingToolAttentionCard } from "./parts/tool-part";
@@ -50,6 +51,9 @@ interface MessagePartsProps {
   /** 域3-1 耗时计时基准:消息级时间戳(起点=首个内容到达,终点=协调器终局收口)。 */
   messageCreatedAt?: string;
   messageFinishedAt?: string | null;
+  /** 会话级"审批等待仍在挂起"(engineStatus awaiting_approval)——pending 工具卡
+   *  的计时存活信号,见 ToolPartProps.awaitingApproval。 */
+  awaitingApproval?: boolean;
   loading?: boolean;
   assistant?: AssistantProfile | null;
   role?: "USER" | "ASSISTANT" | "SYSTEM" | "TOOL";
@@ -58,6 +62,7 @@ interface MessagePartsProps {
     approved: boolean,
     reason: string,
     answer?: string,
+    alwaysAllowInSession?: boolean,
   ) => void | Promise<void>;
   onClickCitation?: (id: string) => void;
   citationOrdinalMap?: Map<string, number>;
@@ -101,6 +106,8 @@ function renderContentPart(
       );
     case "loading":
       return <TypingIndicator className="px-1 py-2" />;
+    case "notice":
+      return null;
   }
 }
 
@@ -110,6 +117,7 @@ export const MessageParts = React.memo(
     messageId,
     messageCreatedAt,
     messageFinishedAt,
+    awaitingApproval,
     loading = false,
     assistant,
     role,
@@ -157,6 +165,7 @@ export const MessageParts = React.memo(
                 loading={loading && block.tool.output.length === 0}
                 messageCreatedAt={messageCreatedAt}
                 messageFinishedAt={messageFinishedAt}
+                awaitingApproval={awaitingApproval}
                 onToolApproval={onToolApproval}
               />
             );
@@ -199,6 +208,18 @@ export const MessageParts = React.memo(
                       <ReasoningStepPart
                         key={stepKey}
                         reasoning={step.reasoning}
+                        messageLoading={loading}
+                        isFirst={isFirst}
+                        isLast={isLast}
+                      />
+                    );
+                  }
+
+                  if (step.type === "notice") {
+                    return (
+                      <NoticeStepPart
+                        key={`notice-${step.partIndex}`}
+                        notice={step.notice}
                         isFirst={isFirst}
                         isLast={isLast}
                       />
@@ -228,6 +249,7 @@ export const MessageParts = React.memo(
                       loading={loading && step.tool.output.length === 0}
                       messageCreatedAt={messageCreatedAt}
                       messageFinishedAt={messageFinishedAt}
+                      awaitingApproval={awaitingApproval}
                       onToolApproval={onToolApproval}
                       isFirst={isFirst}
                       isLast={isLast}

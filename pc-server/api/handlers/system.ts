@@ -8,17 +8,21 @@ import { saveState, state } from "../../persistence/json-store";
 import { APP_VERSION } from "../../updates/index";
 import { loadModelsDev, modelsDevCache } from "../../inference-engine/providers";
 import { findModel } from "../../model-providers";
+import { activeLoginEvents } from "../../model-providers/auth";
 import { contextWindowFor } from "../../model-providers/model-limits";
 import { error, json, readJson } from "../request";
 import { isLoopbackRequest } from "../net-context";
-import { appClients, mcpHealthSnapshotFrame, openSse } from "../sse";
+import { stripAuthSecrets } from "../auth";
+import { appClients, mcpHealthSnapshotFrame, openSse, pluginReinstallStateFrame } from "../sse";
 import { memoryStore } from "../../memory/index";
 import { recentAppErrors } from "../../observability/app-errors";
+import { logListItem } from "../logs";
 import { computeStats } from "../../conversations/stats";
 import { getConversation } from "../../conversations";
 import { DEFAULT_PROMPT_OPTIMIZE_PROMPT, PROMPT_OPTIMIZE_OUTPUT_TOKENS } from "../../app-config/prompts";
 import { markUiActivity } from "../../app-config/analytics";
 import { conversationModelIdFor, fetchAuxiliaryText, modelExists } from "../../conversations/auxiliary";
+import { readGlobalAgentsFile, writeGlobalAgentsFile } from "../../agents/global-agents";
 import { serveAIIcon } from "../../assets/icons";
 import { FONT_EXTENSIONS_SET, FONT_MIME, MAX_FONT_BYTES, fontCssName, fontExtension, isBareFileName, isFontFile, listBuiltinFonts, listCustomFonts, listSystemFonts, makeBundledFontEntry, resolveFontFile } from "../../assets/fonts";
 
@@ -36,20 +40,41 @@ export async function handleSystemRoutes(request: Request, url: URL, path: strin
   }
   // 单一应用事件通道(连接预算纪律,详见 api/sse.ts 顶部注释):设置/记忆/错误/列表失效
   // 四域合一。连接即推各域完整快照——重连本身就是状态补偿,客户端无需另发 GET。
+  // settings 首帧与 broadcastSettings 增量同经 stripAuthSecrets:首帧裸发会把
+  // webPasswordHash / oauth.credential(refresh token)整份漏给浏览器,且首帧缺 oauthStatus
+  // 会让订阅卡片在刷新后先显示「未登录」,直到下一次设置变更才纠正。
   if (path === "events") {
     return openSse(
       () => [
-        ["settings", state.settings],
+        ["settings", stripAuthSecrets(state.settings)],
         ["memory", memoryStore.getSnapshot()],
         ["app_errors_snapshot", { type: "snapshot", errors: recentAppErrors() }],
         ["invalidate", { type: "invalidate", assistantId: state.settings.assistantId, timestamp: Date.now() }],
         mcpHealthSnapshotFrame(),
+        pluginReinstallStateFrame(),
+        // 进行中的订阅登录:重连即重推最近一帧,挂载中的登录面板即刻重新对齐。
+        // provider_auth 是增量语义(不入前端 REPLAY_EVENTS 缓存)——这里读的是服务端
+        // attempts 表的实时帧,终态(success/error/cancelled)已随 attempt 清理,不会重推陈旧成功帧。
+        ...activeLoginEvents().map((event): [string, object] => ["provider_auth", event]),
       ],
       (controller) => {
         appClients.add(controller);
         return () => appClients.delete(controller);
       },
     );
+  }
+  // 全局工作区指引(pc-data/AGENTS.md,引擎中立):工作区会话的跨项目用户指令层,对所有
+  // 工作区生效。读写"实际加载的那个候选文件",无则模板引导创建。
+  if (path === "global-agents" && request.method === "GET") {
+    return json({ agentsFile: readGlobalAgentsFile() });
+  }
+  if (path === "global-agents" && request.method === "PUT") {
+    try {
+      const body = await readJson<{ content?: string }>(request);
+      return json({ agentsFile: writeGlobalAgentsFile(String(body.content ?? "")) });
+    } catch (err) {
+      return error(err instanceof Error ? err.message : "AGENTS.md 操作失败", 400);
+    }
   }
   // 代码块"在浏览器中打开"(桌面壳专用):WebView2 吞掉 window.open(blob:),blob URL
   // 也只在页面内有效。落盘为临时文件后交给系统默认程序(.html → 默认浏览器)。
@@ -223,7 +248,7 @@ export async function handleSystemRoutes(request: Request, url: URL, path: strin
     const conversationId = String(body.conversationId ?? "").trim();
     const conversation = conversationId ? getConversation(conversationId) : undefined;
     if (!modelExists(state.settings.promptOptimizeModelId) && !conversation) {
-      return error("未配置提示词优化模型,请在「设置 - 默认模型与提示词」中指定一个模型", 400);
+      return error("未配置提示词优化模型,请在「设置 → 模型 → 场景模型」中指定一个模型", 400);
     }
     // 配置的模型存在用之;不存在回退会话模型;会话也拿不到(已被删/未传)时兜底全局
     // chatModelId(conversationModelIdFor 对无助手覆盖的会话返回的就是它,最后一段只是
@@ -258,7 +283,12 @@ export async function handleSystemRoutes(request: Request, url: URL, path: strin
       return error(err instanceof Error ? err.message : String(err), 502);
     }
   }
-  if (path === "logs" && request.method === "GET") return json(state.logs);
+  if (path === "logs" && request.method === "GET") return json(state.logs.map(logListItem));
+  const logDetail = path.match(/^logs\/([^/]+)$/);
+  if (logDetail && request.method === "GET") {
+    const entry = state.logs.find((log) => log.id === decodeURIComponent(logDetail[1]!));
+    return entry ? json(entry) : error("Log not found", 404);
+  }
   if (path === "logs" && request.method === "DELETE") {
     state.logs = [];
     saveState();

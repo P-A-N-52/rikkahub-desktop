@@ -20,6 +20,8 @@ import { DetailDrawer } from "~/components/detail-drawer";
 import { DenyReasonDialog } from "~/components/message/deny-reason-dialog";
 import { Button } from "~/components/ui/button";
 import { CopyButton } from "~/components/ui/copy-button";
+import { HighlightedCode } from "~/components/markdown/code-block";
+import { languageForPath } from "~/components/markdown/code-language";
 import { DiffView, parseDiffStats } from "~/components/workspace/diff-view";
 import { TerminalOutput } from "~/components/workspace/terminal-output";
 import { useToolElapsedSeconds } from "~/hooks/use-elapsed-since";
@@ -33,9 +35,10 @@ import {
   workspaceToolKind,
   type WorkspaceActionModel,
 } from "~/lib/workspace-tool-model";
-import type { ToolPart as UIToolPart } from "~/types";
+import type { ToolCardAttribution, ToolPart as UIToolPart } from "~/types";
 
 import { ControlledChainOfThoughtStep } from "../chain-of-thought";
+import { PluginVetoNotice, readToolAttribution } from "./plugin-attribution";
 
 // 工作区工具渲染器(M2-3,方案 §4.3;2026-09-05 抽屉合并修订)。可见性分层:
 // - read(只读侦察)留在思维链折叠组(tool-part.tsx 只借本模块的标题/图标);
@@ -106,6 +109,8 @@ export function workspaceToolExportLabel(tool: UIToolPart, t: TFunction): string
 interface WorkspaceActionView {
   t: TFunction;
   model: WorkspaceActionModel;
+  /** 插件的工具调用钩子否决了这次调用(D14):正文写「被插件 X 拒绝」,不显示引擎的原始报错。 */
+  veto: ToolCardAttribution["blockedBy"] | null;
   running: boolean;
   elapsedSeconds: number | null;
   expanded: boolean;
@@ -132,15 +137,18 @@ function useWorkspaceActionView(
   const [drawerOpen, setDrawerOpen] = React.useState(false);
 
   const model = React.useMemo(() => buildWorkspaceActionModel(tool), [tool]);
+  const veto = React.useMemo(() => readToolAttribution(tool)?.blockedBy ?? null, [tool]);
   const running = Boolean(loading) && !model.finished;
   // 域3-1:运行耗时。起点=工具卡自己的建卡戳(终局戳=结果落地,issue #59:不再随
   // 整条消息的流式墙钟涨),无戳的历史数据回退消息级 createdAt→finishedAt 旧口径。
-  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt);
+  // live=running(消息级 loading,不带 output 门——bash 流式中已有输出仍在跑)。
+  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt, running);
   // 自动折叠(2.0.0 内测,与思维链一致):执行中保持展开,终局后自动收起,压住长会话
   // 纵向空间;历史消息挂载时 running=false 直接收起。用户点过 chevron 后(userExpanded
   // 非 null)以用户选择为准,不再自动干预。
   const [userExpanded, setUserExpanded] = React.useState<boolean | null>(null);
-  const expanded = userExpanded ?? running;
+  // 被插件否决的那一行很短,默认展开,不点开就能看到是谁拒的。
+  const expanded = userExpanded ?? (running || veto !== null);
 
   const path = str(model.args, "path") ?? "";
   const command = str(model.args, "command") ?? "";
@@ -148,9 +156,13 @@ function useWorkspaceActionView(
   const patch = model.details && typeof model.details.patch === "string" ? (model.details.patch as string) : "";
   const stats = React.useMemo(() => (diff ? parseDiffStats(diff) : null), [diff]);
   const writtenBytes = React.useMemo(() => {
+    // 写入字节数:结构化细节优先(pi 内建 write 的结果文本不带字节数);老会话的移植版文本带
+    // 「Successfully wrote N bytes」,回退解析它。
+    const bytes = model.details?.bytes;
+    if (typeof bytes === "number" && Number.isFinite(bytes)) return bytes;
     const match = model.text.match(/Successfully wrote (\d+) bytes/);
     return match ? Number(match[1]) : null;
-  }, [model.text]);
+  }, [model.details, model.text]);
 
   // H7:标题遵循全应用"工具名:操作对象"规则(同 联网搜索:词 / 加载技能:名)。
   const title =
@@ -171,6 +183,7 @@ function useWorkspaceActionView(
   return {
     t,
     model,
+    veto,
     running,
     elapsedSeconds,
     expanded,
@@ -190,7 +203,8 @@ function useWorkspaceActionView(
 
 /** 展开区正文(卡/步骤共用):denied/error 分支仅失败卡可达(失败即抽出,不进链)。 */
 function WorkspaceActionBody({ view }: { view: WorkspaceActionView }) {
-  const { t, model, running, diff } = view;
+  const { t, model, running, diff, path, veto } = view;
+  if (veto) return <PluginVetoNotice veto={veto} className="px-3 py-2" />;
   if (model.denied) {
     return (
       <div className="px-3 py-2 text-xs text-destructive">
@@ -215,7 +229,7 @@ function WorkspaceActionBody({ view }: { view: WorkspaceActionView }) {
       <div className="px-3 py-2 text-xs text-muted-foreground">{t("workspace_tool.no_output")}</div>
     );
   }
-  return <WriteBodyPreview content={str(model.args, "content") ?? ""} t={t} />;
+  return <WriteBodyPreview content={str(model.args, "content") ?? ""} path={path} t={t} />;
 }
 
 /** 全量详情抽屉(卡/步骤共用):参数/DiffView/写入正文/结果/错误/patch。 */
@@ -235,15 +249,15 @@ function WorkspaceActionDrawer({ view, toolName }: { view: WorkspaceActionView; 
         ) : null}
         {model.kind === "edit" && diff ? <DiffView diff={diff} className="rounded-md border" /> : null}
         {writeContent !== null ? (
-          <div className="group/drawer-pre relative">
-            <pre className="overflow-auto whitespace-pre-wrap break-all rounded-md border bg-muted/20 p-3 font-mono text-xs">
-              {writeContent}
-            </pre>
-            <CopyButton
-              text={writeContent}
-              label={t("tool_part.copy")}
-              copiedLabel={t("tool_part.copied")}
-              className="absolute right-1.5 top-1.5 bg-background/80 opacity-0 shadow-sm backdrop-blur transition-opacity group-hover/drawer-pre:opacity-100"
+          <div className="overflow-hidden rounded-md border bg-muted/20">
+            {/* 高亮体无外壳,抽屉自备边框容器(pre 沿用默认 p-3 内边距,仅收字号);
+                复制仍走抽屉原 CopyButton(贴容器右上) */}
+            <HighlightedCode
+              code={writeContent}
+              language={languageForPath(path)}
+              wrapLines
+              className="max-h-[60vh]"
+              preClassName="!text-xs"
             />
           </div>
         ) : null}
@@ -257,7 +271,7 @@ function WorkspaceActionDrawer({ view, toolName }: { view: WorkspaceActionView; 
               <CopyButton
                 text={model.text}
                 label={t("tool_part.copy")}
-                copiedLabel={t("tool_part.copied")}
+                copiedLabel={t("workspace_tool.copied")}
                 className="absolute right-1.5 top-1.5 bg-background/80 opacity-0 shadow-sm backdrop-blur transition-opacity group-hover/drawer-pre:opacity-100"
               />
             </div>
@@ -278,7 +292,7 @@ function WorkspaceActionDrawer({ view, toolName }: { view: WorkspaceActionView; 
               <CopyButton
                 text={patch}
                 label={t("tool_part.copy")}
-                copiedLabel={t("tool_part.copied")}
+                copiedLabel={t("workspace_tool.copied")}
                 className="absolute right-1.5 top-1.5 bg-background/80 opacity-0 shadow-sm backdrop-blur transition-opacity group-hover/drawer-pre:opacity-100"
               />
             </div>
@@ -306,13 +320,15 @@ function OpenDetailsButton({ view }: { view: WorkspaceActionView }) {
   );
 }
 
-/** 耗时徽章(域3-1):与思维链"思考了 xx 秒"同一枚小字徽章,tabular-nums 防数字抖动。 */
+/** 耗时徽章(域3-1):与思维链"思考了 xx 秒"同一枚小字徽章,tabular-nums 防数字抖动。
+ *  字体跟随上下文(消息内=对话字体);数值徽章刻意不用等宽——"xx 秒"是界面文字不是代码,
+ *  tabular-nums 已保证数字列对齐,等宽反而与对话正文形成第二种观感(与工具卡标题同理)。 */
 export function ElapsedBadge({ seconds, running }: { seconds: number; running: boolean }) {
   const { t } = useTranslation("message");
   return (
     <span
       className={cn(
-        "shrink-0 rounded px-1.5 py-0.5 font-mono text-mini tabular-nums",
+        "shrink-0 rounded px-1.5 py-0.5 text-mini tabular-nums",
         running ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground",
       )}
     >
@@ -326,13 +342,13 @@ function ActionStatBadges({ view }: { view: WorkspaceActionView }) {
   return (
     <>
       {stats ? (
-        <span className="shrink-0 font-mono text-xs">
+        <span className="shrink-0 text-xs tabular-nums">
           <span className="text-[oklch(0.5_0.12_150)] dark:text-[oklch(0.75_0.12_150)]">+{stats.added}</span>{" "}
           <span className="text-[oklch(0.5_0.14_25)] dark:text-[oklch(0.75_0.14_25)]">-{stats.removed}</span>
         </span>
       ) : null}
       {writtenBytes !== null ? (
-        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-mini text-muted-foreground">
+        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-mini tabular-nums text-muted-foreground">
           {t("workspace_tool.bytes", { bytes: writtenBytes })}
         </span>
       ) : null}
@@ -379,11 +395,11 @@ export function WorkspaceActionCard({
         >
           <span className="shrink-0">{statusIcon}</span>
           <TitleIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
-          <span className="min-w-0 flex-1 truncate text-sm font-medium">
+          <span className="min-w-0 flex-1 truncate text-xs font-medium">
             {model.kind === "bash" ? (
               <>
                 {t("workspace_tool.bash_prefix")}
-                <span className="font-mono text-compact font-normal">{title}</span>
+                <span className="text-compact font-normal">{title}</span>
               </>
             ) : (
               title
@@ -393,7 +409,7 @@ export function WorkspaceActionCard({
           {model.exitCode !== null ? (
             <span
               className={cn(
-                "shrink-0 rounded px-1.5 py-0.5 font-mono text-mini",
+                "shrink-0 rounded px-1.5 py-0.5 text-mini tabular-nums",
                 model.exitCode === 0
                   ? "bg-muted text-muted-foreground"
                   : "bg-[oklch(0.95_0.05_25)] text-[oklch(0.5_0.14_25)] dark:bg-[oklch(0.3_0.05_25)] dark:text-[oklch(0.75_0.14_25)]",
@@ -470,12 +486,12 @@ export function WorkspaceActionStep({
         }
         label={
           model.kind === "bash" ? (
-            <span className="text-foreground line-clamp-2 text-sm font-medium">
+            <span className="text-foreground line-clamp-2 text-xs font-medium">
               {t("workspace_tool.bash_prefix")}
-              <span className="font-mono text-compact font-normal">{title}</span>
+              <span className="text-compact font-normal">{title}</span>
             </span>
           ) : (
-            <span className="text-foreground line-clamp-2 text-sm font-medium">{title}</span>
+            <span className="text-foreground line-clamp-2 text-xs font-medium">{title}</span>
           )
         }
         extra={
@@ -497,7 +513,7 @@ export function WorkspaceActionStep({
   );
 }
 
-function WriteBodyPreview({ content, t }: { content: string; t: TFunction }) {
+function WriteBodyPreview({ content, path, t }: { content: string; path: string; t: TFunction }) {
   const { preview, hidden } = React.useMemo(() => {
     const lines = content.split("\n");
     if (lines.length <= WRITE_PREVIEW_LINES) return { preview: content, hidden: 0 };
@@ -506,9 +522,16 @@ function WriteBodyPreview({ content, t }: { content: string; t: TFunction }) {
   if (!content) return <div className="px-3 py-2 text-xs text-muted-foreground">{t("workspace_tool.no_output")}</div>;
   return (
     <div>
-      <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all px-3 py-2 font-mono text-xs leading-5 text-foreground/90">
-        {preview}
-      </pre>
+      {/* 写入正文按路径推断语言走 shiki 高亮(字体/配色与正文代码块同源),但工具卡
+          不套正文代码块的卡片外壳/头部/按钮——布局保持工具卡自己的紧凑形态
+          (px-3 py-2 / 12px,字号内边距经 preClassName 落在 pre 本体)。 */}
+      <HighlightedCode
+        code={preview}
+        language={languageForPath(path)}
+        wrapLines
+        className="max-h-64"
+        preClassName="!px-3 !py-2 !text-xs !leading-5"
+      />
       {hidden > 0 ? (
         <div className="border-t border-border/40 bg-muted/30 px-3 py-1 text-mini text-muted-foreground">
           {t("workspace_tool.write_preview_more", { count: hidden })}

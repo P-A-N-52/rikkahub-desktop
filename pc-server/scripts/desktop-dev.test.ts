@@ -4,7 +4,7 @@ import { assertPortAvailable, parseDesktopDevPorts, stopProcessGroups, waitForEn
 
 describe("desktop development ports", () => {
   test("defaults and explicit backend/frontend ports", () => {
-    expect(parseDesktopDevPorts([])).toEqual({ backendPort: 8080, frontendPort: 5173 });
+    expect(parseDesktopDevPorts([])).toEqual({ backendPort: 17455, frontendPort: 5173 });
     expect(parseDesktopDevPorts(["--backend-port", "18080", "--frontend-port=15173"]))
       .toEqual({ backendPort: 18080, frontendPort: 15173 });
   });

@@ -5,23 +5,24 @@ The macOS port shares the existing Tauri shell, Bun backend, React UI and data f
 ## Prerequisites
 
 - macOS with Xcode Command Line Tools and the macOS SDK.
-- Bun **1.4.2**, Rust/Cargo and the `aarch64-apple-darwin` target.
+- Bun **1.4.5**, Rust/Cargo and the `aarch64-apple-darwin` target.
 - The repository's existing frontend/backend lockfiles and the Pi vendor baseline below.
 
 From a fresh repository, restore Pi once:
 
 ```bash
 git clone --filter=blob:none --no-checkout https://github.com/earendil-works/pi.git pi
-git -C pi checkout d981de1229ef899957bbe968bc8dcda02a21f477
-(cd pi && git apply ../pi-patches/*.patch && bun install)
+git -C pi checkout dd30101cfc5b0609411dd80b6f93adbc14db14cf
+(cd pi && git apply ../pi-patches/*.patch && bun install --ignore-scripts)
 mkdir -p pi/packages/ai/src/providers/data
 cp pi-model-data/*.json pi-model-data/.manifest.json pi/packages/ai/src/providers/data/
-(cd pc-server && bun install --frozen-lockfile)
-(cd web-ui && bun install --frozen-lockfile)
+(cd pi && bun packages/ai/scripts/check-model-data.ts)
+(cd pc-server && bun install --frozen-lockfile --ignore-scripts)
+(cd web-ui && bun install --frozen-lockfile --ignore-scripts)
 rustup target add aarch64-apple-darwin
 ```
 
-Pi is a required source dependency. Do not repeat patch application in an already initialized checkout or delete `pi/` as an optional reference directory. The model catalog under `pi/packages/ai/src/providers/data/` comes from the tracked `pi-model-data/` snapshot paired with the pinned Pi baseline; do not run `generate-models` (it rebuilds from models.dev's live state and can delete shards that no longer exist upstream).
+Pi is a required source dependency. Do not repeat patch application in an already initialized checkout or delete `pi/` as an optional reference directory. The model catalog under `pi/packages/ai/src/providers/data/` comes from the tracked `pi-model-data/` snapshot (43 JSON shards plus `.manifest.json`) paired with Pi 1.5.1; do not run `generate-models` (it rebuilds from models.dev's live state and can delete shards that no longer exist upstream).
 
 ## Desktop development
 
@@ -35,7 +36,7 @@ bun run tauri:dev:macos --backend-port 18080 --frontend-port 15173
 
 One launcher owns the source backend, Vite and Tauri. It waits for backend bootstrap to report readiness, then opens the WebView at Vite. This source development mode does not require a compiled sidecar or packaged frontend resources. Backend source changes restart Bun through `--watch`; UI changes use Vite hot updates. The proxy forwards interrupted stream errors so clients can use their existing reconnect logic. Ctrl+C or a failed child shuts down the launcher's own process groups.
 
-Default ports are 8080 for the backend and 5173 for Vite. They are strict in this mode: a collision reports an error without terminating another application or silently changing the proxy target. Production retains the existing backend port selection and handshake.
+Default ports are 17455 for the backend and 5173 for Vite. They are strict in this mode: a collision reports an error without terminating another application or silently changing the proxy target. Production defaults to 17455, honors explicit and saved ports, and falls back when a desktop port is taken.
 
 Development data defaults to `dist/macos-dev/pc-data` under the repository. Set `RIKKAHUB_PC_DATA_DIR` to explicitly use another development directory. The launcher disables analytics for development and passes its backend URL to Vite's HTTP/SSE/WebSocket proxy. A release build ignores the development WebView override and starts its bundled backend.
 
@@ -51,7 +52,7 @@ bun run tauri:build:macos --target aarch64-apple-darwin --bundles app
 bun run tauri:build:macos --target x86_64-apple-darwin
 ```
 
-The entry compiles the real sidecar, builds frontend resources through Tauri's existing build hook, signs the nested Bun executable and application separately, then creates the DMG from that application. `--target` is required. Target and asset naming live in `pc-server/shared/desktop-targets.ts`; CI invokes the same build entry.
+The entry compiles the real sidecar with Bun `--compile --splitting` (the server, document extraction and engine host share one binary), builds frontend resources through Tauri's existing build hook, signs the nested Bun executable and application separately, then creates the DMG from that application. `--target` is required. Target and asset naming live in `pc-server/shared/desktop-targets.ts`; CI invokes the same build entry.
 
 Outputs:
 
@@ -83,13 +84,13 @@ The shell's `set_data_dir` command saves the directory used by a later launch; i
 
 The packaged shell passes `RIKKAHUB_RESOURCE_DIR` to the backend. This explicit root has a fixed layout; missing required resources are errors, and the backend will not hide a broken package by finding files in a developer checkout. Custom fonts, conversation data and caches stay under the selected data directory.
 
-The shell begins on an empty page and navigates once the backend reports its actual port. Production keeps the existing `http://localhost:<port>` origin so existing origin-scoped preferences remain available. The shell log records startup, selected paths, the port and startup errors; backend operational diagnostics remain in its own data directory.
+The shell starts on a bundled splash page. It uses `RIKKAHUB_UI_ENTRY` for the first navigation, `RIKKAHUB_UI_ORIGIN` for the final UI location, and `RIKKAHUB_PORT` for shutdown. On an eligible port change the old loopback origin relays allowlisted browser preferences and redirects to the new origin. If the old listener is unavailable, the app still starts without relaying that UI state. The shell log records paths, the final origin and startup errors; backend diagnostics stay under the selected data directory.
 
 ## Windows, menus and shutdown
 
 macOS uses native window controls and App/Edit/Window menus. Cmd+W or the red close button hides the window by default, keeping background work active; reopening the application restores the same window. The existing window/tray preference can instead make closing quit the application. Cmd+Q and the explicit Quit menu always request shutdown. Settings is available through the application menu and its configurable keyboard shortcut, Cmd+, by default.
 
-The shell waits for its owned backend to finish shutdown before exiting. Requests, generation continuations, finite streams and owned child processes share a bounded shutdown path, followed by JSON/SQLite persistence. A failed or timed-out flush is reported as unsuccessful and leaves diagnostic evidence for the next launch. An unexpectedly stopped backend produces a native error sheet. SIGKILL cannot run a process's cleanup code and does not guarantee preservation of uncommitted changes.
+The shell waits for its owned backend to finish shutdown before exiting. Requests, generation continuations, finite streams, the Pi host and extraction workers share a bounded shutdown path, followed by JSON/SQLite persistence. A failed or timed-out flush is reported as unsuccessful and leaves diagnostic evidence for the next launch. An unexpectedly stopped backend produces a native error sheet. SIGKILL cannot run a process's cleanup code and does not guarantee preservation of uncommitted changes.
 
 The macOS parent-watchdog uses the `RIKKAHUB_PARENT_PID` protocol proposed in [upstream PR #39](https://github.com/yuh-G/rikkahub-desktop/pull/39). It validates the actual parent relationship and is enabled only for explicitly launched macOS sidecars. Ordinary standalone backend runs do not enable it.
 
@@ -111,8 +112,8 @@ Finder-launched commands preserve the inherited PATH and append the existing `/o
 
 ```bash
 (cd pc-server && bun run typecheck && bun test)
-(cd web-ui && bun run typecheck && bun run test:unit)
-(cd web-ui/src-tauri && cargo check --locked --target aarch64-apple-darwin)
+(cd web-ui && bun run typecheck && bun run test:unit && bun run build)
+(cd web-ui/src-tauri && cargo check --locked --target aarch64-apple-darwin && cargo test --locked --target aarch64-apple-darwin)
 (cd web-ui/src-tauri && cargo test --lib --locked --target aarch64-apple-darwin)
 ```
 

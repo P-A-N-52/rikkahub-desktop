@@ -2,6 +2,7 @@
 import { describe, expect, it } from "bun:test";
 
 import {
+  OAUTH_PROVIDER_IDS,
   SUNSET_PROVIDER_IDS,
   applyModelRequestHeaders,
   applyRequestHeaders,
@@ -9,6 +10,7 @@ import {
   defaultProviders,
   inferInputModalities,
   inferModelAbilities,
+  placeOAuthProvidersAfterAnchors,
 } from "./index";
 
 describe("inferModelAbilities", () => {
@@ -55,6 +57,21 @@ describe("inferModelAbilities", () => {
     expect(inferModelAbilities("gpt-4o")).not.toContain("REASONING");
   });
 
+  it("2026-10 模型注册更新:Claude 5.5 视觉补位 + Gemini 4 抢先登记;近邻不误伤", () => {
+    // Claude 5.x 系全部 visionInput(官方 overview「All current Claude models support
+    // text and image input … and vision」2026-10-04)——claude-3/claude-4 字面量接不住
+    // claude-opus-5 这类夹名变体,补现代变体位(存量 claude-5/sonnet-5 一并自愈)。
+    for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5", "claude-sonnet-5"]) {
+      expect(inferInputModalities(id)).toContain("IMAGE");
+    }
+    // Gemini 4 对齐 APP GEMINI_4 抢先登记:TOOL(既有 gemini 前缀)+ REASONING(新增代际位)。
+    expect(inferModelAbilities("gemini-4-pro")).toContain("REASONING");
+    expect(inferModelAbilities("gemini-4-flash")).toContain("REASONING");
+    expect(inferModelAbilities("gemini-4-pro")).toContain("TOOL");
+    // 误伤面:gemma-4 不升 REASONING(非 gemini-N 主系;vision 由既有 gemini 子串兜底是既有行为)。
+    expect(inferModelAbilities("gemma-4-31b-it")).not.toContain("REASONING");
+  });
+
   it("2026-09 新模型视觉:对齐 APP visionInput() 登记;纯文本型号不收", () => {
     // 有 visionInput() 的(APP 行号见 index.ts 注释):含裸 k3(KIMI_K3_ALIAS)与 muse 系。
     for (const id of ["deepseek-flash", "deepseek-v4.1-flash", "step-3.7-flash", "minimax-m3", "mimo-v3", "mimo-v2.5", "longcat-2.0", "qwen3.8", "glm-5.3-flash", "gpt-5.6", "gpt-6-astra", "k3", "muse-spark"]) {
@@ -83,6 +100,11 @@ describe("预置供应商(对齐 APP)", () => {
     // 两家都按预置顺序参与排序(rank 有限值)。
     expect(builtinProviderRank(minimax!)).toBeLessThan(Number.MAX_SAFE_INTEGER);
     expect(builtinProviderRank(mimo!)).toBeLessThan(Number.MAX_SAFE_INTEGER);
+  });
+
+  it("腾讯混元出厂 baseUrl 已迁 TokenHub(APP 2.5.5 对齐;Anthropic 兼容口=同 base /v1/messages)", () => {
+    const hunyuan = defaultProviders().find((p) => p.id === "ef5d149b-8e34-404b-818c-6ec242e5c3c5");
+    expect(hunyuan?.baseUrl).toBe("https://tokenhub.tencentmaas.com/v1");
   });
 
   it("RikkaHub 已下架:不在默认集,在 SUNSET 集(存量子清理只删未配 key 的)", () => {
@@ -166,5 +188,84 @@ describe("会话身份头(§7.4)", () => {
     const aih = applyModelRequestHeaders({}, at("https://aihubmix.com/v1"), model, "c2");
     expect(aih["APP-Code"]).toBe("DKHA9468");
     expect(aih["X-Session-ID"]).toBe("c2");
+  });
+});
+
+// 供应商级自定义请求头(对齐 APP #1952/mergeCustomHeaders):三层链 provider < assistant
+// < model,同名被上层覆盖;空名条目静默丢弃(安卓 toHeaders 同款过滤)。
+describe("供应商级自定义请求头(三层链)", () => {
+  const at = (baseUrl: string, customHeaders?: unknown) => ({ baseUrl, customHeaders }) as any;
+  const headers = (list: Array<[string, string]>) => list.map(([name, value]) => ({ name, value }));
+
+  it("供应商头单独存在即发出(无助手/模型头时不丢)", () => {
+    const out = applyRequestHeaders({}, {} as any, at("https://api.openai.com/v1", headers([["X-Trace", "t1"]])), {} as any);
+    expect(out["X-Trace"]).toBe("t1");
+  });
+
+  it("三层链优先级:供应商头被助手头覆盖,助手头被模型头覆盖", () => {
+    const out = applyRequestHeaders(
+      {},
+      { customHeaders: headers([["X-Lane", "assistant"], ["X-Only-Assistant", "a"]]) } as any,
+      at("https://api.openai.com/v1", headers([["X-Lane", "provider"]])),
+      { customHeaders: headers([["X-Lane", "model"]]) } as any,
+    );
+    expect(out["X-Lane"]).toBe("model");
+    expect(out["X-Only-Assistant"]).toBe("a");
+  });
+
+  it("applyModelRequestHeaders(pi/图像/辅助路径)同样供应商头 < 模型头", () => {
+    const out = applyModelRequestHeaders(
+      {},
+      at("https://api.deepseek.com/v1", headers([["X-Deep", "provider"], ["X-Shared", "provider"]])),
+      { customHeaders: headers([["X-Shared", "model"]]) } as any,
+    );
+    expect(out["X-Deep"]).toBe("provider");
+    expect(out["X-Shared"]).toBe("model");
+  });
+
+  it("空名条目丢弃;缺省字段(undefined)不炸", () => {
+    const out = applyRequestHeaders(
+      {},
+      {} as any,
+      at("https://api.openai.com/v1", [{ value: "v" }, { name: "  ", value: "v" }, { name: "X-Ok" }]),
+      {} as any,
+    );
+    expect(out["X-Ok"]).toBe("");
+    expect(Object.keys(out).every((key) => key.trim().length > 0)).toBe(true);
+  });
+});
+
+describe("订阅预置行(§6.1 贴同家 API)+ flow 元数据", () => {
+  it("Claude 订阅紧跟 Anthropic 预置,且 anthropic flow chatCapable:false(仅工作区,§6 决策②)", () => {
+    const providers = defaultProviders();
+    const anchor = providers.findIndex((p) => p.id === "b2c7e1a4-9f3d-4a6e-8c1b-5d7f9e2a3b14");
+    const claudeSub = providers[anchor + 1];
+    expect(claudeSub?.id).toBe("d4f86913-80d5-45e4-84ea-3e652ac63cda");
+    expect(claudeSub?.authMode).toBe("oauth");
+    expect(claudeSub?.type).toBe("claude");
+    // flow 元数据是前端过滤与闸门的单源:anthropic 关对话,其余订阅均可对话。
+    const { OAUTH_FLOWS } = require("./auth/flows");
+    expect(OAUTH_FLOWS.anthropic.chatCapable).toBe(false);
+    for (const flowId of ["openai-codex", "openai-chatgpt", "kimi-coding", "github-copilot", "xai"]) {
+      expect(OAUTH_FLOWS[flowId].chatCapable ?? true).toBe(true);
+    }
+  });
+
+  it("OpenAI 两轨订阅链式锚定:ChatGPT(新版)贴 OpenAI,Codex 贴 ChatGPT(新版)——归位幂等不震荡", () => {
+    // 锚点表是链式(Codex 锚的不是 OpenAI 而是 ChatGPT 新行):若两行都直接锚 OpenAI,
+    // placeOAuthProvidersAfterAnchors 的邻位短路会互相争位。这里锁出厂序 + 乱序重排后的收敛序。
+    const providers = defaultProviders();
+    const openai = providers.findIndex((p) => p.id === "1eeea727-9ee5-4cae-93e6-6fb01a4d051e");
+    expect(providers[openai + 1]?.id).toBe(OAUTH_PROVIDER_IDS["openai-chatgpt"]);
+    expect(providers[openai + 2]?.id).toBe(OAUTH_PROVIDER_IDS["openai-codex"]);
+    // 乱序输入(两行都被挪远)→ 归位后恢复链式序(幂等:再跑一次结果不变)。
+    const shuffled = [providers[openai + 2]!, providers[0]!, providers[openai + 1]!, ...providers.filter((_, i) => ![openai, openai + 1, openai + 2].includes(i))];
+    const once = placeOAuthProvidersAfterAnchors(shuffled);
+    const twice = placeOAuthProvidersAfterAnchors(once);
+    const idxOf = (list: typeof providers) => list.map((p) => p.id);
+    expect(idxOf(twice)).toEqual(idxOf(once));
+    const ids = idxOf(once);
+    expect(ids.indexOf(OAUTH_PROVIDER_IDS["openai-chatgpt"])).toBe(ids.indexOf("1eeea727-9ee5-4cae-93e6-6fb01a4d051e") + 1);
+    expect(ids.indexOf(OAUTH_PROVIDER_IDS["openai-codex"])).toBe(ids.indexOf(OAUTH_PROVIDER_IDS["openai-chatgpt"]) + 1);
   });
 });

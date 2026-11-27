@@ -8,16 +8,20 @@ import type { Assistant, Model, Provider } from "../foundation/types";
 import { state } from "../persistence/json-store";
 import { addLog } from "../api/logs";
 import { findAssistant } from "../assistants";
-import { applyCustomBody, jsonBody, modelsEndpointFor, normalizeFetchedModels, applyRequestHeaders, providerHeaders, providerTestCorePassed, providerTestModel, textBody } from "./index";
+import { applyCustomBody, jsonBody, modelsEndpointFor, normalizeFetchedModels, applyRequestHeaders, providerCustomHeaderRecords, providerTestCorePassed, providerTestModel, textBody } from "./index";
+import { applyShaping, bundledModelsFor, isOAuthProvider, oauthFlowFor, resolveProviderAuthForProvider } from "./auth";
 import { hostOfProvider } from "../inference-engine/message-builder";
 import { deltaReasoningContent, deltaTextContent, modelsDevCache, parseSseChunks, responseEventToDelta, upstreamHttpError } from "../inference-engine/providers";
 import { internalOutputCap } from "./model-limits";
+import { isUnclaimedDisplayName, officialDisplayNameFor } from "./display-names";
 
 /** 连通性测试的输出预算(我们的探测,不是用户的选择;经 internalOutputCap 收进模型上限)。 */
 const PROVIDER_TEST_OUTPUT_TOKENS = 4096;
 
-export function endpointFor(providerItem: Provider) {
-  const base = providerItem.baseUrl.replace(/\/+$/, "");
+/** 消息端点 URL。baseUrlOverride:订阅供应商凭据派生的 baseUrl 接力(Copilot 的
+ *  toAuth().baseUrl 由 access token 的 proxy-ep / 企业域名推导,可能与预置默认不同)。 */
+export function endpointFor(providerItem: Provider, baseUrlOverride?: string) {
+  const base = (baseUrlOverride?.trim() || providerItem.baseUrl).replace(/\/+$/, "");
   if (providerItem.type === "openai") {
     // responsesPath 留空回落 /responses(对齐安卓 §2.3,适配 Azure/网关非标准路径)。
     return providerItem.useResponseApi
@@ -27,17 +31,59 @@ export function endpointFor(providerItem: Provider) {
   // claude 拼接标准化(A):剥尾部 /v1 再拼全路径 /v1/messages——与 pi 引擎 piBaseUrlFor
   // 同款归一化,用户填 https://api.anthropic.com 或 .../v1 都能工作。此前 `${base}/messages`
   // 要求 baseUrl 必须带 /v1,漏填即 404,且同一配置工作区(pi 剥 /v1 由 SDK 拼)能跑、
-  // 聊天挂——引擎间行为分歧。设置页 Base URL 预览(providers.tsx endpointPreview)同步同款规则。
+  // 聊天挂——引擎间行为分歧。设置页 Base URL 预览(settings/providers/common.ts endpointPreview)同步同款规则。
   if (providerItem.type === "claude") return `${base.replace(/\/v1$/, "")}/v1/messages`;
   return `${base}/models/{model}:generateContent`;
 }
 
+/** 订阅供应商的凭据解析:oauth 轨走 resolveProviderAuthForProvider(锁内刷新),
+ *  apiKey 轨保持原 providerHeaders(行为逐字节不变)。返回扁平 headers 供注入。
+ *  供应商级自定义请求头(#1952 三层链的最底层)在这里叠加——models/balance 是仅有的
+ *  两条不经 applyRequestHeaders 汇聚函数的出线路,安卓的 listModels/getBalance 同样
+ *  带 providerSetting.customHeaders。 */
+async function headersForProvider(providerItem: Provider): Promise<Record<string, string>> {
+  const resolved = await resolveProviderAuthForProvider(providerItem);
+  const headers: Record<string, string> = { ...resolved.headers };
+  for (const header of providerCustomHeaderRecords(providerItem)) {
+    const name = String(header.name ?? header.key ?? "").trim();
+    if (name) headers[name] = String(header.value ?? "");
+  }
+  return headers;
+}
+
+/** 官方显示名填充:对未认领(displayName === modelId)的行查 models.dev 官方名。
+ *  前端收到的列表第一帧即规整(启发式兜底在渲染层),这里让保存落库的也是官方真值,
+ *  两层各司其职(见 display-names.ts 头注的分层契约)。缓存未加载时静默跳过——
+ *  启动窗口期的列表先以启发式形态展示,随后的启动回填会把官方名补上。 */
+function applyOfficialDisplayNames(providerItem: Provider, models: Model[]): Model[] {
+  if (!modelsDevCache) return models;
+  const host = hostOfProvider(providerItem);
+  return models.map((modelItem) =>
+    isUnclaimedDisplayName(modelItem)
+      ? { ...modelItem, displayName: officialDisplayNameFor(modelsDevCache, host, modelItem.modelId) ?? modelItem.displayName }
+      : modelItem,
+  );
+}
+
 export async function fetchProviderModels(providerItem: Provider) {
+  // 订阅供应商:模型目录随包(pi 内建目录),不打上游 /models——Codex 后端与 Kimi coding
+  // 端点都没有可用的模型列表接口,打了只会 401/404 让「获取模型列表」和「测试连接」
+  // 在第一步就失败。既有 id 按 modelId 保留,刷新目录不换 id。
+  if (isOAuthProvider(providerItem)) {
+    const flow = oauthFlowFor(providerItem);
+    const models = flow ? bundledModelsFor(flow.id, providerItem.models, providerItem.oauth?.credential) : [];
+    return {
+      endpoint: `bundled-catalog://${flow?.piProviderId ?? "unknown"}`,
+      models,
+      preview: `订阅供应商的模型目录随应用内置(${models.length} 个模型),不经上游模型列表接口获取。`,
+    };
+  }
   const endpoint = modelsEndpointFor(providerItem);
   const started = Date.now();
+  const headers = await headersForProvider(providerItem);
   let response: Response;
   try {
-    response = await fetchWithTimeout(endpoint, { headers: providerHeaders(providerItem) });
+    response = await fetchWithTimeout(endpoint, { headers });
   } catch (err) {
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     addLog({
@@ -49,7 +95,7 @@ export async function fetchProviderModels(providerItem: Provider) {
       kind: "provider:models",
       durationMs: Date.now() - started,
       method: "GET",
-      requestHeaders: providerHeaders(providerItem),
+      requestHeaders: headers,
       error: detail,
     });
     throw new Error(`获取模型列表失败：请求未能发送到供应商。\n${detail}\n\n请检查 Base URL、API Key、代理、防火墙或供应商服务状态。`);
@@ -70,7 +116,7 @@ export async function fetchProviderModels(providerItem: Provider) {
     kind: "provider:models",
     durationMs: Date.now() - started,
     method: "GET",
-    requestHeaders: providerHeaders(providerItem),
+    requestHeaders: headers,
     responseHeaders: Object.fromEntries(response.headers.entries()),
     responseBody: textBody(text),
     error: response.ok ? undefined : textBody(text),
@@ -86,20 +132,21 @@ export async function fetchProviderModels(providerItem: Provider) {
     // B:404 形态诊断——报文带最终 URL(模型列表 404 是 Base URL 形态错误的高频信号)。
     throw upstreamHttpError(providerItem, endpoint, response.status, text || response.statusText);
   }
-  return { endpoint, models: normalizeFetchedModels(providerItem, raw), preview: textBody(text) };
+  return { endpoint, models: applyOfficialDisplayNames(providerItem, normalizeFetchedModels(providerItem, raw)), preview: textBody(text) };
 }
 
 export async function fetchProviderBalance(providerItem: Provider) {
   const option = providerItem.balanceOption ?? { enabled: false, apiPath: "", resultPath: "" };
   if (!option.enabled) throw new Error("余额查询未启用");
-  if (providerItem.type !== "openai") throw new Error("原版仅对 OpenAI-compatible 供应商执行余额查询");
+  if (providerItem.type !== "openai") throw new Error("余额查询仅支持 OpenAI-compatible 供应商");
   const apiPath = String(option.apiPath ?? "").trim();
   if (!apiPath) throw new Error("余额 API Path 为空");
   const endpoint = /^https?:\/\//i.test(apiPath) ? apiPath : `${providerItem.baseUrl.replace(/\/+$/, "")}${apiPath.startsWith("/") ? apiPath : `/${apiPath}`}`;
   const started = Date.now();
+  const headers = await headersForProvider(providerItem);
   let response: Response;
   try {
-    response = await fetchWithTimeout(endpoint, { headers: providerHeaders(providerItem) });
+    response = await fetchWithTimeout(endpoint, { headers });
   } catch (err) {
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     addLog({
@@ -111,7 +158,7 @@ export async function fetchProviderBalance(providerItem: Provider) {
       kind: "provider:balance",
       durationMs: Date.now() - started,
       method: "GET",
-      requestHeaders: providerHeaders(providerItem),
+      requestHeaders: headers,
       error: detail,
     });
     throw new Error(`余额查询请求失败：${detail}`);
@@ -132,7 +179,7 @@ export async function fetchProviderBalance(providerItem: Provider) {
     kind: "provider:balance",
     durationMs: Date.now() - started,
     method: "GET",
-    requestHeaders: providerHeaders(providerItem),
+    requestHeaders: headers,
     responseHeaders: Object.fromEntries(response.headers.entries()),
     responseBody: textBody(text),
     error: response.ok ? undefined : textBody(text),
@@ -169,7 +216,7 @@ function providerTestAssistant(modelItem?: Model): Assistant {
   } as Assistant;
 }
 
-function providerTestPayload(providerItem: Provider, mode: "non_stream" | "stream" | "tools", selectedModel: string) {
+function providerTestPayload(providerItem: Provider, mode: "non_stream" | "stream" | "tools", selectedModel: string, baseUrlOverride?: string) {
   if (providerItem.type === "google") {
     const body: any = {
       contents: [{ role: "user", parts: [{ text: mode === "tools" ? "Use the get_current_time tool." : "hello" }] }],
@@ -179,7 +226,7 @@ function providerTestPayload(providerItem: Provider, mode: "non_stream" | "strea
       body.tools = [{ functionDeclarations: [{ name: "get_current_time", description: "Get the current date and time.", parameters: { type: "object", properties: {} } }] }];
     }
     const suffix = mode === "stream" ? "streamGenerateContent?alt=sse" : "generateContent";
-    return { url: `${providerItem.baseUrl.replace(/\/+$/, "")}/models/${selectedModel}:${suffix}`, body };
+    return { url: `${(baseUrlOverride?.trim() || providerItem.baseUrl).replace(/\/+$/, "")}/models/${selectedModel}:${suffix}`, body };
   }
   if (providerItem.type === "claude") {
     const body: any = {
@@ -196,7 +243,7 @@ function providerTestPayload(providerItem: Provider, mode: "non_stream" | "strea
       body.tools = [{ name: "get_current_time", description: "Get the current date and time.", input_schema: { type: "object", properties: {} } }];
       body.tool_choice = { type: "tool", name: "get_current_time" };
     }
-    return { url: endpointFor(providerItem), body };
+    return { url: endpointFor(providerItem, baseUrlOverride), body };
   }
   if (providerItem.useResponseApi) {
     const body: any = {
@@ -212,7 +259,7 @@ function providerTestPayload(providerItem: Provider, mode: "non_stream" | "strea
       body.tools = [{ type: "function", name: "get_current_time", description: "Get the current date and time.", parameters: { type: "object", properties: {} } }];
       body.tool_choice = { type: "function", name: "get_current_time" };
     }
-    return { url: endpointFor(providerItem), body };
+    return { url: endpointFor(providerItem, baseUrlOverride), body };
   }
   const body: any = {
     model: selectedModel,
@@ -234,7 +281,7 @@ function providerTestPayload(providerItem: Provider, mode: "non_stream" | "strea
     // will call the tool under "auto" mode.
     body.tool_choice = "auto";
   }
-  return { url: endpointFor(providerItem), body };
+  return { url: endpointFor(providerItem, baseUrlOverride), body };
 }
 
 async function readProviderTestStream(response: Response, providerItem: Provider) {
@@ -313,20 +360,28 @@ async function readProviderTestStream(response: Response, providerItem: Provider
 export async function runProviderCheck(providerItem: Provider, mode: "non_stream" | "stream" | "tools", selectedModel: string, fetchedModels: Model[] = []) {
   const modelItem = providerTestModel(providerItem, selectedModel, fetchedModels);
   const assistant = providerTestAssistant(modelItem);
-  const { url, body: rawBody } = providerTestPayload(providerItem, mode, selectedModel);
-  const body = applyCustomBody(rawBody, assistant, modelItem);
   const started = Date.now();
-  let response: Response;
+  // 先解析凭据(可能触发锁内刷新)再拼 URL:订阅供应商的 baseUrl 可能由凭证派生(Copilot)。
+  const resolved = await resolveProviderAuthForProvider(providerItem);
+  const { url, body: rawBody } = providerTestPayload(providerItem, mode, selectedModel, resolved.baseUrl);
+  const body = applyCustomBody(rawBody, assistant, modelItem);
+  const credentialHeaders = resolved.headers;
   const headers = applyRequestHeaders(
     {
       "Content-Type": "application/json",
       ...(mode === "stream" ? { Accept: "text/event-stream" } : {}),
-      ...providerHeaders(providerItem),
+      ...credentialHeaders,
     },
     assistant,
     providerItem,
     modelItem,
   );
+  // 订阅供应商整形与生成链路同一时机:body 定稿后。缺 chatgpt-account-id/OpenAI-Beta 头
+  // 的探测请求会被 Codex 后端 400,测试连接对订阅供应商假红(§13.3 整形全路径覆盖)。
+  if (providerItem.authMode === "oauth" && providerItem.oauth) {
+    applyShaping(providerItem.oauth.flow, headers, body, providerItem.oauth.credential);
+  }
+  let response: Response;
   try {
     response = await fetchWithTimeout(url, {
       method: "POST",
@@ -414,11 +469,25 @@ export async function runProviderCheck(providerItem: Provider, mode: "non_stream
 
 /** 全面审查 R5-3:凭据/端点字段是否变更。变更即旧测试结论失效——settings/provider 保存
  *  时撤销 testPassed;markProviderTestResult 落章前复核(测试飞行期间用户改了配置,
- *  结论属于旧配置,不能给新配置盖章)。 */
+ *  结论属于旧配置,不能给新配置盖章)。
+ *  订阅供应商:oauth 凭证本身变化(注销/刷新轮换)也视为凭据变更;登录(从无到有)是赋能
+ *  而非配置退化,不撤销测试——旧配置若已验证,获得凭证后更有能力通过,结论仍成立。 */
 export function providerAuthChanged(prev: Provider, next: Provider): boolean {
   const fields = ["type", "apiKey", "baseUrl", "chatCompletionsPath"] as const;
-  return fields.some((key) => String(prev[key] ?? "") !== String(next[key] ?? ""))
-    || (prev.useResponseApi === true) !== (next.useResponseApi === true);
+  if (fields.some((key) => String(prev[key] ?? "") !== String(next[key] ?? ""))) return true;
+  if ((prev.useResponseApi === true) !== (next.useResponseApi === true)) return true;
+  // 供应商级自定义请求头参与真实请求(#1952):变了则旧测试结论不再描述当前配置。
+  // 浅比较即可——条目是 {name,value} 平面对象,编辑器整行替换。
+  const headerKey = (list: unknown) => JSON.stringify(Array.isArray(list) ? list : []);
+  if (headerKey(prev.customHeaders) !== headerKey(next.customHeaders)) return true;
+  // oauth 凭据判同:注销(从有到无)或轮换(都有但 refresh 变)算变更;登录(从无到有)不算。
+  const prevRefresh = prev.oauth?.credential?.refresh;
+  const nextRefresh = next.oauth?.credential?.refresh;
+  const prevHas = prev.oauth != null;
+  const nextHas = next.oauth != null;
+  if (prevHas && !nextHas) return true;
+  if (prevHas && nextHas && prevRefresh !== nextRefresh) return true;
+  return false;
 }
 
 export function markProviderTestResult(providerItem: Provider, checks: Array<{ mode: string; ok: boolean }>) {

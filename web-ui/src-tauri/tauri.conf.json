@@ -1,11 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Rikkahub",
-  "version": "2.0.0-preview-v3",
+  "version": "2.0.0-preview-v6",
   "identifier": "com.rikkahub.pc",
   "build": {
     "beforeDevCommand": "bun run dev",
-    "devUrl": "http://localhost:8080",
+    "devUrl": "http://localhost:17455",
     "beforeBuildCommand": "bun run build",
     "frontendDist": "../build/client"
   },

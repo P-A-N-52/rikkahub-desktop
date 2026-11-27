@@ -3,9 +3,9 @@ import { Copy, Minus, Square, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { cn } from "~/lib/utils";
-import { usesCustomWindowControls } from "~/lib/system-info";
+import { isTauriEnvironment, usesCustomWindowControls } from "~/lib/system-info";
 
-// I1(无边框窗口回归,按 NewMax 框架结构):顶部与侧边栏同色的窗控条,文档流内布局
+// I1(无边框窗口回归,按参考项目框架结构):顶部与侧边栏同色的窗控条,文档流内布局
 // (不是 fixed 覆盖层——G 轮教训:fixed 拖拽层 + isolate 层叠上下文会盖住标签行)。
 // macOS 使用原生标题栏;浏览器开发预览下整条不渲染。
 
@@ -82,7 +82,27 @@ export function windowDragRegionProps() {
   } as const;
 }
 
-export function WindowControlsBar({ className }: { className?: string }) {
+/** 摊到「顶带替身」里的窗口拖拽区上:替身本体是 invisible(见 titlebar-overlay.tsx
+    头注),拖拽区借 visibility:visible 豁免遮罩;替身自身始终 pointer-events:none,
+    故此处不需要 pointer-events 恢复。 */
+export function titlebarOverlayDragRegionProps() {
+  return {
+    ...windowDragRegionProps(),
+    "data-titlebar-overlay": true,
+  } as const;
+}
+
+export function WindowControlsBar({
+  className,
+  alwaysVisible = false,
+  ...props
+}: React.HTMLAttributes<HTMLDivElement> & {
+  className?: string;
+  /** 强制渲染(即使不在 Tauri 壳内):为「设置模态顶带替身」服务——替身始终要画出清晰
+      的 [-口×],只是非壳内时点击静默为空(浏览器预览下没有原生窗口可控)。默认 false,
+      行为与旧版完全一致:浏览器预览不渲染。 */
+  alwaysVisible?: boolean;
+}) {
   const { t } = useTranslation("page");
   const [maximized, setMaximized] = React.useState(false);
   const [ready, setReady] = React.useState(false);
@@ -120,17 +140,20 @@ export function WindowControlsBar({ className }: { className?: string }) {
     };
   }, [customControls]);
 
-  if (!customControls) return null;
+  const browserPreview = alwaysVisible && !isTauriEnvironment();
+  if (!customControls && !browserPreview) return null;
 
   return (
     <div
+      data-titlebar-chrome=""
       {...windowDragRegionProps()}
+      {...props}
       className={cn(
         "flex h-[22px] shrink-0 select-none items-center justify-end",
         className,
       )}
     >
-      {ready ? (
+      {(ready || browserPreview) ? (
         <div className="flex h-full items-center">
           <WindowControlButton
             variant="default"

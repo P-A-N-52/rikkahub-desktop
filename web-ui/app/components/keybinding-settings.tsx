@@ -1,5 +1,5 @@
 /**
- * 设置页 - 通用 - 快捷键区块。
+ * 设置页 - 个性化 - 快捷键 的快捷键表。
  *
  * 每行:功能名 | 绑定显示/录制按钮 | 重置(仅修改过时) | 启用开关。
  * 录制:点按钮进入编辑态 → 暂停全局快捷键(setHotkeysPaused)→ 按键实时采集 → 合法且无冲突即
@@ -8,9 +8,13 @@
  */
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { Keyboard, RotateCcw } from "lucide-react";
+import { RotateCcw } from "lucide-react";
+import { toast } from "sonner";
 
+import { SettingsGroup, SettingsRows } from "~/components/settings/shared";
+import { confirmDialog } from "~/stores/confirm-store";
 import { Button } from "~/components/ui/button";
+import { Kbd } from "~/components/ui/kbd";
 import { Switch } from "~/components/ui/switch";
 import { setHotkeysPaused } from "~/lib/hotkey-events";
 import {
@@ -30,15 +34,8 @@ import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import type { KeybindingAction, KeybindingEntry } from "~/types/settings";
 
-function Kbd({ children }: { children: React.ReactNode }) {
-  return (
-    <kbd className="rounded border border-border bg-muted px-1.5 font-mono text-mini">
-      {children}
-    </kbd>
-  );
-}
-
-export function KeybindingSettings() {
+/** leading:排在快捷键表之前、同属一张行列表的行(快捷键页的 Enter 发送)。 */
+export function KeybindingSettings({ leading }: { leading?: React.ReactNode }) {
   const { t } = useTranslation();
   const keybindings = useSettingsStore((s) => s.settings?.keybindings);
   const platform = getSystemInfoSnapshot().platform;
@@ -80,18 +77,35 @@ export function KeybindingSettings() {
     setConflictAction(null);
   };
 
-  const saveKeys = (action: KeybindingAction, keys: string[]) => {
-    void api.post("settings/keybindings", { action, keys, enabled: true });
+  // 后端写入后经 SSE 回推,UI 不做乐观更新;失败只需提示。
+  const postBinding = (body: { action: KeybindingAction; keys?: string[]; enabled?: boolean }) => {
+    api.post("settings/keybindings", body).catch((error: unknown) => {
+      toast.error(t("settings:common.save_failed"), {
+        description: error instanceof Error ? error.message : undefined,
+      });
+    });
   };
-  const setEnabled = (action: KeybindingAction, enabled: boolean) => {
-    void api.post("settings/keybindings", { action, enabled });
-  };
+  const saveKeys = (action: KeybindingAction, keys: string[]) => postBinding({ action, keys, enabled: true });
+  const setEnabled = (action: KeybindingAction, enabled: boolean) => postBinding({ action, enabled });
   const resetOne = (action: KeybindingAction) => {
     const def = defaults[action];
-    void api.post("settings/keybindings", { action, keys: def.keys ?? [], enabled: def.enabled });
+    postBinding({ action, keys: def.keys ?? [], enabled: def.enabled });
   };
-  const resetAll = () => {
-    void api.post("settings/keybindings/reset");
+  // 后端一次原子写入同时恢复全部快捷键与 Enter 发送(同页的两类设置)。
+  const resetAll = async () => {
+    const confirmed = await confirmDialog({
+      title: t("settings:hotkeys.reset_all_confirm_title"),
+      description: t("settings:hotkeys.reset_all_confirm_desc"),
+      confirmLabel: t("settings:hotkeys.reset_all"),
+    });
+    if (!confirmed) return;
+    try {
+      await api.post("settings/keybindings/reset");
+    } catch (error) {
+      toast.error(t("settings:common.save_failed"), {
+        description: error instanceof Error ? error.message : undefined,
+      });
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, action: KeybindingAction) => {
@@ -122,19 +136,9 @@ export function KeybindingSettings() {
     editingAction && conflictAction ? t(`settings:hotkeys.actions.${conflictAction}`) : null;
 
   return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Keyboard className="text-muted-foreground size-4" />
-          <span className="text-sm font-medium">{t("settings:hotkeys.title")}</span>
-        </div>
-        <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={resetAll}>
-          <RotateCcw className="size-3" />
-          {t("settings:hotkeys.reset_all")}
-        </Button>
-      </div>
-
-      <div className="space-y-0.5">
+    <SettingsGroup>
+      <SettingsRows>
+        {leading}
         {KEYBINDING_ORDER.map((action) => {
           const entry = resolved[action];
           const isEditing = editingAction === action;
@@ -147,13 +151,15 @@ export function KeybindingSettings() {
           return (
             <div
               key={action}
+              data-settings-item=""
               className={cn(
-                "flex items-center justify-between gap-2 rounded-md px-2 py-1.5",
+                "flex items-center justify-between gap-2 py-2",
                 !entry.enabled && "opacity-60",
               )}
             >
-              <span className="text-sm">{t(`settings:hotkeys.actions.${action}`)}</span>
+              <span data-settings-label="" className="text-sm font-medium">{t(`settings:hotkeys.actions.${action}`)}</span>
               <div className="flex items-center gap-2">
+                {/* 录制钮两态与输入框同语言:静止是 ghost 胶囊,录制中亮起聚焦阴影。 */}
                 {isEditing ? (
                   <button
                     type="button"
@@ -161,14 +167,16 @@ export function KeybindingSettings() {
                     onKeyDown={(e) => handleKeyDown(e, action)}
                     onBlur={exitEditing}
                     className={cn(
-                      "flex h-7 min-w-28 items-center gap-1 rounded-md border px-2 text-xs",
-                      conflictAction ? "border-destructive text-destructive" : "border-input",
+                      "flex h-7 min-w-28 items-center justify-end gap-1 rounded-[var(--ds-radius-pill)] bg-[var(--ds-surface-input)] px-2.5 text-xs outline-none",
+                      conflictAction
+                        ? "text-[var(--ds-danger)] shadow-[0_0_0_1px_var(--ds-danger)]"
+                        : "shadow-[var(--ds-input-shadow-focus)]",
                     )}
                   >
                     {pendingKeys.length > 0 ? (
                       normalizeTokens(pendingKeys).map((k) => <Kbd key={k}>{formatToken(k, platform)}</Kbd>)
                     ) : (
-                      <span className="text-muted-foreground">{t("settings:hotkeys.press_keys")}</span>
+                      <span className="text-[var(--ds-text-tertiary)]">{t("settings:hotkeys.press_keys")}</span>
                     )}
                   </button>
                 ) : (
@@ -177,10 +185,10 @@ export function KeybindingSettings() {
                     disabled={isZoom}
                     onClick={() => startEditing(action)}
                     className={cn(
-                      "flex h-7 min-w-28 items-center justify-end gap-1 rounded-md border border-transparent px-2 text-xs",
+                      "flex h-7 min-w-28 items-center justify-end gap-1 rounded-[var(--ds-radius-pill)] px-2.5 text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50",
                       isZoom
-                        ? "cursor-not-allowed text-muted-foreground"
-                        : "hover:border-input hover:bg-muted/40",
+                        ? "cursor-not-allowed text-[var(--ds-text-tertiary)]"
+                        : "hover:bg-[var(--ds-on-surface)]",
                     )}
                   >
                     {isZoom ? (
@@ -188,32 +196,47 @@ export function KeybindingSettings() {
                     ) : entry.keys && entry.keys.length > 0 ? (
                       normalizeTokens(entry.keys).map((k) => <Kbd key={k}>{formatToken(k, platform)}</Kbd>)
                     ) : (
-                      <span className="text-muted-foreground">{t("settings:hotkeys.click_to_set")}</span>
+                      <span className="text-[var(--ds-text-tertiary)]">{t("settings:hotkeys.click_to_set")}</span>
                     )}
                   </button>
                 )}
                 {isModified && !isEditing && (
-                  <button
+                  <Button
                     type="button"
-                    className="text-muted-foreground transition-colors hover:text-foreground"
+                    variant="ghost"
+                    size="icon-xs"
+                    className="text-[var(--ds-icon)]"
+                    aria-label={t("settings:hotkeys.reset")}
                     title={t("settings:hotkeys.reset")}
                     onClick={() => resetOne(action)}
                   >
                     <RotateCcw className="size-3.5" />
-                  </button>
+                  </Button>
                 )}
-                <Switch checked={entry.enabled} onCheckedChange={(v) => setEnabled(action, v)} />
+                <Switch
+                  checked={entry.enabled}
+                  aria-label={t(`settings:hotkeys.actions.${action}`)}
+                  onCheckedChange={(v) => setEnabled(action, v)}
+                />
               </div>
             </div>
           );
         })}
-      </div>
+      </SettingsRows>
 
       {editingAction && conflictLabel && (
-        <p className="text-destructive text-xs">
+        <p className="text-xs text-[var(--ds-danger)]">
           {t("settings:hotkeys.conflict_with", { name: conflictLabel })}
         </p>
       )}
-    </div>
+
+      {/* 尾部动作:整页扫完快捷键后才轮到「全部恢复默认」,放头部会抢在阅读流之前。 */}
+      <div className="flex justify-end pt-3">
+        <Button variant="ghost" size="compact" onClick={() => void resetAll()}>
+          <RotateCcw />
+          {t("settings:hotkeys.reset_all")}
+        </Button>
+      </div>
+    </SettingsGroup>
   );
 }

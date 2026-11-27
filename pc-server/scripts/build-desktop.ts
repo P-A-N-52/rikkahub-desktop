@@ -119,14 +119,18 @@ export function buildDesktop(args: string[]) {
 
   const bun = process.execPath;
   run([bun, "run", "scripts/check-version-sync.ts"], serverDir);
-  run([bun, "install", "--frozen-lockfile"], serverDir);
+  run([bun, "install", "--frozen-lockfile", "--ignore-scripts"], serverDir);
   if (target.platform === "windows") run([bun, "run", "scripts/build-bash-bundle.ts"], serverDir);
-  run([bun, "build", "--compile", `--target=${target.bunTarget}`, "--define", `__RIKKAHUB_RELEASE_REPOSITORY__=${JSON.stringify(options.releaseRepository)}`, "server.ts", "--outfile", binary], serverDir);
+  else if (!existsSync(join(serverDir, "assets/bash-bundle.tar.gz"))) {
+    // Bun resolves the embedded Windows-only asset even for non-Windows targets.
+    writeFileSync(join(serverDir, "assets/bash-bundle.tar.gz"), "", { flag: "wx" });
+  }
+  run([bun, "build", "--compile", "--splitting", `--target=${target.bunTarget}`, "--define", `__RIKKAHUB_RELEASE_REPOSITORY__=${JSON.stringify(options.releaseRepository)}`, "server.ts", "--outfile", binary], serverDir);
   copyFileSync(binary, sidecar);
   console.log(`Sidecar: ${sidecar}`);
   if (options.sidecarOnly) return;
 
-  run([bun, "install", "--frozen-lockfile"], webDir);
+  run([bun, "install", "--frozen-lockfile", "--ignore-scripts"], webDir);
   const macConfig = JSON.parse(readFileSync(join(tauriDir, "tauri.macos.conf.json"), "utf8")) as Partial<TauriBuildConfig>;
   const macSettings = { ...config.bundle?.macOS, ...macConfig.bundle?.macOS };
   const versionPlist = join(outputDir, "Info.versions.plist");

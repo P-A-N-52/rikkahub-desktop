@@ -146,4 +146,84 @@ describe("web-auth/status(敏感边界:绝不泄露哈希)", () => {
     expect(typeof state.settings.webPasswordHash).toBe("string"); // 原对象仍在
     expect(sanitized.webServerJwtEnabled).toBe(true); // 其余字段不动
   });
+
+  test("stripAuthSecrets 剥 OAuth 凭证为 oauthStatus 安全视图(refresh token 永不下发)", () => {
+    // 订阅供应商(方案 §3):oauth.credential 含长效 refresh token,「值单向进不出」。
+    // 前端只见登录态/账号/过期,不见 token 本身。
+    const settings = {
+      providers: [
+        {
+          id: "p-codex",
+          authMode: "oauth",
+          oauth: {
+            flow: "openai-codex",
+            signedInAt: 1727000000000,
+            credential: { type: "oauth", access: "acc-secret", refresh: "ref-secret", expires: 9999999999000, accountId: "acct_123" },
+          },
+        },
+        { id: "p-plain", apiKey: "sk-x" }, // 无 oauth 行 → 不动
+      ],
+    };
+    const sanitized = stripAuthSecrets(settings) as any;
+    const codex = sanitized.providers.find((p: any) => p.id === "p-codex");
+    // oauth 凭证整个被剥,替换为安全视图
+    expect(codex.oauth).toBeUndefined();
+    expect(codex.oauthStatus).toEqual({
+      signedIn: true,
+      flow: "openai-codex",
+      signedInAt: 1727000000000,
+      expiresAt: 9999999999000,
+      accountId: "acct_123",
+      chatCapable: true,
+    });
+    // 响应文本里绝不出现 access/refresh token
+    const text = JSON.stringify(sanitized);
+    expect(text).not.toContain("acc-secret");
+    expect(text).not.toContain("ref-secret");
+    // 无 oauth 的供应商行原样保留
+    expect(sanitized.providers.find((p: any) => p.id === "p-plain")).toEqual({ id: "p-plain", apiKey: "sk-x" });
+    // 原对象不被改
+    expect((settings.providers[0] as any).oauth.credential.refresh).toBe("ref-secret");
+  });
+
+  test("stripAuthSecrets 保留未登录订阅供应商的 authMode(无 oauth 行时不隐藏)", () => {
+    // 预置订阅供应商未登录时 authMode:"oauth" 但无 oauth 行——若把 authMode 也剥了,
+    // 前端就认不出这是订阅供应商,登录卡片/「订阅」徽章会消失。未登录也发安全视图
+    // (signedIn:false + flow/chatCapable):登录卡要在首登前挂「仅工作区/合规」提示。
+    // 预置 UUID 反查得到 flow;Claude 订阅的 chatCapable:false 是登录卡提示与选择器
+    // 过滤的依据。非预置 id(异常行)flow 给空串、按可对话处理。
+    const settings = {
+      providers: [
+        { id: "p-kimi", authMode: "oauth", name: "Kimi Code" }, // 无 oauth 行、非预置 UUID
+        { id: "d4f86913-80d5-45e4-84ea-3e652ac63cda", authMode: "oauth", name: "Claude" }, // Claude 订阅预置,未登录
+        { id: "98d0557b-0700-41e5-b1d6-ee875a53ae5a", authMode: "oauth", name: "ChatGPT" }, // Codex 预置,未登录
+      ],
+    };
+    const sanitized = stripAuthSecrets(settings) as any;
+    expect(sanitized.providers[0].authMode).toBe("oauth");
+    expect(sanitized.providers[0].name).toBe("Kimi Code");
+    expect(sanitized.providers[0].oauthStatus).toEqual({ signedIn: false, flow: "", chatCapable: true });
+    expect(sanitized.providers[1].oauthStatus).toEqual({ signedIn: false, flow: "anthropic", chatCapable: false });
+    expect(sanitized.providers[2].oauthStatus).toEqual({ signedIn: false, flow: "openai-codex", chatCapable: true });
+  });
+
+  test("stripAuthSecrets 丢弃 state 里残留的 oauthStatus,只按 oauth 现算(登出后卡片不得仍显示已登录)", () => {
+    // 旧版 settings/provider POST 把前端回传的派生视图落进了 state。登出剥掉 oauth 后,
+    // 若 stripAuthSecrets 原样透传残留的 oauthStatus,前端会永远看到 signedIn:true。
+    const settings = {
+      providers: [
+        { id: "p-kimi", authMode: "oauth", oauthStatus: { signedIn: true, flow: "kimi-coding", signedInAt: 1 } }, // 已登出但视图残留
+        {
+          id: "p-codex",
+          authMode: "oauth",
+          oauthStatus: { signedIn: true, flow: "openai-codex", signedInAt: 1, accountId: "stale" }, // 残留的旧视图
+          oauth: { flow: "openai-codex", signedInAt: 2, credential: { type: "oauth", access: "a", refresh: "r", expires: 3 } },
+        },
+      ],
+    };
+    const sanitized = stripAuthSecrets(settings) as any;
+    expect(sanitized.providers[0].oauthStatus).toEqual({ signedIn: false, flow: "", chatCapable: true });
+    // 有 oauth 行时以 oauth 现算,残留视图的字段(accountId:"stale")不得渗出。
+    expect(sanitized.providers[1].oauthStatus).toEqual({ signedIn: true, flow: "openai-codex", signedInAt: 2, expiresAt: 3, accountId: undefined, chatCapable: true });
+  });
 });

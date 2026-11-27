@@ -172,7 +172,10 @@ describe.skipIf(process.platform !== "darwin")("macOS server lifecycle", () => {
         if (mode === "SIGTERM" || mode === "SIGINT" || mode === "SIGHUP") proc.kill(mode);
         else {
           const response = await fetch(`http://127.0.0.1:${port}/api/app/shutdown`, { method: "POST" });
-          expect(response.status).toBe(200);
+          if (response.status !== 200) {
+            await exited(proc);
+            throw new Error(`Shutdown returned ${response.status}: ${await new Response(proc.stderr).text()}`);
+          }
         }
         expect(await exited(proc)).toBe(0);
         for (const pid of pids) expect(gone(pid)).toBe(true);
