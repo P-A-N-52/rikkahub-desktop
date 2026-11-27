@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as fixture from "./fork-upgrade";
@@ -52,6 +53,57 @@ test("rejects wrong source, old version, missing app and unpinned sidecar bytes 
     writeFileSync(join(app, sidecar), "not the candidate", { mode: 0o700 });
     fails(args, "candidate sidecar SHA256 mismatch");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+function withProtectedFiles(check: (data: string, expected: { path: string; sha256: string }[]) => void) {
+  const data = realpathSync(mkdtempSync(join(tmpdir(), "fork-upgrade-files-test-")));
+  try {
+    mkdirSync(join(data, "files"));
+    const files = [
+      { path: "unrelated-fixture.tmp", bytes: "synthetic control\n" },
+      { path: "files/1.png", bytes: "synthetic attachment bytes\n" },
+    ];
+    for (const file of files) writeFileSync(join(data, file.path), file.bytes);
+    writeFileSync(join(data, "state.json"), '{"launchCount":1}');
+    check(data, files.map(({ path, bytes }) => ({ path, sha256: createHash("sha256").update(bytes).digest("hex") })));
+  } finally { rmSync(data, { recursive: true, force: true }); }
+}
+
+for (const path of ["unrelated-fixture.tmp", "files/1.png"]) {
+  test(`post-shutdown guard rejects a missing ${path}`, () => withProtectedFiles((data, expected) => {
+    unlinkSync(join(data, path));
+    expect(() => fixture.assertProtectedFiles(data, expected)).toThrow(`missing after shutdown: ${path}`);
+  }));
+  test(`post-shutdown guard rejects changed bytes in ${path}`, () => withProtectedFiles((data, expected) => {
+    writeFileSync(join(data, path), "changed after shutdown\n");
+    expect(() => fixture.assertProtectedFiles(data, expected)).toThrow(`changed after shutdown: ${path}`);
+  }));
+}
+
+test("post-shutdown guard permits changes to unprotected state", () => withProtectedFiles((data, expected) => {
+  writeFileSync(join(data, "state.json"), '{"launchCount":2}');
+  expect(() => fixture.assertProtectedFiles(data, expected)).not.toThrow();
+}));
+
+const originalConversation = { id: "fork-upgrade-v3-conversation", title: "Fork v3 upgrade fixture" };
+
+test("complete list rejects a new ID with the original title", () => {
+  expect(() => fixture.assertConversationList(
+    [originalConversation, { ...originalConversation, id: "imported-copy" }], [originalConversation],
+  )).toThrow("complete v3 conversation list changed");
+});
+
+test("complete list rejects an identical extra row instead of deduplicating it", () => {
+  expect(() => fixture.assertConversationList([originalConversation, originalConversation], [originalConversation]))
+    .toThrow("complete v3 conversation list changed");
+});
+
+test("complete list projects sorted ID/title pairs without losing duplicate rows", () => {
+  const first = { id: "example-a", title: "A" };
+  const second = { id: "example-a", title: "Z" };
+  const expected = [first, first, second, originalConversation];
+  const unsorted = [{ ...originalConversation, updatedAt: 900 }, second, first, first];
+  expect(fixture.assertConversationList(unsorted, expected)).toEqual(expected);
 });
 
 if (process.platform === "darwin") {

@@ -105,7 +105,8 @@ function api(port: number) {
 }
 type Api = ReturnType<typeof api>;
 
-async function withBackend<T>(root: string, backend: Backend, data: string, phase: string, action: (client: Api) => Promise<T>, mockPort?: number) {
+async function withBackend<T>(root: string, backend: Backend, data: string, phase: string, protectedFiles: readonly ProtectedFile[],
+  action: (client: Api) => Promise<T>, mockPort?: number) {
   const home = join(root, `home-${backend.version}`);
   const tmp = join(root, `tmp-${backend.version}`);
   for (const path of [home, tmp]) mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -147,8 +148,9 @@ async function withBackend<T>(root: string, backend: Backend, data: string, phas
       deepStrictEqual(await client.json("app/shutdown", {}), { ok: true }, "unclean shutdown acknowledgement");
       await until("sidecar exit", 6_000, () => child.exitCode !== null || child.signalCode !== null);
       ok(child.exitCode === 0 && !existsSync(lock), `sidecar did not exit cleanly (${child.exitCode ?? child.signalCode})`);
+      assertProtectedFiles(data, protectedFiles);
     } catch (error) {
-      if ("failure" in outcome) throw new Error(`${(outcome.failure as Error).message}; shutdown: ${(error as Error).message}`);
+      if ("failure" in outcome) throw new Error(`${(error as Error).message}; observation: ${(outcome.failure as Error).message}`);
       throw error;
     }
     if ("failure" in outcome) throw outcome.failure;
@@ -170,16 +172,41 @@ const MODEL = "fixture-v3-model";
 const CHAT_PATH = `conversations/${CONVERSATION}`;
 const TEMP_CANARY = "state.json.fixture-stale.tmp";
 const KEEP_CANARY = "unrelated-fixture.tmp";
+const KEEP_CANARY_TEXT = "synthetic unrelated temp file\n";
+
+type ProtectedFile = { path: string; sha256: string };
+export function assertProtectedFiles(data: string, expected: readonly ProtectedFile[]) {
+  const root = lstatSync(data, { throwIfNoEntry: false });
+  for (const { path, sha256: digest } of expected) {
+    ok(root?.isDirectory(), `protected fixture file missing after shutdown: ${path}`);
+    let target = data;
+    const parts = path.split("/");
+    ok(parts.every((part) => part && part !== "." && part !== ".." && !part.includes("\\")), "invalid protected fixture path");
+    for (const [index, part] of parts.entries()) {
+      target = join(target, part);
+      const info = lstatSync(target, { throwIfNoEntry: false });
+      ok(info, `protected fixture file missing after shutdown: ${path}`);
+      ok(index === parts.length - 1 ? info.isFile() : info.isDirectory(), `protected path replaced after shutdown: ${path}`);
+    }
+    ok(sha256(readFileSync(target)) === digest, `protected fixture file changed after shutdown: ${path}`);
+  }
+}
+
+type ConversationRow = { id: string; title: string };
+export function assertConversationList(rows: readonly ConversationRow[], expected: readonly ConversationRow[]) {
+  const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  const actual = rows.map(({ id, title }) => ({ id, title })).sort((a, b) => compare(a.id, b.id) || compare(a.title, b.title));
+  deepStrictEqual(actual, expected, "complete v3 conversation list changed");
+  return actual;
+}
 
 type Settings = { assistantId: string; assistants: { id: string }[]; displaySetting: { userNickname: string } };
 type Message = { id: string; role: string; parts: { type: string; text?: string; url?: string }[] };
 type Conversation = { id: string; title: string; isGenerating: boolean; messages: { id: string; messages: Message[] }[] };
 
-async function observe(client: Api, fileId: number) {
+async function observe(client: Api, fileId: number, expectedList: readonly ConversationRow[]) {
   const settings = await client.json<Settings>("settings");
-  const conversations = await client.json<{ id: string; title: string }[]>("conversations");
-  deepStrictEqual(conversations.filter((item) => item.id === CONVERSATION).map((item) => item.title), [TITLE],
-    "fixture conversation missing or duplicated in the conversation list");
+  const conversationList = assertConversationList(await client.json<ConversationRow[]>("conversations"), expectedList);
   const conversation = await client.json<Conversation>(CHAT_PATH);
   const messages = conversation.messages.flatMap((node) => node.messages.map(({ id, role, parts }) => ({
     nodeId: node.id, id, role, text: parts.filter((p) => p.type === "text").map((p) => p.text).join(""),
@@ -197,10 +224,11 @@ async function observe(client: Api, fileId: number) {
   const bytes = Buffer.from(await (await client.request(attachment)).arrayBuffer());
   deepStrictEqual(sha256(bytes), sha256(IMAGE), "v3 uploaded bytes lost or changed");
   return { id: conversation.id, title: conversation.title, userNickname: settings.displaySetting.userNickname,
-    messages, fileId, attachmentSha256: sha256(bytes) };
+    conversationList, messages, fileId, attachmentSha256: sha256(bytes) };
 }
 
 async function seed(root: string, v3: Backend, data: string) {
+  const protectedFiles: ProtectedFile[] = [{ path: KEEP_CANARY, sha256: sha256(KEEP_CANARY_TEXT) }];
   let requests = 0;
   const mock = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     if (request.method !== "POST" || new URL(request.url).pathname !== "/chat/completions") return new Response(null, { status: 404 });
@@ -210,7 +238,7 @@ async function seed(root: string, v3: Backend, data: string) {
     return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
   } });
   try {
-    const view = await withBackend(root, v3, data, "v3-seed", async (client) => {
+    const view = await withBackend(root, v3, data, "v3-seed", protectedFiles, async (client) => {
       const settings = await client.json<Settings>("settings");
       const assistant = settings.assistants.find(({ id }) => id === settings.assistantId);
       ok(assistant, "v3 default assistant missing");
@@ -228,6 +256,7 @@ async function seed(root: string, v3: Backend, data: string) {
       const upload = await (await client.request("files/upload", { method: "POST", body: form })).json() as { files: { id: number }[] };
       const fileId = upload.files[0]?.id;
       ok(Number.isSafeInteger(fileId) && fileId! > 0, "v3 upload did not return an attachment ID");
+      protectedFiles.push({ path: `files/${fileId}.png`, sha256: sha256(IMAGE) });
       await client.json(`${CHAT_PATH}/system-prompt`, { systemPrompt: "Synthetic fixture; no tools." });
       await client.json(`${CHAT_PATH}/title`, { title: TITLE });
       await client.json(`${CHAT_PATH}/messages`, { parts: [
@@ -237,9 +266,9 @@ async function seed(root: string, v3: Backend, data: string) {
         const turn = await client.json<Conversation>(CHAT_PATH);
         return !turn.isGenerating && requests > 0 && turn.messages.flatMap((node) => node.messages).some((m) => m.role === "ASSISTANT");
       });
-      return observe(client, fileId!);
+      return observe(client, fileId!, [{ id: CONVERSATION, title: TITLE }]);
     }, mock.port!);
-    return { view, requests };
+    return { view, requests, protectedFiles };
   } finally { await mock.stop(true); }
 }
 
@@ -289,17 +318,21 @@ async function main([mode, zipPath, app, manifest, source, sidecarSha256, ...ext
   mkdirSync(data, { mode: 0o700 });
   writeFileSync(join(data, "models-dev-cache.json"), "{}"); // same fresh cache as verify-macos-build
   writeFileSync(join(data, TEMP_CANARY), "synthetic stale temp file\n");
-  writeFileSync(join(data, KEEP_CANARY), "synthetic unrelated temp file\n");
+  writeFileSync(join(data, KEEP_CANARY), KEEP_CANARY_TEXT);
   const old = new Date(Date.now() - 60 * 60 * 1000);
   for (const file of [TEMP_CANARY, KEEP_CANARY]) utimesSync(join(data, file), old, old);
-  const { view, requests } = await seed(root, v3, data);
-  ok(!existsSync(join(data, TEMP_CANARY)) && existsSync(join(data, KEEP_CANARY)), "v3 cleanup did not match old-state temp canary/control");
+  const { view, requests, protectedFiles } = await seed(root, v3, data).catch((error: Error) => {
+    record("v3-seed-failed", { reason: error.message.slice(0, 600) });
+    throw error;
+  });
+  ok(!existsSync(join(data, TEMP_CANARY)), "v3 did not remove the old-state temp canary");
   ok(existsSync(join(data, "state.json")) && existsSync(join(data, "rikka_hub.db")), "v3 did not persist backend state");
   renameSync(data, baseline);
   chmodTree(baseline, false);
   const original = inventory(baseline);
   const baselineSha256 = sha256(JSON.stringify(original));
-  record("v3-baseline-frozen", { baselineSha256, mockRequests: requests, oldCleanup: { removed: TEMP_CANARY, retained: KEEP_CANARY }, view });
+  record("v3-baseline-frozen", { baselineSha256, mockRequests: requests, oldCleanup: { removed: TEMP_CANARY, retained: KEEP_CANARY },
+    protectedFilesAfterShutdown: protectedFiles, view });
 
   // Keep the absolute data path stable: the v3 attachment ledger stores it.
   const restoreCopy = () => {
@@ -311,15 +344,15 @@ async function main([mode, zipPath, app, manifest, source, sidecarSha256, ...ext
   const removedFromBaseline = () => original.filter(({ path }) => !existsSync(join(data, path))).map(({ path }) => path);
   const check = async (backend: Backend, phase: string) => {
     try {
-      const current = await withBackend(root, backend, data, phase, async (client) => {
-        deepStrictEqual(await observe(client, view.fileId), view, "observable v3 state changed upon readiness");
+      const current = await withBackend(root, backend, data, phase, protectedFiles, async (client) => {
+        deepStrictEqual(await observe(client, view.fileId, view.conversationList), view, "observable v3 state changed upon readiness");
         await Bun.sleep(3_500); // v3's background hygiene pass defers 3s after readiness
-        const observed = await observe(client, view.fileId);
+        const observed = await observe(client, view.fileId, view.conversationList);
         deepStrictEqual(observed, view, "observable v3 state changed after hygiene");
         return observed;
       });
       record(phase, { version: backend.version, cleanExit: true, viewSha256: sha256(JSON.stringify(current)),
-        removedFromBaseline: removedFromBaseline() });
+        protectedFilesAfterShutdown: protectedFiles, removedFromBaseline: removedFromBaseline() });
     } catch (error) {
       record(`${phase}-failed`, { version: backend.version, reason: (error as Error).message.slice(0, 600),
         removedFromBaseline: removedFromBaseline() });
@@ -337,8 +370,8 @@ async function main([mode, zipPath, app, manifest, source, sidecarSha256, ...ext
       await check(v6, "v6-first-start");
       await check(v6, "v6-second-start"); // intentionally no recopy or reseeding
     } catch (error) { upgradeFailure = error; }
-    // Keep the attempted upgrade for diagnosis; reopen a separate copy even if v6 failed.
-    renameSync(data, join(root, "v6-data"));
+    // Keep any surviving upgrade copy for diagnosis, then reopen a separate copy.
+    if (lstatSync(data, { throwIfNoEntry: false })) renameSync(data, join(root, "v6-data"));
     restoreCopy();
     await check(v3, "v3-reopen-original");
   }
