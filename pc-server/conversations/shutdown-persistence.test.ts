@@ -142,6 +142,58 @@ describe("shutdown SQLite persistence", () => {
     expect(result).toEqual({ initialFailure: true, strictFailure: true, retained: true, oldTitle: "before", newTitle: "latest", nodes: ["replacement-node"] });
   });
 
+  for (const table of ["pc_conversation", "pc_engine_entry"]) {
+    test(`fork rollback on ${table} failure never exposes half a conversation, and a retry copies entries`, async () => {
+      const result = await fixture(`
+        const { handleConversationRoutes } = await import(${JSON.stringify(join(import.meta.dir, "../api/handlers/conversations.ts"))});
+        const { appendEngineEntries } = await import(${JSON.stringify(join(import.meta.dir, "engine-entries.ts"))});
+        const { workingSetIds } = await import(${JSON.stringify(join(import.meta.dir, "working-set.ts"))});
+        const { setState } = await import(${JSON.stringify(join(import.meta.dir, "../persistence/json-store.ts"))});
+        const { defaultState } = await import(${JSON.stringify(join(import.meta.dir, "../app-config/defaults.ts"))});
+        setState(defaultState());
+        const source = create("source");
+        source.messages[0].messages.push({ id: "anchor", role: "ASSISTANT", parts: [{ type: "text", text: "fork fixture body" }] });
+        source.messages.push({ id: "last-node", selectIndex: 0, messages: [{ id: "later", role: "ASSISTANT", parts: [{ type: "text", text: "later body" }] }] });
+        persistConversation(source);
+        appendEngineEntries(db, source.id, "pi", "anchor", [{ format: "fixture-v1", entryId: "fixture-entry", payload: { text: "anchor retained" } }]);
+        appendEngineEntries(db, source.id, "pi", "later", [{ format: "fixture-v1", entryId: "later-entry", payload: { text: "outside fork prefix" } }]);
+        const ids = () => db.query("SELECT id FROM pc_conversation ORDER BY id").all().map(row => row.id);
+        const entries = (id) => db.query("SELECT engine, anchor_message_id, entry_id, payload FROM pc_engine_entry WHERE conversation_id = ? ORDER BY seq").all(id);
+        const countEntries = () => db.query("SELECT COUNT(*) AS n FROM pc_engine_entry").get().n;
+        const path = "conversations/source/fork";
+        const url = new URL("http://127.0.0.1/api/" + path);
+        const fork = () => handleConversationRoutes(new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messageId: "anchor" }) }), url, path);
+        db.exec("CREATE TRIGGER fail_fork BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'synthetic fork write failure'); END");
+        const failure = await fork().then(() => null, error => error.message);
+        const beforeFlush = { ids: ids(), entries: countEntries(), working: workingSetIds() };
+        db.exec("DROP TRIGGER fail_fork");
+        flushConvDirtyNow(strict());
+        const afterFlush = { ids: ids(), entries: countEntries(), working: workingSetIds() };
+        const response = await fork();
+        const { conversationId } = await response.json();
+        const forkNodes = db.query("SELECT id, messages FROM pc_message_node WHERE conversation_id = ? ORDER BY node_index").all(conversationId);
+        console.log(JSON.stringify({ failure, beforeFlush, afterFlush, status: response.status, ids: ids(), conversationId,
+          sourceEntries: entries(source.id).map(row => row.entry_id), forkEntries: entries(conversationId), entryCount: countEntries(),
+          forkNodes: forkNodes.map(row => ({ sharesSourceId: row.id === source.messages[0].id, messages: JSON.parse(row.messages).map(message => [message.id, message.parts[0].text]) })),
+        }));
+        db.close();
+      `);
+      expect(result.failure).toContain("synthetic fork write failure");
+      expect(result.beforeFlush.ids).toEqual(["source"]);
+      expect(result.afterFlush.ids).toEqual(["source"]);
+      for (const view of [result.beforeFlush, result.afterFlush]) {
+        expect(view.entries).toBe(2);
+        expect(view.working).toEqual(["source"]);
+      }
+      expect(result.status).toBe(200);
+      expect(result.ids).toEqual([result.conversationId, "source"].sort());
+      expect(result.sourceEntries).toEqual(["fixture-entry", "later-entry"]);
+      expect(result.entryCount).toBe(3);
+      expect(result.forkEntries).toEqual([{ engine: "pi", anchor_message_id: "anchor", entry_id: "fixture-entry", payload: '{"text":"anchor retained"}' }]);
+      expect(result.forkNodes).toEqual([{ sharesSourceId: false, messages: [["anchor", "fork fixture body"]] }]);
+    });
+  }
+
   test("deletion and full import invalidate pending reconciles instead of reviving old conversations", async () => {
     const result = await fixture(`
       const removed = create("removed");

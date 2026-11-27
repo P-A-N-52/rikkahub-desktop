@@ -575,10 +575,11 @@ export function persistConversation(conv: Conversation, options: ConversationFlu
 export function persistForkedConversation(fork: Conversation, sourceConversationId: string): void {
   if (!conversationsDb) throw new Error("conversationsDb not open");
   const db = conversationsDb;
-  db.transaction(() => {
-    persistConversation(fork);
+  db.transaction(() => withDatabaseDeadline(db, {}, (checkDeadline) => {
+    persistConversationInto(db, fork, checkDeadline);
+    checkDeadline();
     copyEngineEntries(db, sourceConversationId, fork.id, new Set(fork.messages.flatMap((node) => node.messages.map((message) => message.id))));
-  })();
+  }))();
 }
 
 /** 删除会话(CASCADE 带走其节点行,节点行再带走全文索引的目录行与索引行;依赖 foreign_keys=ON)。 */

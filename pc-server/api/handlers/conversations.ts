@@ -772,9 +772,9 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
         // P7:压缩记录随上方深拷贝整体复制;切点消息不在 fork 前缀内的记录,编码器按
         // "切点在场"自校验自动跳过,fork 无需感知压缩语义(P5 的 jsonl 副本复制随层退役)。
       };
-      registerConversation(fork); // fork 树复制自内存源会话,内存即权威
-      // 引擎私有条目随被复制的消息一起进新会话(P3.6),分支续聊仍能原样取用。
+      // 会话和引擎私有条目先同批落库，再向 working set 和客户端发布。
       persistForkedConversation(fork, conversation.id);
+      registerConversation(fork);
       broadcastList();
       return json({ conversationId: fork.id });
     }
