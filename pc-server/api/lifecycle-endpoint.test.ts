@@ -49,6 +49,106 @@ function assertClean(dir: string): void {
   expect(readdirSync(join(dir, "logs")).some((name) => name.startsWith("server.boot.pending"))).toBe(false);
 }
 
+describe.skipIf(process.platform === "win32")("plugin restore shutdown", () => {
+  for (const { mode, brokenRollback } of [
+    { mode: "terminal", brokenRollback: false },
+    { mode: "pipe", brokenRollback: false },
+    { mode: "pipe", brokenRollback: true },
+  ]) {
+    test(`${mode} plugin restore ${brokenRollback ? "reports a rollback failure" : "reaps and rolls back before acknowledging shutdown"}`, async () => {
+      const dir = isolatedData();
+      const installer = join(dir, "fixture-installer.ts");
+      const server = join(dir, "fixture-server.ts");
+      const events = join(dir, "events");
+      const root = join(dir, "engines", "pi", "npm");
+      const manifest = join(root, "package.json");
+      const lock = join(root, "bun.lock");
+      const originalManifest = JSON.stringify({ name: "fixture-install-root", private: true, dependencies: {} });
+      mkdirSync(root, { recursive: true });
+      writeFileSync(manifest, originalManifest);
+      writeFileSync(lock, "original fixture lock");
+      writeFileSync(installer, `
+        import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+        const mode = Bun.argv[2];
+        const mark = (value) => appendFileSync(${JSON.stringify(events)}, value + "\\n");
+        const finish = (reason) => { mark("finished:" + reason); process.exit(0); };
+        const fallback = setTimeout(() => finish("timeout"), 1500);
+        let stopping = false;
+        process.on("SIGHUP", () => { if (!stopping) finish("HUP"); });
+        process.on("SIGTERM", () => {
+          if (stopping) return;
+          stopping = true;
+          clearTimeout(fallback);
+          mark("TERM");
+          setTimeout(() => finish("TERM"), 120);
+        });
+        writeFileSync(${JSON.stringify(manifest)}, JSON.stringify({ dependencies: { "fixture-first": "0.0.0" } }));
+        writeFileSync(${JSON.stringify(lock)}, "uncommitted fixture lock");
+        if (${brokenRollback}) {
+          rmSync(${JSON.stringify(lock)});
+          mkdirSync(${JSON.stringify(lock)});
+        }
+        mark("started:" + mode);
+      `);
+      writeFileSync(server, `
+        import { appendFileSync } from "node:fs";
+        const nativeSpawn = Bun.spawn.bind(Bun);
+        const mark = (value) => appendFileSync(${JSON.stringify(events)}, value + "\\n");
+        Bun.spawn = (command, options) => {
+          if (command[0] !== process.execPath || !["add", "remove"].includes(command[1])) return nativeSpawn(command, options);
+          if (options.cwd !== ${JSON.stringify(root)} || command[1] !== "add" || !["fixture-first", "fixture-second"].includes(command[2])) {
+            throw new Error("Unexpected package-manager request in offline fixture");
+          }
+          if (options.terminal && ${JSON.stringify(mode)} === "pipe") throw new Error("Synthetic PTY unavailable");
+          const transport = options.terminal ? "terminal" : "pipe";
+          mark("spawn:" + command[2] + ":" + transport);
+          const env = { ...options.env };
+          delete env.BUN_BE_BUN;
+          const child = nativeSpawn([process.execPath, ${JSON.stringify(installer)}, transport], { ...options, env });
+          void child.exited.then((code) => mark("reaped:" + code));
+          return child;
+        };
+        await import(${JSON.stringify(serverEntry)});
+      `);
+      const proc = spawnServer(dir, server);
+      const seen = () => existsSync(events) ? readFileSync(events, "utf8").trim().split("\n") : [];
+      try {
+        const port = await waitForServerReady(proc);
+        const base = `http://127.0.0.1:${port}`;
+        const enginePlugins = ["fixture-first", "fixture-second"].map((name) => ({
+          id: `pi:${name}`, engine: "pi", name, source: { kind: "npm", spec: name }, enabled: false, installedAt: "original",
+        }));
+        const restored = await fetch(`${base}/api/data/import`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream", "X-Filename": "fixture.json" },
+          body: JSON.stringify({ settings: { enginePlugins } }),
+        });
+        expect(restored.status).toBe(200);
+        await until(() => seen().some((event) => event.startsWith("started:")));
+        expect(seen()).toEqual([`spawn:fixture-first:${mode}`, `started:${mode}`]);
+        const response = await fetch(`${base}/api/app/shutdown`, { method: "POST" });
+        expect(response.status).toBe(brokenRollback ? 500 : 200);
+        expect(seen()).toEqual([`spawn:fixture-first:${mode}`, `started:${mode}`, "TERM", "finished:TERM", "reaped:0"]);
+        expect(readFileSync(manifest, "utf8")).toBe(originalManifest);
+        if (!brokenRollback) expect(readFileSync(lock, "utf8")).toBe("original fixture lock");
+        const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
+        expect(saved.settings.enginePlugins.map(({ id, installedAt }: { id: string; installedAt: string }) => [id, installedAt]))
+          .toEqual(enginePlugins.map(({ id, installedAt }) => [id, installedAt]));
+        expect(await exited(proc)).toBe(brokenRollback ? 1 : 0);
+        if (brokenRollback) expect(existsSync(join(dir, "pc-server.lock"))).toBe(true);
+        else assertClean(dir);
+      } finally {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+        await proc.exited;
+        if (seen().some((event) => event.startsWith("started:"))) {
+          await until(() => seen().some((event) => event.startsWith("finished:")), 3_000);
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
+});
+
 describe.skipIf(process.platform !== "darwin")("macOS server lifecycle", () => {
   for (const desktop of [true, false]) {
     test(`parent loss ${desktop ? "stops its desktop sidecar and children" : "leaves an independent server running"}`, async () => {

@@ -32,6 +32,7 @@ import { beforeDeadline, createShutdown, desktopParentPid, runBackgroundTask, se
 import { shutdownSystemTts } from "./tools/platform";
 import { shutdownExtractions } from "./files/extraction";
 import { disposeEngineHosts } from "./engines";
+import { assertPluginRollbackSucceeded } from "./engines/plugin-installer";
 
 // 全面审查 4-2:进程级异常兜底必须最早安装,罩住后续启动期与运行期的一切
 // 定时器/游离 Promise 顶层抛错(SIGINT/SIGTERM 的优雅停机在文件尾另行注册)。
@@ -471,6 +472,7 @@ const shutdown = createShutdown({
     const failures: unknown[] = [];
     saveState();
     const jsonSaved = beforeDeadline(flushSaveState({ requireSuccess: true }), deadline, "state.json flush");
+    try { assertPluginRollbackSucceeded(); } catch (err) { failures.push(err); }
     // Reconcile any generation that failed to settle before the deadline too. In that
     // case shutdown stays unsuccessful and preserves the lock/crash evidence until exit.
     try {

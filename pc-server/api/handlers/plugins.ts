@@ -44,6 +44,7 @@ import {
 } from "../../engines/plugin-mcp";
 import { isPackageSource, isUploadedScript, locateEnginePlugin, pluginNameFromPath } from "../../engines/plugins";
 import { CodedError } from "../../foundation/errors";
+import { runBackgroundTask, serverWork } from "../../foundation/lifecycle";
 import { resolveEffectiveProxy } from "../../foundation/net";
 import type { JsonValue } from "../../foundation/types";
 import type {
@@ -166,7 +167,7 @@ function saveInstalled(record: EnginePluginRecord, declarations: PluginMcpDeclar
       params: { plugin: record.id, subject: `mcp:${item.name}`, detail: item.reason },
     });
   }
-  refreshPluginMcpTools(record.id).catch((err: unknown) => reportError("tool", "warn", `插件 MCP 服务的工具同步失败:${record.id}`, err));
+  runBackgroundTask(() => refreshPluginMcpTools(record.id).catch((err: unknown) => reportError("tool", "warn", `插件 MCP 服务的工具同步失败:${record.id}`, err)));
 }
 
 function proxyOptions() {
@@ -342,6 +343,7 @@ let reinstallAgain = false;
  *  进度照常推给界面(键 = 插件 id,在补装的整份名单经 plugin_reinstall_state 推);别的来源报给用户自己处理。
  *  补装中再调一次 = 这一轮完了再查一遍。不抛错。 */
 export function reinstallMissingPlugins(): Promise<void> {
+  if (serverWork.stopping) return Promise.resolve();
   if (reinstallRun) {
     reinstallAgain = true;
     return reinstallRun;
@@ -350,10 +352,11 @@ export function reinstallMissingPlugins(): Promise<void> {
     do {
       reinstallAgain = false;
       await reinstallMissingOnce();
-    } while (reinstallAgain);
+    } while (reinstallAgain && !serverWork.stopping);
   };
   reinstallRun = run().finally(() => {
     reinstallRun = null;
+    reinstallAgain = false;
   });
   return reinstallRun;
 }
@@ -372,12 +375,13 @@ async function reinstallMissingOnce(): Promise<void> {
   const failed: string[] = [];
   const details: string[] = [];
   for (const { id: pluginId } of auto) {
+    if (serverWork.stopping) break;
     const record = findRecord(pluginId);
     try {
       // 排队期间可能已被再次恢复换掉,或已被手动装好。
       if (record && !existsSync(locateEnginePlugin(record))) {
         const next = await install(record.engine, record.source, record, undefined, progressReporter(pluginId));
-        if (findRecord(pluginId)) saveInstalled(next, await pluginMcpDeclarations(next));
+        if (findRecord(pluginId)) saveInstalled(next, serverWork.stopping ? null : await pluginMcpDeclarations(next));
       }
     } catch (err) {
       failed.push(record?.name ?? pluginId);
@@ -386,6 +390,7 @@ async function reinstallMissingOnce(): Promise<void> {
     pending.splice(pending.indexOf(pluginId), 1);
     setPluginReinstallState([...pending]);
   }
+  if (pending.length > 0) setPluginReinstallState([]);
   if (failed.length > 0) {
     const plugins = failed.join("、");
     reportError("backup", "warn", `恢复备份后没能自动重新安装:${plugins}`, details.join("\n"), "plugin_restore_failed", { plugins });

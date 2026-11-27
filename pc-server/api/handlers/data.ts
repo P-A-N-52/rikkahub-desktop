@@ -1,7 +1,7 @@
 // api/handlers/data.ts — 数据备份路由（data/webdav/*、data/s3/*、data/export|import|register-schema）
 // 纪律：纯搬迁自 server.ts routeApi()；备份 zip 结构与 Android 互导契约冻结。
 
-import { serverWork } from "../../foundation/lifecycle";
+import { runBackgroundTask, serverWork } from "../../foundation/lifecycle";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -38,7 +38,7 @@ import { reinstallMissingPlugins } from "./plugins";
 
 /** 备份不带插件包:恢复完把包不在的市场 / Git 来源插件放到后台重装(不等它,结果进错误中心)。 */
 function afterRestore(): void {
-  void reinstallMissingPlugins();
+  runBackgroundTask(reinstallMissingPlugins);
 }
 
 export async function handleDataRoutes(request: Request, _url: URL, path: string): Promise<Response | null> {

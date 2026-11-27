@@ -15,6 +15,8 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CodedError } from "../foundation/errors";
+import { serverWork } from "../foundation/lifecycle";
+import { assertProcessSpawningAllowed, trackOwnedBunProcess } from "../foundation/owned-processes";
 import { reportError } from "../observability/app-errors";
 import { type BunInstallProgress, createBunProgressReader } from "./bun-install-progress";
 import { enginePluginCacheDir, enginePluginInstallRoot } from "./plugins";
@@ -28,10 +30,23 @@ export interface PluginInstallOptions {
 }
 
 const queues = new Map<string, Promise<unknown>>();
+let shutdownRollbackFailure: AggregateError | undefined;
+
+export function assertPluginRollbackSucceeded(): void {
+  if (shutdownRollbackFailure) throw shutdownRollbackFailure;
+}
+
+function assertInstallRunning(): void {
+  serverWork.signal.throwIfAborted();
+  assertProcessSpawningAllowed();
+}
 
 function serialized<T>(engine: string, task: () => Promise<T>): Promise<T> {
   const previous = queues.get(engine) ?? Promise.resolve();
-  const next = previous.then(task, task);
+  const next = previous.then(() => {
+    assertInstallRunning();
+    return task();
+  });
   // 队尾只用来排队,失败由调用方处理。
   queues.set(engine, next.catch(() => undefined));
   return next;
@@ -58,6 +73,22 @@ function restoreManifests(snapshot: Map<string, string | null>): void {
   for (const [file, content] of snapshot) {
     if (content === null) rmSync(file, { force: true });
     else writeFileSync(file, content, "utf8");
+  }
+}
+
+async function withManifestRollback<T>(root: string, change: () => Promise<T>): Promise<T> {
+  const snapshot = snapshotManifests(root);
+  try {
+    return await change();
+  } catch (error) {
+    try {
+      restoreManifests(snapshot);
+    } catch (rollbackError) {
+      const failure = new AggregateError([error, rollbackError], "Could not restore plugin package manifests");
+      if (serverWork.stopping) shutdownRollbackFailure = failure;
+      throw failure;
+    }
+    throw error;
   }
 }
 
@@ -92,6 +123,7 @@ export function normalizeGitSpec(spec: string): string {
 }
 
 async function runBun(args: string[], root: string, options: PluginInstallOptions, onProgress?: (progress: BunInstallProgress) => void): Promise<void> {
+  assertInstallRunning();
   const env: Record<string, string | undefined> = { ...process.env, BUN_BE_BUN: "1", BUN_INSTALL_CACHE_DIR: enginePluginCacheDir() };
   if (options.proxyUrl) {
     env.HTTPS_PROXY = options.proxyUrl;
@@ -106,6 +138,7 @@ async function runBun(args: string[], root: string, options: PluginInstallOption
       reportError("internal", "info", "插件安装拿不到进度(伪终端不可用),改为不带进度安装", err.cause);
     }
   }
+  assertInstallRunning();
   const proc = Bun.spawn(command, {
     cwd: root,
     env,
@@ -115,9 +148,17 @@ async function runBun(args: string[], root: string, options: PluginInstallOption
     windowsHide: true,
     timeout: INSTALL_TIMEOUT_MS,
   });
-  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  if (code === 0) return;
-  failed(proc, `${stderr}\n${stdout}`.trim().slice(-OUTPUT_TAIL_CHARS));
+  trackOwnedBunProcess(proc);
+  const [exit, stderr, stdout] = await Promise.allSettled([proc.exited, new Response(proc.stderr).text(), new Response(proc.stdout).text()]);
+  // 即使包管理器收到 TERM 后返回 0，也不能把中止的安装当成成功。
+  serverWork.signal.throwIfAborted();
+  if (exit.status === "rejected") throw exit.reason;
+  if (exit.value !== 0) {
+    const output = [stderr, stdout].flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    failed(proc, output.join("\n").trim().slice(-OUTPUT_TAIL_CHARS));
+  }
+  if (stderr.status === "rejected") throw stderr.reason;
+  if (stdout.status === "rejected") throw stdout.reason;
 }
 
 class TerminalUnavailable extends Error {}
@@ -147,9 +188,12 @@ async function runBunInTerminal(
   } catch (err) {
     throw new TerminalUnavailable("terminal spawn failed", { cause: err });
   }
-  const code = await proc.exited;
-  proc.terminal?.close();
+  trackOwnedBunProcess(proc);
+  let code: number;
+  try { code = await proc.exited; }
+  finally { proc.terminal?.close(); }
   reader.push(`${decoder.decode()}\n`);
+  serverWork.signal.throwIfAborted();
   if (code === 0) return;
   failed(proc, reader.outputTail(OUTPUT_TAIL_CHARS));
 }
@@ -171,18 +215,14 @@ export function installEnginePluginPackage(
     const root = enginePluginInstallRoot(engine);
     ensureInstallRoot(root);
     const before = dependenciesOf(root);
-    const snapshot = snapshotManifests(root);
-    try {
+    return withManifestRollback(root, async () => {
       await runBun(["add", spec, "--omit=peer", ...(options.registry ? [`--registry=${options.registry}`] : [])], root, options, options.onProgress);
-    } catch (err) {
-      restoreManifests(snapshot);
-      throw err;
-    }
-    const after = dependenciesOf(root);
-    const changed = Object.keys(after).filter((name) => before[name] !== after[name]);
-    const name = changed.length === 1 ? changed[0]! : (options.knownName ?? npmSpecName(spec));
-    if (!name || !(name in after)) throw new CodedError(`装好了但认不出装上的是哪个包(${spec})`, "plugin_install_failed");
-    return { name, version: installedPackageVersion(engine, name) };
+      const after = dependenciesOf(root);
+      const changed = Object.keys(after).filter((name) => before[name] !== after[name]);
+      const name = changed.length === 1 ? changed[0]! : (options.knownName ?? npmSpecName(spec));
+      if (!name || !(name in after)) throw new CodedError(`装好了但认不出装上的是哪个包(${spec})`, "plugin_install_failed");
+      return { name, version: installedPackageVersion(engine, name) };
+    });
   });
 }
 
@@ -191,6 +231,6 @@ export function uninstallEnginePluginPackage(engine: string, name: string, optio
   return serialized(engine, async () => {
     const root = enginePluginInstallRoot(engine);
     if (!(name in dependenciesOf(root))) return;
-    await runBun(["remove", name], root, options);
+    await withManifestRollback(root, () => runBun(["remove", name], root, options));
   });
 }
