@@ -1,13 +1,13 @@
-// workspace/security.test.ts — M4-1 安全审计:用真实攻击用例贯穿"边界断言 + 领域操作 + HTTP 路由"。
+// workspace/security.test.ts — 用自建夹具覆盖边界断言、领域操作和 HTTP 路由的拒绝行为。
 // 单元层(boundary/approval/files.test.ts)已覆盖 ../、盘符兄弟目录、NUL、限额、危险命令清单;
-// 本文件补齐两条真正端到端的攻击向量:
+// 本文件覆盖软链与 URL 路径解析:
 //   1) 真实软链/junction 逃逸——在区内放一个指向区外的链接,realpath 必须把它揪出区外;
 //   2) 文件面板 HTTP 路由的路径穿越——URLSearchParams 会自动解码,%2e%2e 等变体到 join 后
 //      必须被边界拒(400),且 reveal 在 spawn 前就被拦(不给任意路径起子进程)。
 import { beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 
 process.env.RIKKAHUB_PC_DATA_DIR = mkdtempSync(join(tmpdir(), "rkh-sec-test-"));
 
@@ -95,12 +95,15 @@ describe("文件面板 HTTP 路由路径穿越", () => {
   });
 
   test("原始 ../ 穿越列目录 → 400", async () => {
-    const res = await call("GET", "files", { query: "path=../../../../../../etc" });
+    const path = relative(workspace.root, outsideDir).split(sep).join("/");
+    const res = await call("GET", "files", { query: `path=${path}` });
     expect(res?.status).toBe(400);
   });
 
   test("URL 编码 %2e%2e 穿越预览 → 400(URLSearchParams 会解码,边界仍拦)", async () => {
-    const res = await call("GET", "files/content", { query: "path=%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd" });
+    const path = relative(workspace.root, join(outsideDir, "secret.txt")).split(sep).join("/");
+    const encoded = encodeURIComponent(path).replaceAll(".", "%2e");
+    const res = await call("GET", "files/content", { query: `path=${encoded}` });
     expect(res?.status).toBe(400);
   });
 

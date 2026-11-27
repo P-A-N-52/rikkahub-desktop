@@ -1,19 +1,18 @@
 // 全面审查 5-1(P0)+5-6 端到端回归:恢复备份绝不覆写本机现有附件字节,且导入前留有
 // state.json 快照。原缺陷:恢复把 nextFileId 重置为 1 / 老 JSON 路径按备份内原 id 写
 // filesDir/<id>.<ext>,与本机现有附件同名 → 旧字节被直接覆写,不可逆。
-import { waitForServerReady } from "../test-utils/e2e-server";
+import { createE2EServerFixture, waitForServerReady } from "../test-utils/e2e-server";
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const serverEntry = join(import.meta.dir, "..", "server.ts");
 
 describe("备份恢复不覆写现有附件(5-1)+ 导入前 state.json 快照(5-6)", () => {
   test("上传附件后导入含同 id 文件的老 JSON 备份:旧字节原封不动,备份内容走新路径,快照落盘", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-import-e2e-"));
+    const { dataDir, env } = createE2EServerFixture("rkh-import-e2e-");
     const proc = Bun.spawn(["bun", serverEntry, "--port", "18250", "--no-open"], {
-      env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir, RIKKAHUB_ANALYTICS: "0" },
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });

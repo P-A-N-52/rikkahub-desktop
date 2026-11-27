@@ -65,6 +65,7 @@ describe("fetchProviderBalance 端到端(issue5)", () => {
     const { defaultState } = await import("../app-config/defaults");
     setState(defaultState());
     const srv = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: () =>
         new Response(JSON.stringify({ data: { total_credits: 50, total_usage: 13.78 } }), {

@@ -1,10 +1,8 @@
 // issue #62 产品级回归锁:真实 server.ts 子进程的回环整组占有。只占 127.0.0.1 时,第三方在 ::1
 // 上的监听会接走 localhost 的界面流量而顺延察觉不到;现在两扇门必须都由我们应答,::1 被占必须
 // 整组顺延,且顺延时已绑的 127.0.0.1 被回滚释放。
-import { waitForServerReady } from "../test-utils/e2e-server";
+import { createE2EServerFixture, waitForServerReady } from "../test-utils/e2e-server";
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { probeIpv6Loopback } from "./port-binding";
@@ -19,8 +17,9 @@ function freePort(): number {
 }
 
 function spawnServer(args: string[]) {
+  const { env } = createE2EServerFixture("rkh-port-binding-e2e-");
   return Bun.spawn(["bun", serverEntry, ...args, "--no-open"], {
-    env: { ...process.env, RIKKAHUB_PC_DATA_DIR: mkdtempSync(join(tmpdir(), "rkh-port-binding-e2e-")) },
+    env,
     stdout: "pipe",
     stderr: "pipe",
   });

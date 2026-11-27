@@ -2,7 +2,7 @@
 // §5.3 要求全覆盖:../ 穿越、绝对路径、符号链接逃逸、Windows 盘符兄弟目录、
 // 不存在尾段(write 新文件)、限额闸门(读 512KB/写 2MB)、经工具全链路的越界拒绝(工具是 pi 内建定义)。
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse, resolve } from "node:path";
 
@@ -124,13 +124,18 @@ describe("宽界 Operations(read 三档全宽;write 区内直通+黑名单)", ()
     const dataTarget = join(dataDir, "workspaces", "wide-test", "appdata-ok.txt");
     await wideOps.writeFile(dataTarget, "x");
     expect(readFileSync(dataTarget, "utf8")).toBe("x");
-    // 系统目录:同样不再硬拒。用指向系统目录黑名单内、但重定向到测试临时区的安全路径验证
-    // (仅证明黑名单不再拦截;不真正写 C:\Windows / /etc)。
-    const sysTarget = process.platform === "win32"
-      ? join(process.env.SystemRoot ?? String.raw`C:\Windows`, "Temp", "rkh-wide-ok.txt")
-      : "/tmp/rkh-wide-ok.txt";
-    await wideOps.writeFile(sysTarget, "x");
-    expect(readFileSync(sysTarget, "utf8")).toBe("x");
+    // 在相同的系统临时目录下用独占子目录验证，不写固定的共享文件名。
+    const systemTemp = process.platform === "win32"
+      ? join(process.env.SystemRoot ?? String.raw`C:\Windows`, "Temp")
+      : "/tmp";
+    const fixture = mkdtempSync(join(systemTemp, "rkh-wide-"));
+    try {
+      const sysTarget = join(fixture, "wide-ok.txt");
+      await wideOps.writeFile(sysTarget, "x");
+      expect(readFileSync(sysTarget, "utf8")).toBe("x");
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
   });
 });
 

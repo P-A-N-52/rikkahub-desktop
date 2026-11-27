@@ -4,11 +4,11 @@
 // 端口一律从 OS 分配端口派生,绝不碰真实默认端口。落地注入的「响应体」断言仅在静态根
 // 存在时执行(CI 的 pc-server 测试不预构建 web-ui;落地判定/记录/一次性不依赖构建产物)。
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { RELAY_POST_PATH, RELAY_QUERY_KEY, serializeUiOriginRecord } from "../foundation/origin-relay";
+import { createE2EServerFixture } from "../test-utils/e2e-server";
 import { readUiOriginRecord } from "./origin-relay";
 import { resolveStaticRoot } from "./static";
 
@@ -21,9 +21,9 @@ function freePort(): number {
   return port;
 }
 
-function spawnServer(args: string[], dataDir: string) {
+function spawnServer(args: string[], env: NodeJS.ProcessEnv) {
   return Bun.spawn(["bun", serverEntry, ...args, "--no-open"], {
-    env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir },
+    env,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -83,11 +83,11 @@ function cleanupTempDir(dir: string): void {
 
 describe("界面 origin 接力(真实服务端)", () => {
   test("主链路:标记顺序 → 接力页 → POST → 带凭证落地注入 → 记录 → 一次性 → 关闭", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-relay-e2e-"));
+    const { dataDir, env } = createE2EServerFixture("rkh-relay-e2e-");
     const Q = freePort();
     const P = freePort();
     presetRecord(dataDir, `http://localhost:${Q}`);
-    const proc = spawnServer(["--port", String(P), "--ui-shell"], dataDir);
+    const proc = spawnServer(["--port", String(P), "--ui-shell"], env);
     try {
       const markers = await waitStartupMarkers(proc);
       expect(markers.uiOrigin).toBe(`http://localhost:${P}`);
@@ -139,11 +139,11 @@ describe("界面 origin 接力(真实服务端)", () => {
   }, 40_000);
 
   test("无 --ui-shell(无界面消费者)→ 不开临时监听,ENTRY 即最终 origin 根路径", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-relay-e2e-"));
+    const { dataDir, env } = createE2EServerFixture("rkh-relay-e2e-");
     const Q = freePort();
     const P = freePort();
     presetRecord(dataDir, `http://localhost:${Q}`);
-    const proc = spawnServer(["--port", String(P)], dataDir);
+    const proc = spawnServer(["--port", String(P)], env);
     try {
       const markers = await waitStartupMarkers(proc);
       expect(markers.uiOrigin).toBe(`http://localhost:${P}`);
@@ -156,12 +156,12 @@ describe("界面 origin 接力(真实服务端)", () => {
   }, 40_000);
 
   test("旧端口被他人占用 → 接力放弃,ENTRY = 最终 origin,服务正常", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-relay-e2e-"));
+    const { dataDir, env } = createE2EServerFixture("rkh-relay-e2e-");
     const Q = freePort();
     const P = freePort();
     presetRecord(dataDir, `http://localhost:${Q}`);
     const squatter = Bun.listen({ hostname: "127.0.0.1", port: Q, socket: { data() {} } });
-    const proc = spawnServer(["--port", String(P), "--ui-shell"], dataDir);
+    const proc = spawnServer(["--port", String(P), "--ui-shell"], env);
     // 「origin relay skipped」走 console.warn(stderr),后台汇集以便断言
     let stderrAcc = "";
     void (async () => {
