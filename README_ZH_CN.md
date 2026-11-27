@@ -342,11 +342,11 @@ server {
 | 平台 | 安装方式 | 维护者 |
 | :-- | :-- | :-- |
 | macOS | 从 [P-A-N-52/rikkahub-desktop][mac-port] 下载 Apple Silicon 或 Intel 的 `.dmg` | [@P-A-N-52](https://github.com/P-A-N-52) |
-
-macOS 源码开发与本地打包见 [macOS 构建指南](docs/macos.md)。
 | Debian / Ubuntu / Mint | 从 [Releases][releases] 或[云盘][cloud-drive]下载 `.deb`，然后 `sudo apt install ./rikkahub-pc_*_amd64.deb` | [@Noah0932](https://github.com/Noah0932) |
 | Arch / Manjaro | 从 [Releases][releases] 或[云盘][cloud-drive]下载 `.pkg.tar.zst`，然后 `sudo pacman -U rikkahub-pc-*-x86_64.pkg.tar.zst` | [@Noah0932](https://github.com/Noah0932) |
 | NixOS / Nix | `nur.repos.af-nur.rikkahub-desktop`（从源码构建，二进制缓存 `af-nur.cachix.org`）<br/>`nur.repos.af-nur.rikkahub-desktop-bin`（重新打包发布版二进制） | [@AstralFlare-owo](https://github.com/AstralFlare-owo) |
+
+macOS 源码开发与本地打包见 [macOS 构建指南](docs/macos.md)。
 
 ### 首次使用
 

@@ -345,11 +345,11 @@ Please report packaging issues to their maintainers.
 | Platform | How to install | Maintainer |
 | :-- | :-- | :-- |
 | macOS | `.dmg` for Apple Silicon and Intel from [P-A-N-52/rikkahub-desktop][mac-port] | [@P-A-N-52](https://github.com/P-A-N-52) |
-
-For macOS source development and local builds, see [the macOS build guide](docs/macos.md).
 | Debian / Ubuntu / Mint | `.deb` from [Releases][releases] or the [cloud drive][cloud-drive], then `sudo apt install ./rikkahub-pc_*_amd64.deb` | [@Noah0932](https://github.com/Noah0932) |
 | Arch / Manjaro | `.pkg.tar.zst` from [Releases][releases] or the [cloud drive][cloud-drive], then `sudo pacman -U rikkahub-pc-*-x86_64.pkg.tar.zst` | [@Noah0932](https://github.com/Noah0932) |
 | NixOS / Nix | `nur.repos.af-nur.rikkahub-desktop` (built from source; binary cache `af-nur.cachix.org`)<br/>`nur.repos.af-nur.rikkahub-desktop-bin` (repackages the release binary) | [@AstralFlare-owo](https://github.com/AstralFlare-owo) |
+
+For macOS source development and local builds, see [the macOS build guide](docs/macos.md).
 
 ### First steps
 
