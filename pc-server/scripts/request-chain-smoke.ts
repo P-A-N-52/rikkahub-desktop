@@ -82,6 +82,7 @@ function promptTextFromResponseBody(body: AnyRecord) {
 }
 
 const mockServer = Bun.serve({
+  hostname: "127.0.0.1",
   port: mockPort,
   async fetch(req) {
     const url = new URL(req.url);
@@ -431,6 +432,7 @@ const mockServer = Bun.serve({
 });
 
 const mcpServer = Bun.serve({
+  hostname: "127.0.0.1",
   port: mcpPort,
   async fetch(req) {
     const body = await requestJson(req);
@@ -528,6 +530,7 @@ ${items.map((item) => `  <D:response>
 }
 
 const webDavServer = Bun.serve({
+  hostname: "127.0.0.1",
   port: webDavPort,
   async fetch(req) {
     const url = new URL(req.url);
@@ -574,7 +577,7 @@ const webDavServer = Bun.serve({
 });
 
 function spawnPcServer() {
-  return Bun.spawn(["bun", "run", "server.ts", "--no-open", "--strict-port", "--port", String(pcPort)], {
+  return Bun.spawn(["bun", "run", "--preload", join(serverDir, "test-utils/smoke-server-preload.ts"), "server.ts", "--no-open", "--strict-port", "--port", String(pcPort)], {
     cwd: serverDir,
     env: {
       ...process.env,

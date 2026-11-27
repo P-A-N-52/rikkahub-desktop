@@ -35,7 +35,7 @@ function assert(condition: unknown, message: string): asserts condition {
 }
 
 function spawnPcServer() {
-  return Bun.spawn(["bun", "run", "server.ts", "--no-open", "--strict-port", "--port", String(pcPort)], {
+  return Bun.spawn(["bun", "run", "--preload", join(serverDir, "test-utils/smoke-server-preload.ts"), "server.ts", "--no-open", "--strict-port", "--port", String(pcPort)], {
     cwd: serverDir,
     env: {
       ...process.env,
@@ -55,6 +55,7 @@ function startMockProvider() {
   // 生成必然 404 失败——PC 会给 assistant 消息写入 model_call_error 注解(PC-only 判别符),
   // 正是专题3 A-2"导出过滤"断言需要的真实脏数据。若把 mock 修成可用,请同步改造 A-2 断言。
   return Bun.serve({
+    hostname: "127.0.0.1",
     port: mockPort,
     async fetch(req) {
       const url = new URL(req.url);
