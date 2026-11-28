@@ -9,11 +9,11 @@
 // 代理:子进程按应用当前生效的代理设 HTTPS_PROXY / HTTP_PROXY(bun 只认环境变量)。
 // 下载缓存:子进程的 BUN_INSTALL_CACHE_DIR 指到数据目录里(engines/plugins 的 enginePluginCacheDir),不用 bun 在用户主目录下的
 // 默认缓存——那里删数据目录、卸载应用都清不掉,又是本机所有 bun 共用的,应用不能替用户删。
-// 同一引擎的安装与卸载串行(同一个 package.json 与 node_modules)。装失败时 bun 可能已把依赖写进清单,
-// 不还原的话之后每次安装都会连带重试这个坏包,所以失败即把清单与锁文件恢复成安装前的样子。
+// 同一引擎的安装与卸载串行(同一个 package.json 与 node_modules)。装失败时 bun 可能已把依赖和包目录写入安装根,
+// 所以失败回滚清单与锁文件,并且只移除本次唯一确定新增、安装前不存在的直接包入口。
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CodedError } from "../foundation/errors";
 import { serverWork } from "../foundation/lifecycle";
 import { assertProcessSpawningAllowed, trackOwnedBunProcess } from "../foundation/owned-processes";
@@ -76,15 +76,16 @@ function restoreManifests(snapshot: Map<string, string | null>): void {
   }
 }
 
-async function withManifestRollback<T>(root: string, change: () => Promise<T>): Promise<T> {
+async function withManifestRollback<T>(root: string, change: () => Promise<T>, rollbackPackage?: () => void): Promise<T> {
   const snapshot = snapshotManifests(root);
   try {
     return await change();
   } catch (error) {
-    try {
-      restoreManifests(snapshot);
-    } catch (rollbackError) {
-      const failure = new AggregateError([error, rollbackError], "Could not restore plugin package manifests");
+    const rollbackErrors: unknown[] = [];
+    try { rollbackPackage?.(); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+    try { restoreManifests(snapshot); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+    if (rollbackErrors.length > 0) {
+      const failure = new AggregateError([error, ...rollbackErrors], "Could not restore plugin package files");
       if (serverWork.stopping) shutdownRollbackFailure = failure;
       throw failure;
     }
@@ -99,6 +100,62 @@ function dependenciesOf(root: string): Record<string, string> {
   } catch {
     return {}; // 清单还没建或被手动改坏:当作没有依赖,bun 会按需重写
   }
+}
+
+type PackageEntry = { path: string; exists: boolean };
+
+function lstatIfPresent(path: string) {
+  try { return lstatSync(path); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function ownedPackageEntry(root: string, name: string): PackageEntry | null {
+  const parts = name.split("/");
+  const validName = (parts.length === 1 && !parts[0]!.startsWith("@"))
+    || (parts.length === 2 && parts[0]!.startsWith("@") && parts[0]!.length > 1 && !parts[1]!.startsWith("@"));
+  if (!validName || parts.some((part) => !part || part === "." || part === ".." || /[<>:"|?*\\\\\u0000-\u001f]/.test(part))) return null;
+
+  const modules = resolve(root, "node_modules");
+  const path = resolve(modules, ...parts);
+  const withinModules = relative(modules, path);
+  if (!withinModules || withinModules === ".." || withinModules.startsWith(`..${sep}`) || isAbsolute(withinModules)) return null;
+  const parents = [modules, ...(parts.length === 2 ? [join(modules, parts[0]!)] : [])];
+  for (const parent of parents) {
+    const entry = lstatIfPresent(parent);
+    if (!entry) return { path, exists: false };
+    if (entry.isSymbolicLink() || !entry.isDirectory()) return null;
+  }
+  return { path, exists: lstatIfPresent(path) !== null };
+}
+
+function rollbackNewPackage(root: string, before: Record<string, string>, preferredName: string | null, beforeEntry: PackageEntry | null): void {
+  const after = dependenciesOf(root);
+  const additions = Object.keys(after).filter((name) => !Object.hasOwn(before, name));
+  const name = preferredName && !Object.hasOwn(before, preferredName)
+    ? preferredName
+    : additions.length === 1 ? additions[0]! : undefined;
+  if (!name) {
+    if (serverWork.stopping && (!preferredName || additions.length > 1)) {
+      throw new Error("Could not safely identify the newly added plugin package");
+    }
+    return;
+  }
+
+  const currentEntry = ownedPackageEntry(root, name);
+  if (!currentEntry) throw new Error(`Refusing unsafe plugin package rollback: ${name}`);
+  if (!currentEntry.exists) return;
+  const wasPresent = name === preferredName ? beforeEntry : null;
+  if (wasPresent?.exists) return;
+  if (!wasPresent) throw new Error(`Could not establish plugin package ownership before rollback: ${name}`);
+  rmSync(currentEntry.path, { recursive: true, force: false });
+  if (lstatIfPresent(currentEntry.path)) throw new Error(`Plugin package rollback left files behind: ${name}`);
+}
+
+export function isEnginePluginPackageInstalled(engine: string, name: string): boolean {
+  const root = enginePluginInstallRoot(engine);
+  return Object.hasOwn(dependenciesOf(root), name) && ownedPackageEntry(root, name)?.exists === true;
 }
 
 export function installedPackageVersion(engine: string, name: string): string | null {
@@ -215,6 +272,8 @@ export function installEnginePluginPackage(
     const root = enginePluginInstallRoot(engine);
     ensureInstallRoot(root);
     const before = dependenciesOf(root);
+    const preferredName = options.knownName ?? npmSpecName(spec);
+    const packageEntryBefore = preferredName ? ownedPackageEntry(root, preferredName) : null;
     return withManifestRollback(root, async () => {
       await runBun(["add", spec, "--omit=peer", ...(options.registry ? [`--registry=${options.registry}`] : [])], root, options, options.onProgress);
       const after = dependenciesOf(root);
@@ -222,7 +281,7 @@ export function installEnginePluginPackage(
       const name = changed.length === 1 ? changed[0]! : (options.knownName ?? npmSpecName(spec));
       if (!name || !(name in after)) throw new CodedError(`装好了但认不出装上的是哪个包(${spec})`, "plugin_install_failed");
       return { name, version: installedPackageVersion(engine, name) };
-    });
+    }, () => rollbackNewPackage(root, before, preferredName, packageEntryBefore));
   });
 }
 

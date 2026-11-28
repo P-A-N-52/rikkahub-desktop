@@ -35,7 +35,7 @@ import {
   type UploadChecks,
 } from "../../engines/plugin-upload";
 import { checkPluginUpdates, forgetPluginUpdate, updatablePackageName } from "../../engines/plugin-updates";
-import { installEnginePluginPackage, normalizeGitSpec, uninstallEnginePluginPackage } from "../../engines/plugin-installer";
+import { installEnginePluginPackage, isEnginePluginPackageInstalled, normalizeGitSpec, uninstallEnginePluginPackage } from "../../engines/plugin-installer";
 import {
   removePluginMcpServers,
   setPluginMcpServersActive,
@@ -89,13 +89,18 @@ function findRecord(pluginId: unknown): EnginePluginRecord | undefined {
   return typeof pluginId === "string" ? records().find((record) => record.id === pluginId) : undefined;
 }
 
+function pluginInstalled(record: EnginePluginRecord, path = locateEnginePlugin(record)): boolean {
+  if (!isPackageSource(record.source)) return existsSync(path);
+  return isEnginePluginPackageInstalled(record.engine, record.name) && !piPluginEntryError({ id: record.id, path });
+}
+
 function pluginView(record: EnginePluginRecord): EnginePluginViewDto {
   const path = locateEnginePlugin(record);
   const audit = pluginAudit(record.id);
   return {
     ...record,
     path,
-    installed: existsSync(path),
+    installed: pluginInstalled(record, path),
     loadFailed: audit.some((entry) => entry.code === "pi_plugin_load_failed"),
     auditCount: audit.length,
   };
@@ -362,7 +367,7 @@ export function reinstallMissingPlugins(): Promise<void> {
 }
 
 async function reinstallMissingOnce(): Promise<void> {
-  const missing = records().filter((record) => isPluginEngine(record.engine) && !existsSync(locateEnginePlugin(record)));
+  const missing = records().filter((record) => isPluginEngine(record.engine) && !pluginInstalled(record));
   const auto = missing.filter((record) => record.source.kind === "npm" || record.source.kind === "git");
   const manual = missing.filter((record) => !auto.includes(record));
   if (manual.length > 0) {
@@ -379,7 +384,7 @@ async function reinstallMissingOnce(): Promise<void> {
     const record = findRecord(pluginId);
     try {
       // 排队期间可能已被再次恢复换掉,或已被手动装好。
-      if (record && !existsSync(locateEnginePlugin(record))) {
+      if (record && !pluginInstalled(record)) {
         const next = await install(record.engine, record.source, record, undefined, progressReporter(pluginId));
         if (findRecord(pluginId)) saveInstalled(next, serverWork.stopping ? null : await pluginMcpDeclarations(next));
       }
