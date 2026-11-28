@@ -50,12 +50,15 @@ function assertClean(dir: string): void {
 }
 
 describe.skipIf(process.platform === "win32")("plugin restore shutdown", () => {
-  for (const { mode, brokenRollback } of [
-    { mode: "pty", brokenRollback: false },
-    { mode: "pipe", brokenRollback: false },
-    { mode: "pipe", brokenRollback: true },
+  for (const { mode, declaredBefore, brokenRollback } of [
+    { mode: "pty", declaredBefore: false, brokenRollback: false },
+    { mode: "pipe", declaredBefore: false, brokenRollback: false },
+    { mode: "pty", declaredBefore: true, brokenRollback: false },
+    { mode: "pipe", declaredBefore: true, brokenRollback: false },
+    { mode: "pipe", declaredBefore: false, brokenRollback: true },
   ]) {
-    test(`${mode} plugin restore ${brokenRollback ? "reports a rollback failure" : "reaps and rolls back before acknowledging shutdown"}`, async () => {
+    const targetState = declaredBefore ? "declared but missing" : "unlisted";
+    test(`${mode} plugin restore ${targetState} package ${brokenRollback ? "reports a rollback failure" : "reaps and rolls back before acknowledging shutdown"}`, async () => {
       const dir = isolatedData();
       const installer = join(dir, "fixture-installer.ts");
       const server = join(dir, "fixture-server.ts");
@@ -66,11 +69,16 @@ describe.skipIf(process.platform === "win32")("plugin restore shutdown", () => {
       const preservedPackage = join(root, "node_modules", "fixture-existing");
       const partialPackage = join(root, "node_modules", "fixture-first");
       const attempts = join(dir, "installer-attempts");
-      const originalManifest = JSON.stringify({ name: "fixture-install-root", private: true, dependencies: { "fixture-existing": "1.0.0" } });
+      const originalManifest = JSON.stringify({
+        name: "fixture-install-root",
+        private: true,
+        dependencies: { "fixture-existing": "1.0.0", ...(declaredBefore ? { "fixture-first": "1.0.0" } : {}) },
+      });
       const originalPackage = JSON.stringify({ name: "fixture-existing", version: "1.0.0" });
+      const originalPackageEntry = "export default function existing() {}\n";
       mkdirSync(preservedPackage, { recursive: true });
       writeFileSync(join(preservedPackage, "package.json"), originalPackage);
-      writeFileSync(join(preservedPackage, "index.js"), "export default function () {}\n");
+      writeFileSync(join(preservedPackage, "index.js"), originalPackageEntry);
       writeFileSync(manifest, originalManifest);
       writeFileSync(lock, "original fixture lock");
       writeFileSync(installer, `
@@ -98,12 +106,12 @@ describe.skipIf(process.platform === "win32")("plugin restore shutdown", () => {
         }
         mkdirSync(${JSON.stringify(partialPackage)}, { recursive: true });
         if (count === 1) {
-          writeFileSync(${JSON.stringify(join(partialPackage, "package.json"))}, JSON.stringify({ name: "fixture-first" }));
-          writeFileSync(${JSON.stringify(join(partialPackage, "partial.js"))}, "partial synthetic install\\n");
+          writeFileSync(${JSON.stringify(join(partialPackage, "package.json"))}, JSON.stringify({ name: "fixture-first", version: "0.0.0", pi: { extensions: ["./index.js"] } }));
+          writeFileSync(${JSON.stringify(join(partialPackage, "index.js"))}, "export default function partial() {}\\n");
           mark("started:" + mode);
         } else {
-          writeFileSync(${JSON.stringify(join(partialPackage, "package.json"))}, JSON.stringify({ name: "fixture-first", version: "1.0.0", pi: { extensions: ["./main.js"] } }));
-          writeFileSync(${JSON.stringify(join(partialPackage, "main.js"))}, "export default function () {}\\n");
+          writeFileSync(${JSON.stringify(join(partialPackage, "package.json"))}, JSON.stringify({ name: "fixture-first", version: "1.0.0", pi: { extensions: ["./index.js"] } }));
+          writeFileSync(${JSON.stringify(join(partialPackage, "index.js"))}, "export default function complete() {}\\n");
           clearTimeout(fallback);
           mark("installed:fixture-first");
           finish("complete");
@@ -147,12 +155,17 @@ describe.skipIf(process.platform === "win32")("plugin restore shutdown", () => {
         expect(restored.status).toBe(200);
         await until(() => seen().some((event) => event.startsWith("started:")));
         expect(seen()).toEqual([`spawn:fixture-first:${mode}`, `started:${mode}`]);
+        expect(JSON.parse(readFileSync(join(partialPackage, "package.json"), "utf8")).pi.extensions).toEqual(["./index.js"]);
+        expect(readFileSync(join(partialPackage, "index.js"), "utf8")).toBe("export default function partial() {}\n");
+        expect(readFileSync(manifest, "utf8")).not.toBe(originalManifest);
+        if (!brokenRollback) expect(readFileSync(lock, "utf8")).toBe("uncommitted fixture lock");
         const response = await fetch(`${base}/api/app/shutdown`, { method: "POST" });
         expect(response.status).toBe(brokenRollback ? 500 : 200);
         expect(seen()).toEqual([`spawn:fixture-first:${mode}`, `started:${mode}`, "TERM", "finished:TERM", "reaped:0"]);
         expect(readFileSync(manifest, "utf8")).toBe(originalManifest);
         expect(existsSync(partialPackage)).toBe(false);
         expect(readFileSync(join(preservedPackage, "package.json"), "utf8")).toBe(originalPackage);
+        expect(readFileSync(join(preservedPackage, "index.js"), "utf8")).toBe(originalPackageEntry);
         if (!brokenRollback) expect(readFileSync(lock, "utf8")).toBe("original fixture lock");
         const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
         expect(saved.settings.enginePlugins.map(({ id, installedAt }: { id: string; installedAt: string }) => [id, installedAt]))
@@ -181,8 +194,9 @@ describe.skipIf(process.platform === "win32")("plugin restore shutdown", () => {
             const state = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
             return state.settings.enginePlugins.find(({ id }: { id: string }) => id === "pi:fixture-first")?.installedAt !== "original";
           });
-          expect(existsSync(join(partialPackage, "main.js"))).toBe(true);
+          expect(existsSync(join(partialPackage, "index.js"))).toBe(true);
           expect(readFileSync(join(preservedPackage, "package.json"), "utf8")).toBe(originalPackage);
+          expect(readFileSync(join(preservedPackage, "index.js"), "utf8")).toBe(originalPackageEntry);
           expect(seen().some((event) => event.includes("fixture-existing"))).toBe(false);
           const reinstalled = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
           expect(reinstalled.settings.enginePlugins.map(({ id, enabled, hookSwitches, toolSwitches }: any) => [id, enabled, hookSwitches, toolSwitches]))

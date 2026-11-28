@@ -10,7 +10,7 @@
 // 下载缓存:子进程的 BUN_INSTALL_CACHE_DIR 指到数据目录里(engines/plugins 的 enginePluginCacheDir),不用 bun 在用户主目录下的
 // 默认缓存——那里删数据目录、卸载应用都清不掉,又是本机所有 bun 共用的,应用不能替用户删。
 // 同一引擎的安装与卸载串行(同一个 package.json 与 node_modules)。装失败时 bun 可能已把依赖和包目录写入安装根,
-// 所以失败回滚清单与锁文件,并且只移除本次唯一确定新增、安装前不存在的直接包入口。
+// 所以失败回滚清单与锁文件,并且只移除本次可确认归属且安装前目标路径不存在的直接包入口。
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -133,7 +133,7 @@ function ownedPackageEntry(root: string, name: string): PackageEntry | null {
 function rollbackNewPackage(root: string, before: Record<string, string>, preferredName: string | null, beforeEntry: PackageEntry | null): void {
   const after = dependenciesOf(root);
   const additions = Object.keys(after).filter((name) => !Object.hasOwn(before, name));
-  const name = preferredName && !Object.hasOwn(before, preferredName)
+  const name = preferredName && (!Object.hasOwn(before, preferredName) || beforeEntry?.exists === false)
     ? preferredName
     : additions.length === 1 ? additions[0]! : undefined;
   if (!name) {
