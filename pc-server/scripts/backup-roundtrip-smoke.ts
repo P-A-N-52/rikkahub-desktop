@@ -35,7 +35,7 @@ function assert(condition: unknown, message: string): asserts condition {
 }
 
 function spawnPcServer() {
-  return Bun.spawn(["bun", "run", "server.ts"], {
+  return Bun.spawn(["bun", "run", "--preload", join(serverDir, "test-utils/smoke-server-preload.ts"), "server.ts", "--no-open", "--strict-port", "--port", String(pcPort)], {
     cwd: serverDir,
     env: {
       ...process.env,
@@ -55,6 +55,7 @@ function startMockProvider() {
   // 生成必然 404 失败——PC 会给 assistant 消息写入 model_call_error 注解(PC-only 判别符),
   // 正是专题3 A-2"导出过滤"断言需要的真实脏数据。若把 mock 修成可用,请同步改造 A-2 断言。
   return Bun.serve({
+    hostname: "127.0.0.1",
     port: mockPort,
     async fetch(req) {
       const url = new URL(req.url);
@@ -427,11 +428,14 @@ async function main() {
     assert(existsSync(join(extractDir, "pc-backup.json")), "备份 zip 缺少 pc-backup.json");
     assert(existsSync(join(extractDir, "pc_conversations.db")), "备份 zip 缺少 pc_conversations.db(PC 原生会话 dump,批4)");
     {
-      // B6-①a:format 2 dump 必须带 pc_workspace 表且含本次种入的工作区行(权限档/信任态/类型)。
+      // B6-①a:dump 必须带 pc_workspace 表且含本次种入的工作区行(权限档/信任态/类型)。
+      // P3.1(format 3):另带引擎私有条目两表(本冒烟不产生条目,只核表在)。
       const { Database } = require("bun:sqlite");
       const dump = new Database(join(extractDir, "pc_conversations.db"), { readonly: true });
       const fmt = (dump.query("SELECT value FROM pc_dump_meta WHERE key='format'").get() as AnyRecord)?.value;
-      assert(fmt === "2", `pc_dump_meta.format 应为 2(B6-①a),实际 ${fmt}`);
+      assert(fmt === "3", `pc_dump_meta.format 应为 3(P3.1),实际 ${fmt}`);
+      const engineTables = (dump.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('pc_engine_entry','pc_engine_session')").all() as AnyRecord[]).length;
+      assert(engineTables === 2, `pc dump 缺引擎私有条目表(实得 ${engineTables}/2)`);
       const wsRows = dump.query("SELECT id, name, type, permission_preset FROM pc_workspace").all() as AnyRecord[];
       dump.close();
       const wsRow = wsRows.find((w) => w.id === seedInfo.workspaceId);

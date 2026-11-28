@@ -48,7 +48,8 @@ export interface SubprocessHandle {
   readonly exited: Promise<SubprocessExitInfo>;
 }
 
-function tailBuffer(): { push(chunk: Uint8Array): void; text(): string } {
+/** 只留最后 STDERR_TAIL_BYTES 字节的缓冲(子进程标准错误的尾部,退出归因用)。 */
+export function createTailBuffer(): { push(chunk: Uint8Array): void; text(): string } {
   const parts: Buffer[] = [];
   let total = 0;
   return {
@@ -80,7 +81,7 @@ function tailBuffer(): { push(chunk: Uint8Array): void; text(): string } {
  *  结算成分类 info,让调用方走单一的"归因→上报→给用户看"路径,不分叉 try/catch。 */
 export function spawnSubprocess(options: SpawnSubprocessOptions): SubprocessHandle {
   const { cmd, args = [], cwd, env, signal } = options;
-  const stderrTail = tailBuffer();
+  const stderrTail = createTailBuffer();
   let cancelled = false;
   let killed = false;
   let settled = false;
@@ -101,9 +102,9 @@ export function spawnSubprocess(options: SpawnSubprocessOptions): SubprocessHand
     child = spawn(cmd, args, {
       cwd,
       env: env ? { ...process.env, ...env } : process.env,
-      // detached: POSIX 下让子进程自成进程组,杀树时按组杀(负 pid);
-      // Windows 下 detached 不影响(taskkill /T 按树杀),但保持一致无害。
-      detached: true,
+      // POSIX 下让子进程自成进程组,杀树时按组杀(killProcessTree 负 pid)。Windows 不能 detached:非 detached 的子进程
+      // 在「关闭即杀」的作业对象里,本进程没了它随之结束;detached 会让它连同它起的命令行一起留成孤儿(P7.1 X7 实测)。
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });

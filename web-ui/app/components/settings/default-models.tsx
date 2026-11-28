@@ -1,4 +1,4 @@
-// components/settings/default-models.tsx — 默认模型与系统提示词分区（纯搬迁自 routes/settings.tsx）
+// components/settings/default-models.tsx — 模型 › 场景模型:各场景的模型与 Prompt。
 
 import * as React from "react";
 import { useTranslation } from "react-i18next";
@@ -23,11 +23,23 @@ import {
   DialogHeader,
   DialogTitle,
 } from "~/components/ui/dialog";
+import { SegmentedTabs } from "~/components/ui/segmented-tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
+import { getModelDisplayName } from "~/lib/display";
+import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
+import { useAutosaveDraft } from "~/hooks/use-autosave-draft";
+import { patchSettingsLocal } from "~/lib/settings-patch";
+import { AutosaveStatusRow } from "~/components/settings/autosave-status";
 import api from "~/services/api";
 import type { Settings } from "~/types";
-import { SectionHeader, textValue } from "~/components/settings/shared";
+import {
+  SettingsGroup,
+  SettingsRow,
+  SettingsRows,
+  textValue,
+} from "~/components/settings/shared";
+
 
 type ModelKey =
   | "chatModelId"
@@ -38,7 +50,7 @@ type ModelKey =
   | "compressModelId"
   | "promptOptimizeModelId";
 
-/** 兜底档:未设置时自动跟随会话模型(提示词优化/翻译/上下文压缩)。快速模型是静默档
+/** 兜底档:未设置时自动跟随会话当前模型(提示词优化/翻译/上下文压缩)。快速模型是静默档
  *  (未设置=标题用首条消息文本、建议不生成),OCR/图像生成是报错档(未设置=功能不可用)。 */
 const FALLBACK_MODEL_KEYS = new Set<ModelKey>([
   "promptOptimizeModelId",
@@ -133,14 +145,15 @@ Requirements:
 
 export function DefaultModelsSection({
   settings,
-  onSettings,
 }: {
   settings: Settings;
   onSettings: (settings: Settings) => void;
 }) {
   const { t } = useTranslation();
+  // 本页全是宿主引擎角色(默认聊天/标题/翻译/压缩/OCR…),仅工作区的订阅供应商
+  // (Claude Pro/Max,chatCapable=false)不列——宿主闸门会拒绝,选了即陷阱。
   const allModels = settings.providers.flatMap((provider) =>
-    provider.enabled
+    provider.enabled && provider.oauthStatus?.chatCapable !== false
       ? (provider.models ?? []).map((model) => ({ ...model, providerName: provider.name }))
       : [],
   );
@@ -164,6 +177,8 @@ export function DefaultModelsSection({
   type Draft = {
     chatModelId: string;
     fastModelId: string;
+    enableSuggestion: boolean;
+    titleGenerationEnabled: boolean;
     translateModeId: string;
     imageGenerationModelId: string;
     ocrModelId: string;
@@ -186,6 +201,8 @@ export function DefaultModelsSection({
   const [draft, setDraft] = React.useState({
     chatModelId: textValue(settings.chatModelId),
     fastModelId: textValue(settings.fastModelId),
+    enableSuggestion: settings.enableSuggestion !== false,
+    titleGenerationEnabled: settings.titleGenerationEnabled !== false,
     translateModeId: textValue(settings.translateModeId),
     imageGenerationModelId: textValue(settings.imageGenerationModelId),
     ocrModelId: textValue(settings.ocrModelId),
@@ -213,6 +230,15 @@ export function DefaultModelsSection({
         ? "suggestionPrompt"
         : "titlePrompt"
       : editingPrompt;
+  // 快速模型的对话框是「子功能主页」:标题/建议两页各自在标题行右侧带启停开关,开关只决定
+  // 配了快速模型后该子功能跑不跑(标题关 = 首条消息文本命名,建议关 = 不生成)。其余卡的
+  // prompt 页无子功能概念,不带开关(它们的「开关」是模型选择器的「未设置」语义)。
+  const fastToggleKey: "enableSuggestion" | "titleGenerationEnabled" | null =
+    activePromptKey === "titlePrompt"
+      ? "titleGenerationEnabled"
+      : activePromptKey === "suggestionPrompt"
+        ? "enableSuggestion"
+        : null;
   React.useEffect(() => {
     // 懒加载:首次打开压缩 prompt 对话框才取 pi 原生 prompt(静态文本,取一次缓存)。
     if (editingPrompt !== "compressPrompt" || piCompactionPrompt !== null) return;
@@ -230,24 +256,28 @@ export function DefaultModelsSection({
       cancelled = true;
     };
   }, [editingPrompt, piCompactionPrompt]);
-  const save = async () => {
-    await api.post("settings/default-models", draft);
-    onSettings({ ...settings, ...draft });
+  // 防抖保存走共享三件套 hook:卸载(切页/关设置)时补发未落盘的编辑,挂载不发请求,
+  // 状态行反映真实保存状态。后端 settings/default-models 按字段合并,整份草稿提交即可。
+  const autosave = useAutosaveDraft(
+    async () => {
+      await api.post("settings/default-models", draft);
+      patchSettingsLocal(draft);
+    },
+    { delayMs: 500, onSaveError: (error) => toast.error((error as Error).message || t("settings:models.autosave_failed")) },
+  );
+  const patchDraft = (patch: Partial<Draft>) => {
+    autosave.markDirty();
+    setDraft((current) => ({ ...current, ...patch }));
   };
-  React.useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void save().catch((error: Error) =>
-        toast.error(error.message || t("settings:models.autosave_failed")),
-      );
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [draft]);
   const modelSelect = (key: ModelKey) => {
     const options = key === "imageGenerationModelId" ? imageModels : allModels;
     // 「未设置」的含义按功能分三档(与后端行为一一对应,勿随意增删档位):
-    //   兜底档(优化/翻译/压缩)→ 跟随会话模型;静默档(快速模型)→ 标题用首条消息文本、
+    //   兜底档(优化/翻译/压缩)→ 跟随主模型;静默档(快速模型)→ 标题用首条消息文本、
     //   建议不生成;报错档(OCR/图像生成)→ 功能不可用,用时提示去配置。
-    // 下拉首项文案据此区分,免得用户以为「未设置=不工作」或反之。
+    // 兜底档触发器明示跟随去向;静默/报错档触发器留白(未设置=无值可显,占「未设置」
+    // 反而像配置出了问题),但列表首项仍带字样,否则下拉里一行空白没人知道点了是什么
+    // ——功能后果已在各卡描述里写明。
+    const showEmptyInTrigger = FALLBACK_MODEL_KEYS.has(key);
     const emptyLabel = FALLBACK_MODEL_KEYS.has(key)
       ? t("settings:models.not_set_fallback")
       : key === "fastModelId"
@@ -263,21 +293,25 @@ export function DefaultModelsSection({
     return (
       <Select
         value={selected ? draft[key] : "__none"}
-        onValueChange={(value) => setDraft({ ...draft, [key]: value === "__none" ? "" : value })}
+        onValueChange={(value) => patchDraft({ [key]: value === "__none" ? "" : value })}
       >
         <SelectTrigger className="w-full">
-          <SelectValue />
+          <SelectValue>
+            {/* 空字符串 children 拦住 Radix 把选中项文本门户搬进触发器:未设置=空白;
+                一旦选中真实模型改回 undefined,门户恢复、触发器正常显示模型名。 */}
+            {selected ? undefined : showEmptyInTrigger ? undefined : ""}
+          </SelectValue>
         </SelectTrigger>
         <SelectContent>
           <SelectItem value="__none">{emptyLabel}</SelectItem>
           {selected && !listed ? (
             <SelectItem value={draft[key]}>
-              {selected.provider.name} / {selected.model.displayName || selected.model.modelId}
+              {selected.provider.name} / {getModelDisplayName(selected.model.displayName, selected.model.modelId)}
             </SelectItem>
           ) : null}
           {options.map((model) => (
             <SelectItem key={`${key}-${model.id}`} value={model.id}>
-              {model.providerName} / {model.displayName || model.modelId}
+              {model.providerName} / {getModelDisplayName(model.displayName, model.modelId)}
             </SelectItem>
           ))}
         </SelectContent>
@@ -376,51 +410,48 @@ export function DefaultModelsSection({
 
   return (
     <>
-      <SectionHeader
-        icon={Settings2}
-        title={t("settings:models.title")}
-        subtitle={t("settings:models.subtitle")}
-      />
-      <div className="space-y-4">
-        <div className="rounded-md border bg-card p-3 text-sm text-muted-foreground">
-          {t("settings:models.note")}
-        </div>
-        <div className="grid gap-3 md:grid-cols-2">
+      <SettingsGroup
+        description={t("settings:models.note")}
+        action={<AutosaveStatusRow status={autosave.status} onRetry={() => void autosave.saveNow()} />}
+      >
+        <SettingsRows className="mt-2">
           {features.map((feature) => {
             const Icon = feature.icon;
             return (
-              <div key={feature.modelKey} className="rounded-lg border bg-card p-4">
-                <div className="mb-3 flex items-start gap-3">
-                  <div className="rounded-md border bg-muted/40 p-2">
-                    <Icon className="size-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium">{feature.title}</div>
-                    <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
-                      {feature.description}
-                    </div>
-                  </div>
-                  {feature.promptKey ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      onClick={() => setEditingPrompt(feature.promptKey ?? null)}
-                      title={t("settings:models.edit_prompt")}
-                    >
-                      <Settings2 className="size-4" />
-                    </Button>
-                  ) : null}
-                </div>
-                {modelSelect(feature.modelKey)}
-              </div>
+              <SettingsRow
+                key={feature.modelKey}
+                label={
+                  <span className="flex items-center gap-2">
+                    <Icon className="size-4 shrink-0 text-[var(--ds-icon)]" />
+                    {feature.title}
+                  </span>
+                }
+                description={<span className="block pl-6">{feature.description}</span>}
+                control={
+                  <>
+                    <div className="w-60">{modelSelect(feature.modelKey)}</div>
+                    {/* 无 Prompt 的场景占同宽空位,保证各行下拉框右缘对齐成一列。 */}
+                    {feature.promptKey ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        onClick={() => setEditingPrompt(feature.promptKey ?? null)}
+                        title={t("settings:models.edit_prompt")}
+                        aria-label={t("settings:models.edit_prompt")}
+                      >
+                        <Settings2 className="size-4" />
+                      </Button>
+                    ) : (
+                      <span className="size-8 shrink-0" aria-hidden="true" />
+                    )}
+                  </>
+                }
+              />
             );
           })}
-        </div>
-        <div className="flex justify-end text-xs text-muted-foreground">
-          {t("settings:models.autosaved")}
-        </div>
-      </div>
+        </SettingsRows>
+      </SettingsGroup>
       <Dialog
         open={Boolean(editingPrompt)}
         onOpenChange={(open) => {
@@ -432,7 +463,17 @@ export function DefaultModelsSection({
       >
         <DialogContent className="max-w-3xl">
           <DialogHeader>
-            <DialogTitle>{activePrompt?.title ?? "Prompt"}</DialogTitle>
+            <div className="flex items-center justify-between gap-3 pr-8">
+              <DialogTitle>{activePrompt?.title ?? t("settings:models.edit_prompt")}</DialogTitle>
+              {fastToggleKey ? (
+                <Switch
+                  size="sm"
+                  checked={draft[fastToggleKey]}
+                  onCheckedChange={(checked) => patchDraft({ [fastToggleKey]: checked })}
+                  aria-label={activePrompt?.title}
+                />
+              ) : null}
+            </div>
             <DialogDescription>
               {activePromptKey === "compressPrompt" && compressEngineTab === "pi"
                 ? t("settings:models.compress_engine.pi_note")
@@ -442,35 +483,31 @@ export function DefaultModelsSection({
           {activePromptKey === "compressPrompt" ? (
             // 压缩 prompt 分引擎:对话引擎可编辑;工作区引擎(pi)原生内置、只读。
             // 其余 prompt 无引擎差异,不显示此切换。
-            <div className="flex gap-1 rounded-lg border bg-muted/40 p-1 self-start">
-              {(["chat", "pi"] as const).map((tab) => (
-                <Button
-                  key={tab}
-                  type="button"
-                  size="sm"
-                  variant={compressEngineTab === tab ? "default" : "ghost"}
-                  onClick={() => setCompressEngineTab(tab)}
-                >
-                  {t(`settings:models.compress_engine.${tab}`)}
-                </Button>
-              ))}
-            </div>
+            <SegmentedTabs
+              size="sm"
+              className="self-start"
+              aria-label={activePrompt?.title}
+              items={(["chat", "pi"] as const).map((tab) => ({
+                value: tab,
+                label: t(`settings:models.compress_engine.${tab}`),
+              }))}
+              value={compressEngineTab}
+              onChange={setCompressEngineTab}
+            />
           ) : null}
           {editingPrompt === "titlePrompt" || editingPrompt === "suggestionPrompt" ? (
             // 快速模型下标题/建议两条提示词:对话框内切换编辑(与压缩的分引擎切换同构)。
-            <div className="flex gap-1 rounded-lg border bg-muted/40 p-1 self-start">
-              {(["title", "suggestion"] as const).map((tab) => (
-                <Button
-                  key={tab}
-                  type="button"
-                  size="sm"
-                  variant={fastTab === tab ? "default" : "ghost"}
-                  onClick={() => setFastTab(tab)}
-                >
-                  {t(`settings:models.fast_tab.${tab}`)}
-                </Button>
-              ))}
-            </div>
+            <SegmentedTabs
+              size="sm"
+              className="self-start"
+              aria-label={activePrompt?.title}
+              items={(["title", "suggestion"] as const).map((tab) => ({
+                value: tab,
+                label: t(`settings:models.fast_tab.${tab}`),
+              }))}
+              value={fastTab}
+              onChange={setFastTab}
+            />
           ) : null}
           {activePromptKey ? (
             activePromptKey === "compressPrompt" && compressEngineTab === "pi" ? (
@@ -482,7 +519,7 @@ export function DefaultModelsSection({
             ) : (
               <Textarea
                 value={draft[activePromptKey]}
-                onChange={(event) => setDraft({ ...draft, [activePromptKey]: event.target.value })}
+                onChange={(event) => patchDraft({ [activePromptKey]: event.target.value })}
                 className="h-[420px] font-mono text-xs"
               />
             )
@@ -491,10 +528,8 @@ export function DefaultModelsSection({
             {activePromptKey && !(activePromptKey === "compressPrompt" && compressEngineTab === "pi") ? (
               <Button
                 type="button"
-                variant="outline"
-                onClick={() =>
-                  setDraft({ ...draft, [activePromptKey]: promptMeta[activePromptKey].defaultValue })
-                }
+                variant="tertiary"
+                onClick={() => patchDraft({ [activePromptKey]: promptMeta[activePromptKey].defaultValue })}
               >
                 <RefreshCw className="size-4" />
                 {t("settings:models.reset_default")}

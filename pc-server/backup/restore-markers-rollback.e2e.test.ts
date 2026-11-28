@@ -3,10 +3,9 @@
 // 丢失,下次启动方案 B 把 pre-sqlite.bak 化石会话灌回活库(删掉的会话复活/同 id 被旧树
 // 覆盖);②恢复中途失败(如会话灌库异常)留下半应用状态:备份的 settings 已生效、
 // 暂存 conversations 挂在 state 上被后续 saveState 持久化。
-import { waitForServerReady } from "../test-utils/e2e-server";
+import { createE2EServerFixture, waitForServerReady } from "../test-utils/e2e-server";
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
@@ -33,9 +32,9 @@ async function poll<T>(fn: () => T | null, timeoutMs = 5000): Promise<T> {
 
 describe("恢复备份重建迁移标记(R4-1)+ 恢复失败整体回滚(R4-2)", () => {
   test("恢复 settings-only 备份后,state.json 的 appliedMigrations 含全部恢复保障标记", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-markers-e2e-"));
+    const { dataDir, env } = createE2EServerFixture("rkh-markers-e2e-");
     const proc = Bun.spawn(["bun", serverEntry, "--port", "18251", "--no-open"], {
-      env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir, RIKKAHUB_ANALYTICS: "0" },
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -62,9 +61,9 @@ describe("恢复备份重建迁移标记(R4-1)+ 恢复失败整体回滚(R4-2)",
   }, 40_000);
 
   test("恢复中途失败(会话灌库异常)→ 整体回滚,设置与会话回到导入前", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-rollback-e2e-"));
+    const { dataDir, env } = createE2EServerFixture("rkh-rollback-e2e-");
     const proc = Bun.spawn(["bun", serverEntry, "--port", "18252", "--no-open"], {
-      env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir, RIKKAHUB_ANALYTICS: "0" },
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });

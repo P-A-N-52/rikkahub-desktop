@@ -1,20 +1,18 @@
 // 全面审查 8-2/1-1 回归测试:优雅停机端点端到端契约——POST /api/app/shutdown 必须在
 // 在途任务与所属子进程结束、状态刷盘后返回 200,随后进程以 0 码自退。
 // Tauri 壳(Windows kill=TerminateProcess,信号钩子不运行)依赖这个契约。
-import { waitForServerReady } from "../test-utils/e2e-server";
+import { createE2EServerFixture, waitForServerReady } from "../test-utils/e2e-server";
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
 import { connect } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const serverEntry = join(import.meta.dir, "..", "server.ts");
 
 describe("POST /api/app/shutdown(优雅停机端点)", () => {
   test("返回 200 后进程以 0 码自退", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-shutdown-e2e-"));
+    const { env } = createE2EServerFixture("rkh-shutdown-e2e-");
     const proc = Bun.spawn(["bun", serverEntry, "--port", "18230", "--no-open"], {
-      env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir },
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -41,9 +39,9 @@ describe("POST /api/app/shutdown(优雅停机端点)", () => {
   // "上次未正常退出"。本用例按壳侧 request_sidecar_shutdown 的精确字节流打端点,
   // 锁住"壳报文 ↔ Bun 解析器"的字节级契约(壳或 Bun 任一侧漂移都会在这里现形)。
   test("Tauri 壳的原始 CRLF 报文(字节级契约):200 且进程自退", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-shutdown-e2e4-"));
+    const { env } = createE2EServerFixture("rkh-shutdown-e2e4-");
     const proc = Bun.spawn(["bun", serverEntry, "--port", "18260", "--no-open"], {
-      env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir },
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -78,9 +76,9 @@ describe("POST /api/app/shutdown(优雅停机端点)", () => {
   // 批次二 R5-1:本机反代(nginx/caddy)会让远程请求以 127.0.0.1 到达 Bun,裸回环判定
   // 被穿透。带任一代理转发头的请求一定不是 Tauri 壳发的——必须 403 且服务不退。
   test("带代理转发头的请求被拒绝,服务不停机", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-shutdown-e2e3-"));
+    const { env } = createE2EServerFixture("rkh-shutdown-e2e3-");
     const proc = Bun.spawn(["bun", serverEntry, "--port", "18250", "--no-open"], {
-      env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir },
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -107,9 +105,9 @@ describe("POST /api/app/shutdown(优雅停机端点)", () => {
   }, 30_000);
 
   test("GET 方法不触发停机(只接受 POST)", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "rkh-shutdown-e2e2-"));
+    const { env } = createE2EServerFixture("rkh-shutdown-e2e2-");
     const proc = Bun.spawn(["bun", serverEntry, "--port", "18240", "--no-open"], {
-      env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir },
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });

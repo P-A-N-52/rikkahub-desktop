@@ -1,34 +1,87 @@
-// model-bridge 单测：协议映射矩阵、URL 口径差、鉴权占位、registerProvider 内存注册闭环。
-import { describe, expect, it } from "bun:test";
+// model-bridge 单测：协议映射矩阵、URL 口径差、鉴权占位、registerProvider 内存注册闭环、
+// 订阅供应商内建身份往返(真实 pi 运行时)。输入是契约 ModelGrant,经应用侧 modelGrantFor
+// 从 provider/模型行组装——两段一起测,锁住"应用配置 → pi 请求选项"的整条翻译链。
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
 
+import { defaultSettings } from "../app-config/defaults";
 import { piAgentDir } from "../foundation/paths";
+import type { Model, Provider } from "../foundation/types";
+import type { SubscriptionCredential } from "../engines/contract";
+import { modelGrantFor } from "../engines/model-grant";
+import { bundledModelsFor, OAUTH_FLOWS } from "../model-providers/auth";
+import { freshSubscriptionCredential } from "../model-providers/auth/resolve";
 import { model, provider } from "../model-providers";
-import { createPiModelRuntime, mapProviderModelToPi, piApiFor, PI_THINKING_BUDGETS, piThinkingLevelFor } from "./model-bridge";
+import type { ProviderChatModelConfig } from "../../pi/packages/coding-agent/src/core/provider-composer.ts";
+import type { OpenAICompletionsCompat, ThinkingLevelMap } from "../../pi/packages/ai/src/types.ts";
+import { setState, state } from "../persistence/json-store";
+import {
+  createPiModelRuntime,
+  mapGrantToPi,
+  piApiFor,
+  PI_THINKING_BUDGETS,
+  type PiModelMapping,
+  piThinkingLevelFor,
+} from "./model-bridge";
 
 function makeProvider(input: Parameters<typeof provider>[0]) {
   return provider({ apiKey: "sk-test", ...input });
 }
 
+function grantOf(providerRow: Provider, modelRow: Model = model("m"), sessionId?: string) {
+  const grant = modelGrantFor(providerRow, modelRow, null, sessionId);
+  if (!grant) throw new Error(`unknown provider type ${providerRow.type}`);
+  return grant;
+}
+
+function mapAny(providerRow: Provider, modelRow: Model, sessionId?: string) {
+  return mapGrantToPi(grantOf(providerRow, modelRow, sessionId));
+}
+
+/** 订阅令牌取用口(生产 = host.models.credential → freshSubscriptionCredential)。 */
+function credentialSourceFor(row: Provider) {
+  return () => freshSubscriptionCredential(row) as Promise<SubscriptionCredential>;
+}
+
+/** 断言映射产物注册的是 chat 模型并取其配置(pi 1.0.3 起 ProviderModelConfig 是
+ *  chat/image/classifier 判别联合,thinkingLevelMap/compat/reasoning 只在 chat 变体上)。 */
+function chatModelOf(mapping: RegisteredMapping): ProviderChatModelConfig {
+  const entry = mapping.config.models?.[0];
+  if (!entry || (entry.type ?? "chat") !== "chat") throw new Error("expected a chat model entry");
+  return entry as ProviderChatModelConfig;
+}
+
+type RegisteredMapping = Extract<PiModelMapping, { kind: "registered" }>;
+
+/** 本文件多数用例断言 apiKey 供应商的 registerProvider 配置(config)。包一层把返回窄成
+ *  registered 变体,订阅供应商(builtin 变体)的用例直接用 mapAny。 */
+function mapProviderModelToPi(
+  ...args: Parameters<typeof mapAny>
+): { ok: true; mapping: RegisteredMapping } | { ok: false; reason: string } {
+  const result = mapAny(...args);
+  if (result.ok && result.mapping.kind !== "registered") throw new Error("expected a registered (apiKey) mapping");
+  return result as { ok: true; mapping: RegisteredMapping } | { ok: false; reason: string };
+}
+
 describe("piApiFor 协议映射矩阵", () => {
   it("openai 默认 → openai-completions", () => {
-    expect(piApiFor(makeProvider({ id: "p1", name: "P", baseUrl: "https://x/v1" }))).toBe("openai-completions");
+    expect(piApiFor(grantOf(makeProvider({ id: "p1", name: "P", baseUrl: "https://x/v1" })))).toBe("openai-completions");
   });
   it("openai + useResponseApi → openai-responses", () => {
-    expect(piApiFor(makeProvider({ id: "p1", name: "P", baseUrl: "https://x/v1", useResponseApi: true }))).toBe(
+    expect(piApiFor(grantOf(makeProvider({ id: "p1", name: "P", baseUrl: "https://x/v1", useResponseApi: true })))).toBe(
       "openai-responses",
     );
   });
   it("openai + 自定义补全路径 → 无法映射", () => {
     expect(
-      piApiFor(makeProvider({ id: "p1", name: "P", baseUrl: "https://x", chatCompletionsPath: "/api/v3/chat" })),
+      piApiFor(grantOf(makeProvider({ id: "p1", name: "P", baseUrl: "https://x", chatCompletionsPath: "/api/v3/chat" }))),
     ).toBeNull();
   });
   it("claude → anthropic-messages;google → google-generative-ai", () => {
-    expect(piApiFor(makeProvider({ id: "p1", name: "P", baseUrl: "https://x", type: "claude" }))).toBe(
+    expect(piApiFor(grantOf(makeProvider({ id: "p1", name: "P", baseUrl: "https://x", type: "claude" })))).toBe(
       "anthropic-messages",
     );
-    expect(piApiFor(makeProvider({ id: "p1", name: "P", baseUrl: "https://x", type: "google" }))).toBe(
+    expect(piApiFor(grantOf(makeProvider({ id: "p1", name: "P", baseUrl: "https://x", type: "google" })))).toBe(
       "google-generative-ai",
     );
   });
@@ -77,7 +130,7 @@ describe("mapProviderModelToPi", () => {
     for (const baseUrl of ["https://relay.example.com/v1", "https://api.moonshot.cn/v1"]) {
       const k3 = mapProviderModelToPi(makeProvider({ id: "pk", name: "P", baseUrl }), model("kimi-k3"));
       if (!k3.ok) throw new Error(k3.reason);
-      expect(k3.mapping.config.models?.[0]?.thinkingLevelMap).toEqual({
+      expect(chatModelOf(k3.mapping)?.thinkingLevelMap).toEqual({
         off: null,
         minimal: "low",
         low: "low",
@@ -86,31 +139,46 @@ describe("mapProviderModelToPi", () => {
         xhigh: "max",
         max: "max",
       });
-      expect((k3.mapping.config.models?.[0]?.compat as any)?.supportsReasoningEffort).toBe(true);
+      expect((chatModelOf(k3.mapping)?.compat as any)?.supportsReasoningEffort).toBe(true);
     }
   });
 
   it("厂商思考开关翻译(全面审查 7):方言协议 → pi thinkingFormat/supportsReasoningEffort", () => {
-    const compatOf = (baseUrl: string, modelId: string) => {
+    // compat 收窄:本用例断言的全是 openai-completions 供应商,ProviderChatModelConfig
+    // 在 Api 未定值时 compat 是五种协议 compat 的联合,thinkingFormat 等字段非联合公共。
+    const compatOf = (baseUrl: string, modelId: string): { compat?: Partial<OpenAICompletionsCompat>; thinkingLevelMap?: ThinkingLevelMap } => {
       const result = mapProviderModelToPi(makeProvider({ id: "pt", name: "P", baseUrl }), model(modelId));
       if (!result.ok) throw new Error(result.reason);
       return {
-        compat: result.mapping.config.models?.[0]?.compat as Record<string, unknown> | undefined,
-        thinkingLevelMap: result.mapping.config.models?.[0]?.thinkingLevelMap,
+        compat: chatModelOf(result.mapping)?.compat,
+        thinkingLevelMap: chatModelOf(result.mapping)?.thinkingLevelMap,
       };
     };
 
-    // DashScope:qwen format 发 enable_thinking+thinking_budget(与聊天引擎同款两字段);
-    // effort 端点不认,压制。
-    const dashscope = compatOf("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-max");
-    expect(dashscope.compat?.thinkingFormat).toBe("qwen");
-    expect(dashscope.compat?.supportsReasoningEffort).toBe(false);
-    expect(dashscope.compat?.thinkingTokenBudgetField).toBe("thinking_budget");
-
-    // 百炼直供 kimi-k3:官方不支持 thinking_budget,不设字段(qwen format 仍走 enable_thinking)。
+    // DashScope 分代(2026-10 官方):qwen3.8 系走原生 openai format 的 reasoning_effort
+    // (档位查 qwen3.8 收拢表,off→none 思考可关);直供 kimi-k3 走 qwen format 开关+effort
+    // (budget 不设,官方不支持);Qwen3~3.7/VL 旧系 qwen format+budget(文档未废弃)。
+    const dashscope38 = compatOf("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-max");
+    expect(dashscope38.compat?.thinkingFormat).toBeUndefined();
+    expect(dashscope38.compat?.supportsReasoningEffort).toBe(true);
+    expect(dashscope38.compat?.thinkingTokenBudgetField).toBeUndefined();
+    expect(dashscope38.thinkingLevelMap).toEqual({
+      off: "none",
+      minimal: "low",
+      low: "low",
+      medium: "medium",
+      high: "xhigh",
+      xhigh: "xhigh",
+      max: "xhigh",
+    });
     const dashscopeK3 = compatOf("https://dashscope.aliyuncs.com/compatible-mode/v1", "kimi-k3");
     expect(dashscopeK3.compat?.thinkingFormat).toBe("qwen");
+    expect(dashscopeK3.compat?.supportsReasoningEffort).toBe(true);
     expect(dashscopeK3.compat?.thinkingTokenBudgetField).toBeUndefined();
+    const dashscopeLegacy = compatOf("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-max");
+    expect(dashscopeLegacy.compat?.thinkingFormat).toBe("qwen");
+    expect(dashscopeLegacy.compat?.supportsReasoningEffort).toBe(false);
+    expect(dashscopeLegacy.compat?.thinkingTokenBudgetField).toBe("thinking_budget");
 
     // SiliconFlow:白名单模型走 qwen format;白名单外压制(发 enable_thinking 会 400)。
     const sfListed = compatOf("https://api.siliconflow.cn/v1", "Qwen/Qwen3.5-397B-A17B");
@@ -216,7 +284,7 @@ describe("mapProviderModelToPi", () => {
       model("claude-sonnet-4-5"),
     );
     if (!claude.ok) throw new Error(claude.reason);
-    expect((claude.mapping.config.models?.[0]?.compat as any)?.thinkingFormat).toBeUndefined();
+    expect((chatModelOf(claude.mapping)?.compat as any)?.thinkingFormat).toBeUndefined();
   });
 
   it("能力/模态位翻译:REASONING→reasoning,IMAGE→input 含 image", () => {
@@ -225,7 +293,7 @@ describe("mapProviderModelToPi", () => {
       model("gemini-2.5-pro"), // 工厂会推断 REASONING + IMAGE
     );
     if (!result.ok) throw new Error(result.reason);
-    const entry = result.mapping.config.models?.[0];
+    const entry = chatModelOf(result.mapping);
     expect(entry?.reasoning).toBe(true);
     expect(entry?.input).toEqual(["text", "image"]);
   });
@@ -236,7 +304,7 @@ describe("mapProviderModelToPi", () => {
     // 端点静默忽略→上限失效)。覆盖依据详见 model-bridge piCompatOverridesFor 头注。
     const compatOf = (result: ReturnType<typeof mapProviderModelToPi>) => {
       if (!result.ok) throw new Error(result.reason);
-      return result.mapping.config.models?.[0]?.compat;
+      return chatModelOf(result.mapping)?.compat;
     };
 
     // 第三方 OpenAI 兼容端点(内测环境):恒 system + 恒 max_tokens。火山方舟另带
@@ -284,8 +352,8 @@ describe("mapProviderModelToPi", () => {
       model("claude-sonnet-4-5"),
     );
     if (!claudeMapping.ok) throw new Error(claudeMapping.reason);
-    expect(claudeMapping.mapping.config.models?.[0]?.compat).toEqual({ forceAdaptiveThinking: true });
-    expect(claudeMapping.mapping.config.models?.[0]?.thinkingLevelMap).toEqual({
+    expect(chatModelOf(claudeMapping.mapping)?.compat).toEqual({ forceAdaptiveThinking: true });
+    expect(chatModelOf(claudeMapping.mapping)?.thinkingLevelMap).toEqual({
       minimal: "minimal",
       low: "low",
       medium: "medium",
@@ -314,7 +382,7 @@ describe("mapProviderModelToPi", () => {
 
   it("会话身份头经注册头带进 pi 请求(§7.4);缺省兜底随机 UUID(#1902)", () => {
     const provider = makeProvider({ id: "p1", name: "P", baseUrl: "https://api.openai.com/v1" });
-    const withSession = mapProviderModelToPi(provider, model("gpt-4.1"), undefined, "conv-pi");
+    const withSession = mapProviderModelToPi(provider, model("gpt-4.1"), "conv-pi");
     if (!withSession.ok) throw new Error(withSession.reason);
     expect(withSession.mapping.config.headers?.["X-Session-ID"]).toBe("conv-pi");
     // 缺省(纯测试/冒烟)兜底随机 UUID——OpenCode Zen 拒收无会话头请求,注入层不再留空洞。
@@ -348,13 +416,162 @@ describe("createPiModelRuntime 内存注册闭环", () => {
     expect(piModel.baseUrl).toBe("https://relay.example/v1");
     expect(runtime.hasConfiguredAuth(piModel.provider)).toBe(true);
 
-    // 零落盘:客房目录整个不存在(auth 用内存存储,models 用内存 store,方案 §3.5 红线)。
+    // 零落盘:pi 数据目录整个不存在(auth 用内存存储,models 用内存 store,方案 §3.5 红线)。
+    // (全局 AGENTS.md 住引擎中立的 pc-data/AGENTS.md,不在 pi 数据目录。)
     expect(existsSync(piAgentDir)).toBe(false);
   });
 });
 
+describe("订阅供应商(OAuth)桥接契约:pi 内建身份往返(真实 pi 运行时)", () => {
+  // 2026-09-26 实战回归:Kimi Code 订阅在工作区报「pi 运行时未返回已注册模型 <宿主UUID>/k3」。
+  // 根因是桥只「跳过 registerProvider」却仍拿宿主 UUID 去 getModel——两种身份空间在同一个
+  // 字段里混用,而旧测试只锁了一个谓词、从未走完往返。这里锁的是往返本身。
+  const KIMI = OAUTH_FLOWS["kimi-coding"];
+  const CODEX = OAUTH_FLOWS["openai-codex"];
+
+  function seedSignedIn(flow: typeof KIMI, extra: Partial<Provider> = {}): Provider {
+    const row: Provider = {
+      ...(flow === KIMI
+        ? makeProvider({ id: flow.presetProviderId, name: "Kimi Code", baseUrl: "https://api.kimi.com/coding", type: "claude", apiKey: "" })
+        : makeProvider({ id: flow.presetProviderId, name: "ChatGPT", baseUrl: "https://chatgpt.com/backend-api/codex", useResponseApi: true, apiKey: "" })),
+      authMode: "oauth",
+      enabled: true,
+      oauth: { flow: flow.id, credential: { type: "oauth", access: "acc", refresh: "ref", expires: 9999999999000 }, signedInAt: 1 },
+      models: bundledModelsFor(flow.id),
+      ...extra,
+    };
+    setState({ settings: { ...structuredClone(defaultSettings()), providers: [row] } } as any);
+    return row;
+  }
+
+  beforeEach(() => setState({ settings: structuredClone(defaultSettings()) } as any));
+  afterEach(() => setState({ ...state, settings: { ...state.settings, providers: [] } } as any));
+
+  it("Kimi Code:身份译成 pi 内建 kimi-coding,取回内建 k3(pi 1.3 起为 openai-completions + 官方 coding/v1 端点),鉴权由我们的 store 供给", async () => {
+    const row = seedSignedIn(KIMI);
+    const k3 = row.models.find((m) => m.modelId === "k3")!;
+    const mapped = mapAny(row, k3, "conv-ws");
+    if (!mapped.ok) throw new Error(mapped.reason);
+    expect(mapped.mapping.kind).toBe("builtin");
+    expect(mapped.mapping.providerId).toBe("kimi-coding");
+
+    const { runtime, model: piModel } = await createPiModelRuntime(mapped.mapping, credentialSourceFor(row));
+    expect(piModel.provider).toBe("kimi-coding");
+    expect(piModel.id).toBe("k3");
+    expect(piModel.api).toBe("openai-completions");
+    expect(piModel.baseUrl).toBe("https://api.kimi.com/coding/v1");
+    // 内建定义为权威:上游维护的 compat/档位表原样保留,不被宿主覆盖。
+    expect((piModel.compat as Record<string, unknown> | undefined)?.requiresReasoningContentOnAssistantMessages).toBe(true);
+    expect(piModel.thinkingLevelMap?.max).toBe("max");
+    // 宿主只叠加自己独有的东西:会话身份头(§7.4)。
+    expect(piModel.headers?.["X-Session-ID"]).toBe("conv-ws");
+    // 凭证由应用供给(credentialSource → freshSubscriptionCredential 读应用 state)。
+    expect(runtime.hasConfiguredAuth("kimi-coding")).toBe(true);
+    const auth = await runtime.getAuth(piModel);
+    expect(auth?.auth.apiKey ?? auth?.auth.headers?.Authorization).toContain("acc");
+    // 零落盘不变。
+    expect(existsSync(piAgentDir)).toBe(false);
+  });
+
+  it("ChatGPT:身份译成 pi 内建 openai-codex,取回 Codex 专用 api(openai-codex-responses),不是宿主形态的 openai-responses", async () => {
+    const row = seedSignedIn(CODEX);
+    const target = row.models[0]!;
+    const mapped = mapAny(row, target);
+    if (!mapped.ok) throw new Error(mapped.reason);
+    expect(mapped.mapping.providerId).toBe("openai-codex");
+    const { model: piModel } = await createPiModelRuntime(mapped.mapping);
+    expect(piModel.provider).toBe("openai-codex");
+    expect(piModel.id).toBe(target.modelId);
+    expect(piModel.api).toBe("openai-codex-responses");
+  });
+
+  it("登录后铺入的捆绑目录里每个模型都能在 pi 内建目录取回(catalog.ts 与 pi 快照同源的机械化核对)", async () => {
+    for (const flow of [KIMI, CODEX]) {
+      const row = seedSignedIn(flow);
+      expect(row.models.length).toBeGreaterThan(0);
+      for (const m of row.models) {
+        const mapped = mapAny(row, m);
+        if (!mapped.ok) throw new Error(mapped.reason);
+        const { runtime, model: piModel } = await createPiModelRuntime(mapped.mapping);
+        expect(runtime.getModel(flow.piProviderId, m.modelId)).toBeDefined();
+        expect(piModel.id).toBe(m.modelId);
+      }
+    }
+  });
+
+  it("内建目录滞后于厂商:用户手动加的新 id 按同供应商模板克隆,api/baseUrl 沿用、id/能力取宿主行", async () => {
+    const row = seedSignedIn(KIMI);
+    const fresh = model("k4-preview", "Kimi K4 Preview");
+    fresh.abilities.push("REASONING");
+    const mapped = mapAny(row, fresh);
+    if (!mapped.ok) throw new Error(mapped.reason);
+    const { model: piModel } = await createPiModelRuntime(mapped.mapping);
+    expect(piModel.provider).toBe("kimi-coding");
+    expect(piModel.id).toBe("k4-preview");
+    expect(piModel.name).toBe("Kimi K4 Preview");
+    expect(piModel.reasoning).toBe(true);
+    expect(piModel.api).toBe("openai-completions");
+    expect(piModel.baseUrl).toBe("https://api.kimi.com/coding/v1");
+  });
+
+  it("目录标 true 的模型也强制 supportsMidConvoSystemMessages=false(D1:上下文归宿主,pi 1.0 差异 system 消息须挪回开头)", async () => {
+    // pi 目录 anthropic 六款(fable-5/opus-4-8/5/5.5/sonnet-5.5)与 codex 新 GPT 标了
+    // supportsMidConvoSystemMessages:true。宿主引擎上下文每轮由 SQLite 重建,灌注历史
+    // 无 system 消息——若不压制,pi 1.0 起提示词变更的差异 section 会留在对话末尾
+    // (人设漂到尾部/Codex instructions 落兜底句)。此处锁映射产物对两类协议都强制关。
+    const ANTHROPIC = OAUTH_FLOWS["anthropic"];
+    const anthropicRow: Provider = {
+      ...makeProvider({ id: ANTHROPIC.presetProviderId, name: "Claude", baseUrl: "https://api.anthropic.com", type: "claude", apiKey: "" }),
+      authMode: "oauth",
+      enabled: true,
+      oauth: { flow: "anthropic", credential: { type: "oauth", access: "acc", refresh: "ref", expires: 9999999999000 }, signedInAt: 1 },
+      models: bundledModelsFor("anthropic"),
+    };
+    const opus5 = anthropicRow.models.find((m) => m.modelId === "claude-opus-5")!;
+    expect(opus5).toBeDefined();
+    const mapped = mapAny(anthropicRow, opus5);
+    if (!mapped.ok) throw new Error(mapped.reason);
+    const { model: piModel } = await createPiModelRuntime(mapped.mapping);
+    expect(piModel.api).toBe("anthropic-messages");
+    expect((piModel.compat as Record<string, unknown>).supportsMidConvoSystemMessages).toBe(false);
+    // Anthropic 另关 toolAdditions 闸门(nativeToolChanges 复合条件之一)。
+    expect((piModel.compat as Record<string, unknown>).supportsMidConvoToolChanges).toBe(false);
+    // pi 1.5.1 message threads 对 Claude 订阅轨默认开(provider=anthropic + api.anthropic.com),宿主关。
+    expect(piModel.provider).toBe("anthropic");
+    expect((piModel.compat as Record<string, unknown>).supportsMessageThreads).toBe(false);
+    // 其余内建 compat 原样保留(只叠我们不妥协的键)。
+    expect((piModel.compat as Record<string, unknown>).forceAdaptiveThinking).toBe(true);
+
+    const codexRow = seedSignedIn(CODEX);
+    const gpt6 = codexRow.models.find((m) => m.modelId === "gpt-6-astra")!;
+    const codexMapped = mapAny(codexRow, gpt6);
+    if (!codexMapped.ok) throw new Error(codexMapped.reason);
+    const { model: codexModel } = await createPiModelRuntime(codexMapped.mapping);
+    expect((codexModel.compat as Record<string, unknown>).supportsMidConvoSystemMessages).toBe(false);
+  });
+
+  it("未登录的预置订阅供应商(无 oauth 行)仍能按固定 UUID 译出内建身份;鉴权缺失由 pi getAuth 在请求时报,不在映射期拦", async () => {
+    const row = seedSignedIn(KIMI, { oauth: undefined, enabled: false });
+    expect(grantOf(row).credential).toEqual({ kind: "subscription", flow: "kimi-coding", signedIn: false });
+    const mapped = mapAny(row, row.models[0]!);
+    if (!mapped.ok) throw new Error(mapped.reason);
+    expect(mapped.mapping.providerId).toBe("kimi-coding");
+    const { runtime } = await createPiModelRuntime(mapped.mapping);
+    expect(runtime.hasConfiguredAuth("kimi-coding")).toBe(false);
+  });
+
+  it("apiKey 供应商授权为 api-key 凭据 → registered 变体,正常走 registerProvider", () => {
+    const row = makeProvider({ id: "p-key", name: "K", baseUrl: "https://relay.example/v1" });
+    expect(grantOf(row).credential).toEqual({ kind: "api-key", apiKey: "sk-test" });
+    const mapped = mapAny(row, model("gpt-4.1", "GPT 4.1"));
+    if (!mapped.ok) throw new Error(mapped.reason);
+    expect(mapped.mapping.kind).toBe("registered");
+    expect(mapped.mapping.providerId).toBe("p-key");
+  });
+});
+
 describe("xhigh/max 档位放行(与聊天引擎原样透传收敛)", () => {
-  it("通用 reasoning-effort 协议登记 xhigh/max 同名映射(pi 默认 clamp 到 high,登记后原样出线)", () => {
+  it("通用 reasoning-effort 协议登记 xhigh/max 同名映射 + off→none(pi 默认 clamp 到 high、off 不发字段,登记后原样出线)", () => {
     const reasoner = model("some-reasoner", "Reasoner");
     reasoner.abilities.push("REASONING");
     const result = mapProviderModelToPi(
@@ -362,7 +579,7 @@ describe("xhigh/max 档位放行(与聊天引擎原样透传收敛)", () => {
       reasoner,
     );
     if (!result.ok) throw new Error(result.reason);
-    expect(result.mapping.config.models?.[0]?.thinkingLevelMap).toEqual({ xhigh: "xhigh", max: "max" });
+    expect(chatModelOf(result.mapping)?.thinkingLevelMap).toEqual({ off: "none", xhigh: "xhigh", max: "max" });
   });
 
   it("厂商专属协议不登记(effort 压制或另有收拢表,勿覆盖)", () => {
@@ -373,10 +590,10 @@ describe("xhigh/max 档位放行(与聊天引擎原样透传收敛)", () => {
       arkModel,
     );
     if (!ark.ok) throw new Error(ark.reason);
-    expect(ark.mapping.config.models?.[0]?.thinkingLevelMap).toBeUndefined();
+    expect(chatModelOf(ark.mapping)?.thinkingLevelMap).toBeUndefined();
   });
 
-  it("google 协议登记 xhigh/max(vendor 扩键后预算通道精确命中注入表,compat 保持不设)", () => {
+  it("google 协议登记 xhigh/max(vendor 扩键后预算通道精确命中注入表,compat 保持不设;off:none 对预算系无害——禁用路径发 thinkingBudget:0,与聊天引擎逐字一致)", () => {
     const gm = model("gemini-2.5-flash", "GF");
     gm.abilities.push("REASONING");
     const google = mapProviderModelToPi(
@@ -384,11 +601,22 @@ describe("xhigh/max 档位放行(与聊天引擎原样透传收敛)", () => {
       gm,
     );
     if (!google.ok) throw new Error(google.reason);
-    expect(google.mapping.config.models?.[0]?.thinkingLevelMap).toEqual({ xhigh: "xhigh", max: "max" });
-    expect(google.mapping.config.models?.[0]?.compat).toBeUndefined();
+    expect(chatModelOf(google.mapping)?.thinkingLevelMap).toEqual({ off: "none", xhigh: "xhigh", max: "max" });
+    expect(chatModelOf(google.mapping)?.compat).toBeUndefined();
   });
 
-  it("openai-responses 协议登记 xhigh/max(聊天引擎 reasoning.effort 原样透传,pi 侧同步放行)", () => {
+  it("X2:Gemini 3 系(thinkingLevel 控制)登记 off:null——pi 对未映射常规档默认视为支持,省略键拦不住 off(实测走禁用路径发 thinkingBudget:0,Gemini 3 只认 thinking_level 即 400);null 才能让 clamp 前收 minimal 发 thinkingLevel,与聊天引擎「off 查 minimal 行」同义", () => {
+    const g3 = model("gemini-3-pro-preview", "G3");
+    g3.abilities.push("REASONING");
+    const mapped = mapProviderModelToPi(
+      makeProvider({ id: "p-g3", name: "G", baseUrl: "https://generativelanguage.googleapis.com/v1beta", type: "google" }),
+      g3,
+    );
+    if (!mapped.ok) throw new Error(mapped.reason);
+    expect(chatModelOf(mapped.mapping)?.thinkingLevelMap).toEqual({ off: null, xhigh: "xhigh", max: "max" });
+  });
+
+  it("openai-responses 协议登记 xhigh/max(聊天引擎 reasoning.effort 原样透传,pi 侧同步放行;off:none 供 responses 的 off 兜底分支取值)", () => {
     const rm = model("gpt-5.2", "G5");
     rm.abilities.push("REASONING");
     const responses = mapProviderModelToPi(
@@ -396,7 +624,7 @@ describe("xhigh/max 档位放行(与聊天引擎原样透传收敛)", () => {
       rm,
     );
     if (!responses.ok) throw new Error(responses.reason);
-    expect(responses.mapping.config.models?.[0]?.thinkingLevelMap).toEqual({ xhigh: "xhigh", max: "max" });
+    expect(chatModelOf(responses.mapping)?.thinkingLevelMap).toEqual({ off: "none", xhigh: "xhigh", max: "max" });
   });
 });
 

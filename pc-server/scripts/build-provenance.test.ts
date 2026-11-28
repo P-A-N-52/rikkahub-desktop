@@ -40,17 +40,20 @@ describe("macOS build provenance and signing boundaries", () => {
   });
 
   test("resource inventory records executable bits and detects content changes without following outside links", () => temporary((dir) => {
-    mkdirSync(join(dir, "Resources"));
-    writeFileSync(join(dir, "Resources/index.html"), "first");
-    writeFileSync(join(dir, "helper"), "binary", { mode: 0o755 });
-    symlinkSync("Resources/index.html", join(dir, "inside"));
-    const first = inventory(dir);
+    const bundle = join(dir, "bundle");
+    mkdirSync(join(bundle, "Resources"), { recursive: true });
+    writeFileSync(join(bundle, "Resources/index.html"), "first");
+    writeFileSync(join(bundle, "helper"), "binary", { mode: 0o755 });
+    symlinkSync("Resources/index.html", join(bundle, "inside"));
+    const first = inventory(bundle);
     expect(first.find((file) => file.path === "helper")?.executable).toBe(true);
     expect(first.find((file) => file.path === "inside")?.link).toBe("Resources/index.html");
-    writeFileSync(join(dir, "Resources/index.html"), "second");
-    expect(inventory(dir)).not.toEqual(first);
-    symlinkSync("/etc/passwd", join(dir, "outside"));
-    expect(() => inventory(dir)).toThrow("Escaping bundle link");
+    writeFileSync(join(bundle, "Resources/index.html"), "second");
+    expect(inventory(bundle)).not.toEqual(first);
+    const outside = join(dir, "fixture.txt");
+    writeFileSync(outside, "fixture");
+    symlinkSync(outside, join(bundle, "outside"));
+    expect(() => inventory(bundle)).toThrow("Escaping bundle link");
   }));
 
   test("checksum file binds the manifest and every distributable", () => temporary((dir) => {

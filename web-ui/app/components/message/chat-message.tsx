@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, Clock3, Copy, Ellipsis, Gauge, GitFork, Languages, Pencil, RefreshCw, Share2, Volume2, VolumeX, Trash2, Zap } from "lucide-react";
 import { useSettingsStore } from "~/stores";
-import type { AssistantProfile, MessageDto, MessageNodeDto, ProviderProfile, ProviderModel, TokenUsage, UIMessageAnnotation, UIMessagePart } from "~/types";
+import { isNoticeOnly, type AssistantProfile, type MessageDto, type MessageNodeDto, type NoticePart, type ProviderProfile, type ProviderModel, type TokenUsage, type UIMessageAnnotation, type UIMessagePart } from "~/types";
 
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { openExternal } from "~/lib/external-link";
@@ -21,6 +21,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { ChatMessageAnnotationsRow } from "./chat-message-annotations";
 import { ChatMessageAvatarRow } from "./chat-message-avatar-row";
 import { MessageParts } from "./message-part";
+import { NoticeCard } from "./parts/notice-part";
 import { ModelCallErrorCard } from "./model-call-error-card";
 import Markdown from "~/components/markdown/markdown";
 import { toast } from "sonner";
@@ -30,6 +31,9 @@ interface ChatMessageProps {
   node: MessageNodeDto;
   message: MessageDto;
   loading?: boolean;
+  /** 会话级"审批等待仍在挂起"(engineStatus awaiting_approval)——pending 工具卡的
+   *  计时存活信号,见 ToolPartProps.awaitingApproval。 */
+  awaitingApproval?: boolean;
   isLastMessage?: boolean;
   assistant?: AssistantProfile | null;
   model?: ProviderModel | null;
@@ -44,6 +48,7 @@ interface ChatMessageProps {
     approved: boolean,
     reason: string,
     answer?: string,
+    alwaysAllowInSession?: boolean,
   ) => void | Promise<void>;
   onShare?: (messageId: string) => void;
   selecting?: boolean;
@@ -65,6 +70,7 @@ function hasRenderablePart(part: UIMessagePart): boolean {
       return part.reasoning.trim().length > 0;
     case "tool":
       return true;
+    case "notice":
     case "loading":
       return false;
   }
@@ -122,6 +128,7 @@ function formatPartForCopy(part: UIMessagePart, t: TFunction): string | null {
       // Tool calls (web search, calculator, etc.) are conversation machinery, not body
       // content. The model's answer that follows is what the user wants to copy.
       return null;
+    case "notice":
     case "loading":
       return null;
   }
@@ -246,12 +253,14 @@ function useCurrentContextLimit(): number | null | undefined {
   );
 }
 
-function getDurationMs(createdAt: string, finishedAt?: string | null): number | null {
+// finishedAt 缺失时只有 live(消息正在生成)才允许以"现在"为终点;孤儿消息(进程被杀
+// 遗留的 finishedAt=null)时长未知,返回 null——时长/速度项随之不显示,不对墙钟走表。
+function getDurationMs(createdAt: string, finishedAt?: string | null, live = true): number | null {
   const start = Date.parse(createdAt);
   if (Number.isNaN(start)) return null;
 
-  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
-  if (Number.isNaN(end) || end <= start) return null;
+  const end = finishedAt ? Date.parse(finishedAt) : live ? Date.now() : null;
+  if (end == null || Number.isNaN(end) || end <= start) return null;
 
   return end - start;
 }
@@ -263,7 +272,7 @@ interface NerdStatItem {
 }
 
 // Context window 占用单独返回(渲染时推到行尾右对齐),与 token / 速度 / 时长那组左对齐分开。
-// H6:改为结构化数据,由 ContextGauge 渲染成进度环 + 悬停详情卡(NewMax 对位)。
+// H6:改为结构化数据,由 ContextGauge 渲染成进度环 + 悬停详情卡(参考项目对位)。
 interface NerdStats {
   items: NerdStatItem[];
   context: { usedTokens: number; limitTokens: number | null } | null;
@@ -275,6 +284,7 @@ function getNerdStats(
   finishedAt: string | null | undefined,
   t: TFunction,
   liveContextLimit?: number | null,
+  live = true,
 ): NerdStats {
   const items: NerdStatItem[] = [];
 
@@ -300,7 +310,7 @@ function getNerdStats(
     }),
   });
 
-  const durationMs = getDurationMs(createdAt, finishedAt);
+  const durationMs = getDurationMs(createdAt, finishedAt, live);
   if (durationMs && usage.completionTokens > 0) {
     const durationSeconds = durationMs / 1000;
     // 速度分母 = 纯生成耗时(服务端骨架累计,不含轮间工具执行/审批等待)。工具调用
@@ -343,7 +353,7 @@ function getNerdStats(
   return { items, context };
 }
 
-/** token 数简写:36k / 1M(NewMax 悬停卡口径,整数位去掉 .0)。 */
+/** token 数简写:36k / 1M(参考项目悬停卡口径,整数位去掉 .0)。 */
 function formatTokenCount(value: number): string {
   const trim = (s: string) => s.replace(/\.0$/, "");
   if (value >= 1_000_000) return `${trim((value / 1_000_000).toFixed(1))}M`;
@@ -351,7 +361,7 @@ function formatTokenCount(value: number): string {
   return String(value);
 }
 
-/** 上下文占用进度环(H6,NewMax 对位):环体填充 used/limit,悬停出详情卡;
+/** 上下文占用进度环(H6,参考项目对位):环体填充 used/limit,悬停出详情卡;
     模型上限未知时无法算百分比,退回 Gauge 图标 + 数字文本。 */
 function ContextGauge({ usedTokens, limitTokens }: { usedTokens: number; limitTokens: number | null }) {
   const { t } = useTranslation("message");
@@ -920,7 +930,7 @@ const ChatMessageActionsRow = React.memo(
 );
 
 const ChatMessageNerdLineRow = React.memo(
-  ({ message, alignRight }: { message: MessageDto; alignRight: boolean }) => {
+  ({ message, alignRight, live = true }: { message: MessageDto; alignRight: boolean; live?: boolean }) => {
     const { t } = useTranslation("message");
     const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
     // 分母跟随当前选中模型:切模型时这条统计行的分母立即更新(产品意图是"当下决策依据",
@@ -937,6 +947,7 @@ const ChatMessageNerdLineRow = React.memo(
       message.finishedAt,
       t,
       liveContextLimit,
+      live,
     );
     if (items.length === 0 && !context) return null;
 
@@ -973,11 +984,49 @@ const ChatMessageNerdLineRow = React.memo(
   },
 );
 
+/** 只有 notice 的用户消息(APP 空闲时收到运行时通知开的那一轮)。重试 = 从这条重新生成。 */
+function NoticeMessage({
+  message,
+  onRetry,
+  onDelete,
+}: {
+  message: MessageDto;
+  onRetry?: () => void | Promise<void>;
+  onDelete?: (messageId: string) => void | Promise<void>;
+}) {
+  const { t } = useTranslation("message");
+  const notices = React.useMemo(
+    () => message.parts.filter((part): part is NoticePart => part.type === "notice"),
+    [message.parts],
+  );
+  const run = (action: () => void | Promise<void>) => {
+    void Promise.resolve()
+      .then(action)
+      .catch(() => toast.error(t("chat_message.action_failed")));
+  };
+  const handleDelete = onDelete
+    ? async () => {
+        const confirmed = await confirmDialog({ title: t("chat_message.delete_confirm"), danger: true });
+        if (confirmed) await onDelete(message.id);
+      }
+    : undefined;
+  return (
+    <div className="flex w-full" data-message-role="notice">
+      <NoticeCard
+        notices={notices}
+        onRetry={onRetry ? () => run(onRetry) : undefined}
+        onDelete={handleDelete ? () => run(handleDelete) : undefined}
+      />
+    </div>
+  );
+}
+
 export const ChatMessage = React.memo(
   ({
     node,
     message,
     loading = false,
+    awaitingApproval,
     isLastMessage = false,
     assistant,
     model,
@@ -1000,9 +1049,9 @@ export const ChatMessage = React.memo(
     const hasModelCallError = messageHasModelCallError(message);
     const modelProviderId = providerIdForMessageModel(message.modelId, providers);
     const providerModelId = providerModelIdForMessageModel(message.modelId, providers);
-    const modelSettingsHref = modelProviderId
-      ? `/settings?section=providers&providerId=${encodeURIComponent(modelProviderId)}${providerModelId ? `&modelId=${encodeURIComponent(providerModelId)}` : ""}`
-      : "/settings?section=providers";
+    const modelSettingsSearch = modelProviderId
+      ? `?section=models&sub=providers&providerId=${encodeURIComponent(modelProviderId)}${providerModelId ? `&modelId=${encodeURIComponent(providerModelId)}` : ""}`
+      : "?section=models&sub=providers";
     const showActions = selecting ? false : isLastMessage ? !loading : hasMessageContent;
     const showAssistantBubble = !isUser && displaySetting?.showAssistantBubble === true;
     // 值稳定化(代码块流式重挂载根修):流式期间 message.parts 每个 delta 都是新数组,
@@ -1034,6 +1083,16 @@ export const ChatMessage = React.memo(
       },
       [citationUrlMap],
     );
+
+    if (isUser && isNoticeOnly(message.parts)) {
+      return (
+        <NoticeMessage
+          message={message}
+          onRetry={isLastMessage && !loading && onRegenerate ? () => onRegenerate(message.id) : undefined}
+          onDelete={onDelete}
+        />
+      );
+    }
 
     return (
       <div
@@ -1088,6 +1147,7 @@ export const ChatMessage = React.memo(
                 messageId={message.id}
                 messageCreatedAt={message.createdAt}
                 messageFinishedAt={message.finishedAt}
+                awaitingApproval={awaitingApproval}
                 loading={loading}
                 assistant={assistant}
                 role={message.role as "USER" | "ASSISTANT" | "SYSTEM" | "TOOL"}
@@ -1121,7 +1181,7 @@ export const ChatMessage = React.memo(
         )}
 
         {hasModelCallError ? (
-          <ModelCallErrorCard annotations={message.annotations} settingsHref={modelSettingsHref} />
+          <ModelCallErrorCard annotations={message.annotations} settingsSearch={modelSettingsSearch} />
         ) : null}
 
         <ChatMessageAnnotationsRow annotations={message.annotations} alignRight={isUser} />
@@ -1135,7 +1195,7 @@ export const ChatMessage = React.memo(
           />
         ) : null}
 
-        <ChatMessageNerdLineRow message={message} alignRight={isUser} />
+        <ChatMessageNerdLineRow message={message} alignRight={isUser} live={loading} />
       </div>
     );
   },

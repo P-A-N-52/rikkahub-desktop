@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 
 import Markdown from "~/components/markdown/markdown";
+import { HighlightedCode } from "~/components/markdown/code-block";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { DetailDrawer } from "~/components/detail-drawer";
@@ -33,6 +34,8 @@ import { cn } from "~/lib/utils";
 import type { TextPart as UITextPart, ToolPart as UIToolPart } from "~/types";
 
 import { workspaceToolKind } from "~/lib/workspace-tool-model";
+import { usePaneContainer } from "~/components/workspace/pane-container-context";
+import { CHAT_CONTAINER } from "~/stores/container-tabs-store";
 import {
   buildAskUserAnswerMap,
   normalizeAskUserQuestions,
@@ -50,6 +53,7 @@ import {
 } from "./workspace-tool-part";
 import { useToolElapsedSeconds } from "~/hooks/use-elapsed-since";
 import { AudioPart as AudioPartRenderer } from "./audio-part";
+import { PluginSourceLink, PluginSourceTag, PluginVetoNotice, readToolAttribution } from "./plugin-attribution";
 import { ImagePart as ImagePartRenderer } from "./image-part";
 import { VideoPart as VideoPartRenderer } from "./video-part";
 
@@ -59,11 +63,16 @@ interface ToolPartProps {
   /** 域3-1 耗时计时基准(消息级,由 message-part.tsx 统一透传)。 */
   messageCreatedAt?: string;
   messageFinishedAt?: string | null;
+  /** 会话级"审批等待仍在挂起"(engineStatus awaiting_approval,域4-1 信号)。
+   *  pending 卡据此判定计时存活——等用户期间秒数照走是 #59 的刻意语义;重启后
+   *  遗留的死 pending 卡(挂起已不存在)按孤儿卡隐藏时长,不再无限走表。 */
+  awaitingApproval?: boolean;
   onToolApproval?: (
     toolCallId: string,
     approved: boolean,
     reason: string,
     answer?: string,
+    alwaysAllowInSession?: boolean,
   ) => void | Promise<void>;
   isFirst?: boolean;
   isLast?: boolean;
@@ -337,11 +346,20 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
 // 换行被转义成 \n 字面量,整段挤成一条超长单行只能横向滚动。字符串直接按原文
 // 渲染,对象保持缩进 JSON;pre-wrap + break-words 让长行折行,用足垂直空间。
 // maxHeightClass:卡片内联预览限高,抽屉里不限(外层容器自身可滚)。
+// 对象走 shiki json 高亮(字体/配色与正文代码块同源)但无外壳——工具卡不套
+// 正文代码块的卡片/头部/按钮;字符串是自然语言/命令输出,素色等宽即可。
+// 紧凑字号经 preClassName 落在 pre 本体(12px,同改造前 text-xs)。
 function JsonBlock({ value, maxHeightClass = "max-h-64" }: { value: unknown; maxHeightClass?: string }) {
-  const text = typeof value === "string" ? value : toJsonString(value);
+  if (typeof value !== "string") {
+    return (
+      <div className={cn("overflow-y-auto rounded-md border bg-muted/30", maxHeightClass)}>
+        <HighlightedCode code={toJsonString(value)} language="json" wrapLines preClassName="!text-xs" />
+      </div>
+    );
+  }
   return (
-    <pre className={cn("overflow-y-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 text-xs", maxHeightClass)}>
-      {text}
+    <pre className={cn("overflow-y-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 font-mono text-xs", maxHeightClass)}>
+      {value}
     </pre>
   );
 }
@@ -523,6 +541,7 @@ function AskUserToolStep({
   loading,
   messageCreatedAt,
   messageFinishedAt,
+  awaitingApproval,
   onToolApproval,
   isFirst,
   isLast,
@@ -544,7 +563,8 @@ function AskUserToolStep({
   const isAnswered = tool.approvalState.type === "answered";
 
   // 域3-1:等待用户答复的时长同样入账(等待+执行=用户体感的"这步多久"),终局定格。
-  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt);
+  // 计时存活 = 消息在生成中或审批等待仍在挂起(pending 卡专属通道)。
+  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt, Boolean(loading) || (isPending && Boolean(awaitingApproval)));
 
   const firstQuestion = questions[0]?.question ?? "...";
   const title =
@@ -719,7 +739,7 @@ function AskUserToolStep({
           <MessageCircleQuestion className="h-4 w-4 text-primary" />
         )
       }
-      label={<span className="text-foreground line-clamp-2 text-sm font-medium">{title}</span>}
+      label={<span className="text-foreground line-clamp-2 text-xs font-medium">{title}</span>}
       extra={elapsedSeconds !== null ? <ElapsedBadge seconds={elapsedSeconds} running={Boolean(loading)} /> : undefined}
     >
       <div className="space-y-3 w-full">
@@ -741,6 +761,7 @@ export function ToolPart({
   loading = false,
   messageCreatedAt,
   messageFinishedAt,
+  awaitingApproval,
   onToolApproval,
   isFirst,
   isLast,
@@ -752,6 +773,7 @@ export function ToolPart({
         loading={loading}
         messageCreatedAt={messageCreatedAt}
         messageFinishedAt={messageFinishedAt}
+        awaitingApproval={awaitingApproval}
         onToolApproval={onToolApproval}
         isFirst={isFirst}
         isLast={isLast}
@@ -788,6 +810,8 @@ export function ToolPart({
   const deniedReason =
     tool.approvalState.type === "denied" ? (tool.approvalState.reason ?? "") : "";
   const isExecuted = tool.output.length > 0;
+  const attribution = React.useMemo(() => readToolAttribution(tool), [tool]);
+  const veto = attribution?.blockedBy ?? null;
 
   // 决策③④(7.2):MCP 工具失败的结构化诊断——解析 output 里 {error} 载荷的
   //  MCP_TOOL_FAILURE 头,渲染成内联失败块(不打断对话)。非 MCP 失败(无该前缀)为 null。
@@ -814,14 +838,16 @@ export function ToolPart({
         getArrayField(outputContent, "items").length > 0)) ||
     (tool.toolName === TOOL_NAMES.SCRAPE_WEB && Boolean(getStringField(args, "url"))) ||
     isDenied ||
+    veto !== null ||
     mcpFailure !== null ||
     hasMediaOutput;
 
   const canOpenDrawer = isPending || isExecuted;
   const Icon = getToolIcon(tool.toolName, memoryAction);
   // 域3-1:运行耗时(等待审批+执行=这步的真实时长),与工作区动作卡同一计时口径。
-  // issue #59:优先用工具自己的戳(建卡→结果落地),历史数据回退消息级。
-  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt);
+  // issue #59:优先用工具自己的戳(建卡→结果落地),历史数据回退消息级。计时存活 =
+  // 消息在生成中(loading 含 output 门:结果落地即终局)或审批等待仍在挂起。
+  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt, Boolean(loading) || (isPending && Boolean(awaitingApproval)));
 
   const handleApprove = async (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
@@ -852,9 +878,10 @@ export function ToolPart({
             <Icon className="h-4 w-4 text-primary" />
           )
         }
-        label={<span className="text-foreground line-clamp-2 text-sm font-medium">{title}</span>}
+        label={<span className="text-foreground line-clamp-2 text-xs font-medium">{title}</span>}
         extra={
           <span className="flex shrink-0 items-center gap-1.5">
+            {attribution?.pluginId ? <PluginSourceTag pluginId={attribution.pluginId} className="hidden sm:inline-flex" /> : null}
             {isPending && onToolApproval ? (
               <span className="flex items-center gap-1">
                 <Button onClick={handleDeny} size="icon-xs" type="button" variant="secondary">
@@ -913,6 +940,8 @@ export function ToolPart({
                   : t("tool_part.denied")}
               </div>
             )}
+
+            {veto !== null && <PluginVetoNotice veto={veto} />}
 
             {mcpFailure !== null && (
               <div className="flex items-center gap-1.5 text-destructive text-xs">
@@ -975,6 +1004,7 @@ export function ToolPart({
         title={title}
         description={t("tool_part.tool_name_label", { toolName: tool.toolName })}
       >
+        {attribution?.pluginId ? <PluginSourceTag pluginId={attribution.pluginId} className="mb-3 max-w-full text-xs" /> : null}
         {tool.toolName === TOOL_NAMES.SEARCH_WEB && isExecuted ? (
           <SearchWebPreview args={args} content={outputContent} />
         ) : tool.toolName === TOOL_NAMES.SCRAPE_WEB && isExecuted ? (
@@ -1056,6 +1086,7 @@ export function PendingToolAttentionCard({
   loading,
   messageCreatedAt,
   messageFinishedAt,
+  awaitingApproval,
   onToolApproval,
 }: {
   tool: UIToolPart;
@@ -1063,10 +1094,14 @@ export function PendingToolAttentionCard({
   /** 域3-1:pending 期间持续计时(审批等待本身就是这步的耗时)。 */
   messageCreatedAt?: string;
   messageFinishedAt?: string | null;
+  /** 见 ToolPartProps:pending 卡的计时存活信号(挂起仍在 = 等用户,照走表)。 */
+  awaitingApproval?: boolean;
   onToolApproval?: ToolPartProps["onToolApproval"];
 }) {
   const { t } = useTranslation("message");
-  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt);
+  // 渲染的卡恒为 pending 态:计时存活只取决于审批等待是否仍在挂起。
+  const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt, Boolean(loading) || Boolean(awaitingApproval));
+  const paneContainer = usePaneContainer();
 
   // ask_user 已经有自己的专属醒目卡片（AskUserToolStep 内部的 pending 分支），
   // 不需要再多套一层 banner。
@@ -1077,6 +1112,7 @@ export function PendingToolAttentionCard({
         loading={loading}
         messageCreatedAt={messageCreatedAt}
         messageFinishedAt={messageFinishedAt}
+        awaitingApproval={awaitingApproval}
         onToolApproval={onToolApproval}
       />
     );
@@ -1095,9 +1131,15 @@ export function PendingToolAttentionCard({
     }
   })();
 
-  const handleApprove = async () => {
+  // 插件登记的工具:卡上写明来源。第三方工具(插件工具、工作区会话里的 MCP 工具)可「此会话内总是允许」,后端只对
+  // 这两类的审批记这个免问(D32);对话模式的 MCP 工具由逐工具的「需要用户审核」决定,不给这个按钮。MCP 工具名的
+  // mcp__ 前缀见 pc-server/tools/definitions.ts。
+  const pluginId = readToolAttribution(tool)?.pluginId ?? null;
+  const canAlwaysAllow = pluginId !== null || (paneContainer !== CHAT_CONTAINER && tool.toolName.startsWith("mcp__"));
+
+  const handleApprove = async (alwaysAllowInSession = false) => {
     if (!onToolApproval) return;
-    await onToolApproval(tool.toolCallId, true, "");
+    await onToolApproval(tool.toolCallId, true, "", undefined, alwaysAllowInSession || undefined);
   };
 
   const handleDeny = async () => {
@@ -1138,11 +1180,12 @@ export function PendingToolAttentionCard({
           <p className="text-xs text-muted-foreground">
             {t("tool_part.pending_approval_desc", { toolName: tool.toolName })}
           </p>
+          {pluginId ? <PluginSourceLink pluginId={pluginId} /> : null}
         </div>
       </div>
 
       {argsPreview && argsPreview !== "{}" ? (
-        <pre className="mt-3 max-h-40 overflow-auto rounded-md border border-border/50 bg-background/60 px-3 py-2 text-xs text-foreground">
+        <pre className="mt-3 max-h-40 overflow-auto rounded-md border border-border/50 bg-background/60 px-3 py-2 font-mono text-xs text-foreground">
           <code>{argsPreview}</code>
         </pre>
       ) : null}
@@ -1152,7 +1195,18 @@ export function PendingToolAttentionCard({
           <X className="mr-1.5 h-3.5 w-3.5" />
           {t("tool_part.pending_deny")}
         </Button>
-        <Button size="sm" onClick={handleApprove} disabled={!onToolApproval}>
+        {canAlwaysAllow ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => void handleApprove(true)}
+            disabled={!onToolApproval}
+            title={t("tool_part.always_allow_hint")}
+          >
+            {t("tool_part.always_allow")}
+          </Button>
+        ) : null}
+        <Button size="sm" onClick={() => void handleApprove()} disabled={!onToolApproval}>
           <Check className="mr-1.5 h-3.5 w-3.5" />
           {t("tool_part.pending_approve")}
         </Button>

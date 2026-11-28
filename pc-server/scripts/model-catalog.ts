@@ -69,7 +69,7 @@ export function runModelCatalog(action: string) {
     // Never overwrite an earlier capture silently; a build should retain its exact catalog.
     if (existsSync(output)) throw new Error(`Model snapshot already exists: ${output}`);
     mkdirSync(output, { recursive: true });
-    // v0.85.1 起 models.generated.ts 与 *.models.ts 分片由 pi 仓库直接跟踪,providers/data
+    // models.generated.ts 与 *.models.ts 分片由固定 Pi 源码跟踪,43 份 providers/data 分片及 manifest
     // 由主仓库 pi-model-data/ 快照提供(restore-pi 已就位)。generate 不再运行
     // generate-models:它按 models.dev 当天状态先删全部 *.models.ts 再重建,数据漂移会让
     // 分片删后无人重建(2026-09-21 kimi-for-coding 摘除事故)。这里只把 pin 定检出中已

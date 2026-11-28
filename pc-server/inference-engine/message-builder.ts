@@ -4,20 +4,23 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import type { ApiMessage, Assistant, JsonValue, Message, MessagePart, Model, Provider, ToolOutputEntry } from "../foundation/types";
-import { id, isRecord } from "../foundation/utils";
+import { id, isRecord, parseDataUrl } from "../foundation/utils";
 import {
   ARK_SEED2_EFFORT_BY_LEVEL,
   budgetTokensFor,
+  DASHSCOPE_QWEN38_EFFORT_BY_LEVEL,
   deepseekEffortFor,
   effortLowHighMaxFor,
   gemini3ThinkingLevelFor,
   isArkSeed2Model,
+  isDashScopeEffortQwenModel,
   isKimiK26Model,
   isKimiK27Model,
   isKimiK3Model,
   isMiMoOfficialHost,
   isSamplingLockedModel,
   isSiliconFlowEffortModel,
+  isThinkingLevelGeminiModel,
   isZhipuEffortModel,
   isZhipuForcedThinkingModel,
   isZhipuGlm53Model,
@@ -25,6 +28,7 @@ import {
   SILICONFLOW_THINKING_MODELS,
   ZHIPU_GLM53_EFFORT_BY_LEVEL,
 } from "../model-providers/request-dialect";
+import { claudePromptCachingEnabled } from "../model-providers/prompt-cache-defaults";
 import { fallbackDocumentText, readExtractedTextSync } from "../files/index";
 import { ensureExtractedTextAsync } from "../files/extraction";
 import { UNRESOLVED_TOOL_RESULT_TEXT, parseToolInput, toolArgumentsJson, toolResultTextForApi } from "../tools/format";
@@ -43,12 +47,6 @@ export function dataUrlForMessageUrl(url: string) {
   if (!entry || !existsSync(entry.path)) return url;
   const data = readFileSync(entry.path).toString("base64");
   return `data:${entry.mime || "application/octet-stream"};base64,${data}`;
-}
-
-
-export function parseDataUrl(url: string) {
-  const match = url.match(/^data:([^;,]+);base64,(.+)$/);
-  return match ? { mime: match[1], data: match[2] } : null;
 }
 
 
@@ -117,6 +115,11 @@ export function contentPartsForApi(parts: MessagePart[], targetModel?: Model) {
     } else if (part.type === "audio" || part.type === "video") {
       const url = String(part.url ?? "");
       if (url) result.push({ type: "text", text: `[${part.type}: ${url}]` });
+    } else if (part.type === "notice") {
+      // 只有 notice 的用户消息(APP 空闲时收到运行时通知开的那一轮):发 text,title 只给界面。聊天引擎在这之前已由
+      // expandNotices 拆开,走到这里的是工作区引擎的用户行与本轮输入。
+      const text = String(part.text ?? "");
+      if (text) result.push({ type: "text", text });
     }
   }
   return result;
@@ -256,7 +259,7 @@ export function claudeSystemContent(system: unknown, providerItem: Provider) {
   // 对齐安卓 ClaudeProvider.buildMessageRequest：system 始终以 text block 数组发送
   // （无缓存时也用数组，避免部分第三方代理只认数组格式）；开启 promptCaching 时
   // 在最后一个 block 上加 cache_control。
-  if (providerItem.promptCaching === true) return withClaudeCacheOnLastBlock(text, providerItem);
+  if (claudePromptCachingEnabled(providerItem)) return withClaudeCacheOnLastBlock(text, providerItem);
   return [claudeTextBlock(text)];
 }
 
@@ -303,7 +306,7 @@ export function claudeMessagesFromApiMessages(messages: ApiMessage[], providerIt
     }
   }
 
-  if (providerItem.promptCaching !== true) return mergedItems;
+  if (!claudePromptCachingEnabled(providerItem)) return mergedItems;
 
   const realUserIndices = mergedItems
     .map((item, index) => {
@@ -332,7 +335,7 @@ export function claudeToolsFromOpenAiTools(tools: any[], providerItem: Provider)
         name,
         description: String(fn.description ?? ""),
         input_schema: isRecord(fn.parameters) ? fn.parameters : { type: "object", properties: {} },
-        ...(providerItem.promptCaching === true && index === tools.length - 1
+        ...(claudePromptCachingEnabled(providerItem) && index === tools.length - 1
           ? { cache_control: claudeCacheControlEphemeral(providerItem) }
           : {}),
       };
@@ -350,6 +353,9 @@ export const GOOGLE_SCHEMA_STRIP_KEYS = new Set([
   "exclusiveMinimum",
   "format",
   "additionalProperties",
+  // propertyNames(安卓 4391d5a5,#1935):开源 MCP 工具 schema 常用的键名模式校验,
+  // Gemini functionDeclarations 不认——发出即 400 拒整条请求。
+  "propertyNames",
   "enum",
 ]);
 
@@ -467,19 +473,19 @@ export function googleGenerationConfig(modelItem: Model, assistant: Assistant) {
   }
   if (supportsAbility(modelItem, "REASONING")) {
     const normalized = reasoningLevelNormalized(assistant.reasoningLevel);
-    const isGemini3 = /\bgemini[-._]?3\b/i.test(modelItem.modelId);
+    const useThinkingLevel = isThinkingLevelGeminiModel(modelItem.modelId);
     const isGeminiPro = /2[.-]5.*pro/i.test(modelItem.modelId);
     const thinkingConfig: Record<string, JsonValue> = { includeThoughts: true };
     if (normalized === "off") {
-      if (isGemini3) {
-        // Gemini 3 思考不可关：off 取该型号的最少思考档（Pro 无 minimal，表内收 low）。
+      if (useThinkingLevel) {
+        // Gemini 3/4 思考不可关：off 取该型号的最少思考档（Pro 无 minimal，表内收 low）。
         thinkingConfig.thinkingLevel = gemini3ThinkingLevelFor(modelItem.modelId, "minimal");
       } else if (!isGeminiPro) {
         thinkingConfig.thinkingBudget = 0;
         thinkingConfig.includeThoughts = false;
       }
     } else if (normalized !== "auto") {
-      if (isGemini3) {
+      if (useThinkingLevel) {
         thinkingConfig.thinkingLevel = gemini3ThinkingLevelFor(modelItem.modelId, normalized);
       } else {
         thinkingConfig.thinkingBudget = budgetTokensFor(normalized);
@@ -533,6 +539,36 @@ export function groupAssistantPartsByToolBoundary(parts: MessagePart[]): Array<
   return groups;
 }
 
+
+/** role:"tool" 结果消息（内部 ApiMessage 形态）。`name` 是给协议转换层（Google
+ *  functionResponse 经 `(item as any).name` 取用）留的路标，`_rikkahub_tool_output_parts`
+ *  携带完整输出 parts 供 Claude 侧富媒体投影（claudeToolResultBlock）——两者都**不是
+ *  chat-completions 线上字段**：name 是部分严格网关 400 的来源（安卓 6e98691c 同步移除），
+ *  内部 parts 更会原样进 JSON.stringify 泄漏到第三方请求体。出线上前必须经
+ *  chatCompletionsWireMessages 投影剥除。 */
+export function toolResultApiMessage(part: Record<string, unknown>): ApiMessage {
+  return {
+    role: "tool",
+    name: String(part.toolName ?? ""),
+    tool_call_id: String(part.toolCallId ?? ""),
+    content: toolResultTextForApi(part),
+    _rikkahub_tool_output_parts: Array.isArray(part.output) ? part.output : [],
+  };
+}
+
+/** chat-completions 出线投影：剥掉 role:"tool" 消息上仅供协议转换层消费的内部字段。
+ *  Anthropic 路（claudeMessagesFromApiMessages 重建对象）与 Google 路
+ *  （googleContentsFromApiMessages 重建对象）天然洗掉这些字段，唯独 chat-completions
+ *  路把 messagesForApi 直接 JSON.stringify——收敛在这里投影一次，三个出线口共享
+ *  同一份 messagesForApi 而互不侵蚀。新引擎接入时同理：转换层想吃什么内部字段都行，
+ *  只要出线前过一遍本投影（或自建消息对象）。 */
+export function chatCompletionsWireMessages(messages: ApiMessage[]): ApiMessage[] {
+  return messages.map((item) => {
+    if (item?.role !== "tool") return item;
+    const { name: _name, _rikkahub_tool_output_parts: _parts, ...wire } = item as Record<string, unknown>;
+    return wire as ApiMessage;
+  });
+}
 
 export function appendAssistantApiMessages(items: ApiMessage[], message: Message, includeReasoning: boolean) {
   const groups = groupAssistantPartsByToolBoundary(message.parts);
@@ -597,13 +633,7 @@ export function appendAssistantApiMessages(items: ApiMessage[], message: Message
     flushAssistant(group.tools);
     for (const part of group.tools) {
       if (!isRecord(part)) continue;
-      items.push({
-        role: "tool",
-        name: String(part.toolName ?? ""),
-        tool_call_id: String(part.toolCallId ?? ""),
-        content: toolResultTextForApi(part),
-        _rikkahub_tool_output_parts: Array.isArray(part.output) ? part.output : [],
-      });
+      items.push(toolResultApiMessage(part));
     }
   }
   flushAssistant();
@@ -668,7 +698,7 @@ export function hasBuiltInTool(modelItem: Model, toolType: string) {
  *  functionTools 与 responseApiBuiltInTools 并列发出)与一切未来引擎。
  *
  *  单源纪律:外挂 search_web 的唯一注入源 openAiSearchTools(tools/bound)经本谓词门控,
- *  聊天引擎(conversationFunctionTools)与 pi 引擎(createPiGeneralTools)同口消费——
+ *  聊天引擎(conversationFunctionTools)与工作区引擎的应用工具面(engines/app-tools)同口消费——
  *  未来新引擎只要从同一注入源取外挂搜索,天然继承本闸,无需各自复刻判定。 */
 export function shouldUseExternalWebSearch(enableWebSearch: boolean, modelItem: Model | null | undefined) {
   return enableWebSearch && !(modelItem && hasBuiltInTool(modelItem, "search"));
@@ -680,6 +710,22 @@ export function responseApiBuiltInTools(modelItem: Model) {
   if (hasBuiltInTool(modelItem, "search")) tools.push({ type: "web_search" });
   if (hasBuiltInTool(modelItem, "image_generation")) tools.push({ type: "image_generation", model: "gpt-image-2" });
   return tools;
+}
+
+
+/** Responses 函数工具声明（orchestrator 流式/非流式两出口的单源投影）。
+ *  strict:false 必须显式发（安卓 a6dbb8cd 同步,#1990）:Responses 对 function 工具
+ *  不带 strict 时按严格模式处理,schema 里的可选字段全部被视作必填,模型只能给本应
+ *  省略的字段硬填默认值(0/""/[]),下游按 schema 校验参数即失败。关掉 strict 让
+ *  schema 的 optional 语义如实生效。 */
+export function responseApiFunctionTool(tool: { function: { name?: unknown; description?: unknown; parameters?: unknown } }) {
+  return {
+    type: "function" as const,
+    name: String(tool.function.name ?? ""),
+    description: String(tool.function.description ?? ""),
+    parameters: tool.function.parameters ?? { type: "object", properties: {} },
+    strict: false as const,
+  };
 }
 
 
@@ -942,9 +988,26 @@ export function reasoningPayloadForProvider(providerItem: Provider, modelItem: M
     return { reasoning: { effort: normalized } };
   }
   if (host === "dashscope.aliyuncs.com") {
+    // qwen3.8 系(2026-10 官方文档核实):reasoning_effort 是推荐控制面(默认 xhigh,
+    // off 发 none 这代思考可关;max/high 映 xhigh、minimal 映 low,表单源 request-dialect),
+    // 旧 enable_thinking/thinking_budget 与 effort 互斥、同发报错——不发。auto 不发字段,
+    // 用服务端默认。
+    if (isDashScopeEffortQwenModel(modelItem.modelId)) {
+      if (normalized === "auto") return {};
+      return { reasoning_effort: DASHSCOPE_QWEN38_EFFORT_BY_LEVEL[normalized as keyof typeof DASHSCOPE_QWEN38_EFFORT_BY_LEVEL] ?? "xhigh" };
+    }
+    // 直供 kimi-k3:官方明示「kimi-k3 支持传入 false 关闭思考」+档位走 reasoning_effort
+    // (max/high/low);off 关思考不发 effort,其余档查 K3 收拢表(与 moonshot 官方同表)。
+    if (isKimiK3Model(modelItem.modelId)) {
+      if (normalized === "off") return { enable_thinking: false };
+      if (normalized === "auto") return {};
+      return { enable_thinking: true, reasoning_effort: effortLowHighMaxFor(normalized) ?? "high" };
+    }
+    // Qwen3~3.7/VL 混合思考系与直供 GLM:文档仍按 enable_thinking+thinking_budget 描述
+    // (未标废弃)。百炼官方:thinking_budget 适用 Qwen3 系与直供 GLM/Kimi,唯 kimi-k3
+    // 不支持该参数(K3 已在上方分支返回,此处不再特判)。
     const result: Record<string, any> = { enable_thinking: enabled };
-    // 百炼官方:thinking_budget 适用 Qwen3 系与直供 GLM/Kimi,唯 kimi-k3 不支持该参数。
-    if (normalized !== "auto" && !isKimiK3Model(modelItem.modelId)) result.thinking_budget = budgetTokensFor(normalized);
+    if (normalized !== "auto") result.thinking_budget = budgetTokensFor(normalized);
     return result;
   }
   if (host === "api.siliconflow.cn") {
@@ -1022,11 +1085,11 @@ export function reasoningPayloadForProvider(providerItem: Provider, modelItem: M
   // 思维内容(对齐 Cherry Studio;安卓端此场景同样缺失,属 PC 端补强)。字段区分与原生
   // 路径 googleGenerationConfig 一致:Gemini 3 用 thinking_level,2.5 系用 thinking_budget。
   if (/\bgemini[-._]?\d/i.test(modelItem.modelId)) {
-    const isGemini3 = /\bgemini[-._]?3\b/i.test(modelItem.modelId);
+    const useThinkingLevel = isThinkingLevelGeminiModel(modelItem.modelId);
     const isGeminiPro = /2[.-]5.*pro/i.test(modelItem.modelId);
     const thinkingConfig: Record<string, any> = { include_thoughts: true };
     if (normalized === "off") {
-      if (isGemini3) {
+      if (useThinkingLevel) {
         // 同原生路径：off 取该型号最少思考档（档位表单源 request-dialect）。
         thinkingConfig.thinking_level = gemini3ThinkingLevelFor(modelItem.modelId, "minimal");
       } else if (!isGeminiPro) {
@@ -1034,7 +1097,7 @@ export function reasoningPayloadForProvider(providerItem: Provider, modelItem: M
         thinkingConfig.include_thoughts = false;
       }
     } else if (normalized !== "auto") {
-      if (isGemini3) {
+      if (useThinkingLevel) {
         thinkingConfig.thinking_level = gemini3ThinkingLevelFor(modelItem.modelId, normalized);
       } else {
         thinkingConfig.thinking_budget = budgetTokensFor(normalized);
@@ -1043,13 +1106,17 @@ export function reasoningPayloadForProvider(providerItem: Provider, modelItem: M
     return { extra_body: { google: { thinking_config: thinkingConfig } } };
   }
   // Android default else branch: passes effort through as-is (including "xhigh").
-  // OFF maps to "low" (lowest budget), AUTO sends no field.
+  // OFF maps to "none" (official completions accepts none since GPT-5.1+; Android 40426e93
+  // dropped the old off→low clamp), AUTO sends no field.
   if (normalized === "auto") return {};
-  if (normalized === "off") return { reasoning_effort: "low" };
   // K3 经透传型中转(未知 host)同样只认 low/high/max——档位收拢与 moonshot 官方
   // 分支、pi 引擎共用 request-dialect 同一张表;网关型 host(OpenRouter/DashScope
-  // 等)有自己的方言翻译,已在上方各自分支返回,不经此兜底。
-  if (isKimiK3Model(modelItem.modelId)) return { reasoning_effort: effortLowHighMaxFor(normalized) ?? "high" };
+  // 等)有自己的方言翻译,已在上方各自分支返回,不经此兜底。off 例外:K3 官方不收
+  // none,off 语义是"思考关不掉映 low"(表注),不享受下方 none 放行。
+  if (isKimiK3Model(modelItem.modelId)) {
+    return { reasoning_effort: normalized === "off" ? "low" : effortLowHighMaxFor(normalized) ?? "high" };
+  }
+  if (normalized === "off") return { reasoning_effort: "none" };
   return { reasoning_effort: normalized };
 }
 

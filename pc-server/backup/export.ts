@@ -18,6 +18,8 @@ import { isWindowsReservedName } from "../foundation/windows-names";
 import { reportError } from "../observability/app-errors";
 import { tempDir } from "../foundation/platform";
 import { state } from "../persistence/json-store";
+import { BACKUP_CARRIED_MIGRATIONS } from "../persistence/state-load";
+import { claudePromptCachingEnabled } from "../model-providers/prompt-cache-defaults";
 import { GLOBAL_MEMORY_ID, memoryStore } from "../memory/index";
 import { DEFAULT_ASSISTANT_ID, collectConversationReferencedFileIds, exportPcConversationsDump, flushConvDirtyNow, getConversationsDb, loadConversationNodesFromDb } from "../conversations";
 import { listAllConversationMetas } from "../conversations/read-queries";
@@ -26,6 +28,8 @@ import { createZipFromDirectory } from "./zip";
 import { adaptWorkspaceToolPartForAndroid } from "./workspace-android-export";
 import androidSchemaV24 from "./android-schema-v24.json";
 import { exportSkills } from "../tools";
+import { normalizeMcpHeaders } from "../tools/mcp-headers";
+import { pluginMcpSource } from "../tools/mcp-source";
 
 export function copyDirRecursive(src: string, dest: string): number {
   let count = 0;
@@ -90,6 +94,8 @@ export function backupPayloadMetadataOnly(settingsOverride?: Settings, backupNam
     // Including them here caused OOM crashes for users with large imported Android histories.
     state: {
       settings,
+      // 只带描述设置数据形状的迁移标记(BACKUP_CARRIED_MIGRATIONS 头注);本机安装史的标记不随备份跨机(import.ts R4-1)。
+      appliedMigrations: (state.appliedMigrations ?? []).filter((marker) => BACKUP_CARRIED_MIGRATIONS.includes(marker)),
       generatedImages: state.generatedImages,
       // backupName = zip 内 upload/ 实际文件名(去重/重名规避后),恢复端据此回链原 id(批5)。
       files: state.files.map((file) =>
@@ -157,9 +163,29 @@ export function rewriteAvatarsInSettings(settings: any, mapping: Record<string, 
         // 安卓对齐批6:allowConversationSystemPrompt 已是安卓正式字段(Assistant.kt),
         // 不再 strip——此前误删导致 PC→APP 后所有助手的会话级系统提示词开关归 false。
         delete fixed.mcpToolOverrides;
+        // 引擎插件绑定(插件记录同样不导出):APP 没有工作区引擎,kotlinx 也不认这个键。
+        delete fixed.enginePluginIds;
       }
       return fixed;
     });
+  }
+  // MCP 请求头:安卓 McpCommonOptions.headers 是 List<Pair<String,String>>,只认 {first,second}。
+  // 旧版设置页落成的 [["k","v"]] 元组会让 APP 的 settings 解码整体失败,导出时一律归一。
+  // 插件带来的服务器不导出(APP 没有对应插件;它们随插件记录走桌面端备份),助手对它们的勾选一并去掉。
+  if (stripPcOnly && Array.isArray(copy.mcpServers)) {
+    const pluginServerIds = new Set(copy.mcpServers.filter((server: unknown) => pluginMcpSource(server)).map((server: any) => String(server.id)));
+    copy.mcpServers = copy.mcpServers.filter((server: unknown) => !pluginMcpSource(server)).map((server: any) =>
+      isRecord(server) && isRecord(server.commonOptions)
+        ? { ...server, commonOptions: { ...server.commonOptions, headers: normalizeMcpHeaders(server.commonOptions.headers) } }
+        : server,
+    );
+    if (pluginServerIds.size > 0 && Array.isArray(copy.assistants)) {
+      copy.assistants = copy.assistants.map((assistant: any) =>
+        isRecord(assistant) && Array.isArray(assistant.mcpServers)
+          ? { ...assistant, mcpServers: assistant.mcpServers.filter((serverId: unknown) => !pluginServerIds.has(String(serverId))) }
+          : assistant,
+      );
+    }
   }
   // modeInjections role: PC uses "USER", Android expects "user"
   if (stripPcOnly && Array.isArray(copy.modeInjections)) {
@@ -206,6 +232,12 @@ export function rewriteAvatarsInSettings(settings: any, mapping: Record<string, 
     // shellPath 是机器级 bash 绝对路径,PC→APP/跨机恢复无意义;带到目标机反而因路径不存在
     // 锁死 bash(getShellConfig 对不存在的 customShellPath 抛错),故剥离,目标机走自动探测。
     delete copy.shellPath;
+    // devPiPluginPaths 是工作区引擎插件的本机路径(开发者字段),APP 无工作区引擎。
+    delete copy.devPiPluginPaths;
+    // 引擎插件记录:安装位置是本机的,APP 没有工作区引擎。PC→PC 的 pc-backup 照常带上(包本身不带,目标机重装)。
+    delete copy.enginePlugins;
+    // 用户添加的插件市场源同为桌面端独有(APP 没有插件市场)。
+    delete copy.pluginMarketSources;
     // 专题3 S-1(机制,详见 filterSearchServicesForAndroid):PC-only 搜索服务过滤 +
     // 选中下标修正;全被过滤时删键,让安卓走自身默认值(避免空列表越界)。
     if (Array.isArray(copy.searchServices)) {
@@ -244,6 +276,24 @@ export function rewriteAvatarsInSettings(settings: any, mapping: Record<string, 
           ? sel
           : (isRecord(kept[0]) ? String(kept[0].id ?? "") : "");
       }
+    }
+    // 订阅制供应商 OAuth 凭证(方案 §3 决策④):refresh token 是长效凭证,不扩散到移动端 zip。
+    // 剥 authMode/oauth 但保留供应商行——chatModelId/favoriteModels 等引用仍可解析,APP 侧表现
+    // 同「未填 key」。pc-backup(PC→PC)不剥,跨机恢复带上(免重登,与 apiKey 同策略)。
+    // 「Claude 提示缓存」桌面端可以不填(按端点取默认,官方端点开),APP 端字段必填、默认关:写生效值,两端聊天行为一致。
+    // 须在剥 authMode 之前算——订阅行的默认值靠它判定。
+    if (Array.isArray(copy.providers)) {
+      copy.providers = copy.providers.map((p: any) => {
+        if (!isRecord(p)) return p;
+        const withCaching = p.type === "claude" && typeof p.promptCaching !== "boolean"
+          ? { ...p, promptCaching: claudePromptCachingEnabled(p) }
+          : p;
+        if (withCaching.authMode === undefined && withCaching.oauth === undefined) return withCaching;
+        const stripped = { ...withCaching };
+        delete stripped.authMode;
+        delete stripped.oauth;
+        return stripped;
+      });
     }
     // 快速模型收敛:PC 内部统一用 fastModelId(对齐 APP)。导出前清掉 2.4.16 之前残留的
     // titleModelId / suggestionModelId——新版 Android 的 Settings 数据类已删除这两个字段,
@@ -306,7 +356,7 @@ export function downgradeUnknownPartForAndroid(part: Record<string, unknown>): R
     : typeof part.toolName === "string" ? `[工具调用 ${part.toolName}]`
     : typeof part.url === "string" ? `[附件 ${part.url}]`
     : "";
-  return { type: "text", text: `[此内容(${type})暂不支持移动端显示]${summary ? `\n${summary}` : ""}` };
+  return { type: "text", text: `[此内容(${type})暂不支持在 APP端显示]${summary ? `\n${summary}` : ""}` };
 }
 
 /** A-3 + C3:导出方向的消息 part 清洗——「黑名单删除 + 白名单降级」双闸。
@@ -330,7 +380,8 @@ export function filterMessagePartsForAndroid(
 
 /** PC-only 消息注解判别符(安卓 UIMessageAnnotation 只有 url_citation;PC 生成失败时
  *  写入的 model_call_error 若流入安卓即"会话打不开")。pi-fidelity 是 P7 引擎消息
- *  保真注解(块结构/思维链签名),纯 PC 工作区语义,同样不得流入安卓。steered 是
+ *  保真注解(块结构/思维链签名),纯 PC 工作区语义,同样不得流入安卓;P3.4 起不再写入,
+ *  老会话里仍有,剥离保留 [LEGACY-READ: pi-fidelity]。steered 是
  *  steer 插话用户消息的轻量标注(仅 PC 用于将来可选 UI 标记),同样不得流入安卓。 */
 export const PC_ONLY_ANNOTATION_TYPES: ReadonlySet<string> = new Set(["model_call_error", "pi-fidelity", "compaction_boundary", "steered"]);
 
@@ -407,7 +458,7 @@ function generateRikkaHubDb(dbPath: string, backupNameById?: Map<number, string>
     }
     return { ok: true, downgradedParts: counter.downgraded };
   } catch (err) {
-    reportError("backup", "error", "安卓会话库生成失败，导出包将不含会话", err, "android_db_export_failed");
+    reportError("backup", "error", "APP端会话库生成失败，导出包将不含会话", err, "android_db_export_failed");
     return { ok: false, downgradedParts: 0 };
   }
 }
@@ -862,7 +913,7 @@ export function createSettingsBackupZipToPath(targetZipPath: string, onProgress?
       const dumped = exportPcConversationsDump(join(stageDir, "pc_conversations.db"));
       if (dumped >= 0) console.log(`[backup] pc_conversations.db staged (${dumped} conversations)`);
     } catch (dumpErr) {
-      reportError("backup", "error", "PC 会话库导出失败，恢复时将回退安卓格式", dumpErr, "pc_db_export_failed");
+      reportError("backup", "error", "桌面端会话库导出失败，恢复时将回退 APP端格式", dumpErr, "pc_db_export_failed");
     }
     if ((getConversationsDb() ? listAllConversationMetas(getConversationsDb()!).length : 0) > 0 || memoryStore.exportFlat().length > 0) {
       onProgress?.("正在生成对话数据库...");
@@ -872,7 +923,7 @@ export function createSettingsBackupZipToPath(targetZipPath: string, onProgress?
         if (dbResult.ok) {
           if (dbResult.downgradedParts > 0) {
             // B2↔C3:有 part 被白名单降级成占位文本——知情透出,不再是「看似完整的降级备份」。
-            warnings.push(`${dbResult.downgradedParts} 段内容移动端暂不支持，已在备份中降级为占位文本`);
+            warnings.push(`${dbResult.downgradedParts} 段内容 APP端暂不支持，已在备份中降级为占位文本`);
           }
           for (const suffix of ["-wal", "-shm", "-journal"]) {
             const p = dbPath + suffix;
@@ -884,12 +935,12 @@ export function createSettingsBackupZipToPath(targetZipPath: string, onProgress?
           if (existsSync(dbPath)) try { rmSync(dbPath); } catch { /* */ }
           // B4-①:rikka_hub.db 是 PC→APP 会话的唯一载体,失败=该备份恢复后无会话。分级降级:
           // zip 仍产出(PC→PC 走 pc_conversations.db 不受影响),但记 warning 让前端显式告知。
-          warnings.push("对话数据库(rikka_hub.db)生成失败，本备份恢复到移动端将不含会话");
+          warnings.push("对话数据库(rikka_hub.db)生成失败，本备份恢复到 APP端将不含会话");
         }
       } catch (dbErr) {
         console.error("[backup] generateRikkaHubDb failed:", dbErr);
         if (existsSync(dbPath)) try { rmSync(dbPath); } catch { /* */ }
-        warnings.push("对话数据库(rikka_hub.db)生成失败，本备份恢复到移动端将不含会话");
+        warnings.push("对话数据库(rikka_hub.db)生成失败，本备份恢复到 APP端将不含会话");
       }
     }
     if (uploadPlan.copies.length > 0) {
@@ -923,6 +974,17 @@ export function createSettingsBackupZipToPath(targetZipPath: string, onProgress?
       const fontsStage = join(stageDir, "fonts");
       mkdirSync(fontsStage, { recursive: true });
       copyDirRecursive(fontsDir, fontsStage);
+    }
+    // 全局工作区指引(pc-data/AGENTS.md,引擎中立,对齐 APP 2689e753 的 ~/.agents 层):
+    // 用户亲写的指令,PC→PC 迁移必须带上。只搬四个候选名(AGENTS.MD/CLAUDE.MD 大小写
+    // 变体),不扫目录;候选清单与 agents/global-agents 同源,此处字面量列出是刻意的
+    // ——备份格式是冻结契约,不随运行时常量演化。
+    const dataRootStage = stageDir;
+    for (const name of ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]) {
+      const src = join(dataDir, name);
+      try {
+        if (statSync(src).isFile()) copyFileSync(src, join(dataRootStage, name));
+      } catch { /* 不存在 → 跳过 */ }
     }
     onProgress?.("正在压缩...");
     if (existsSync(targetZipPath)) rmSync(targetZipPath);

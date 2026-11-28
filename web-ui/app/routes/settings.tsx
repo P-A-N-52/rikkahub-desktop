@@ -2,285 +2,222 @@ import * as React from "react";
 import { useTranslation } from "react-i18next";
 import i18n from "~/i18n";
 
-import { ArrowLeft, Bot, CheckCircle2, CopyPlus, Database, FileClock, Globe, Heart, KeyRound, Loader2, Mic, Search, Settings2, UserRound, Brain } from "lucide-react";
-import { useNavigate } from "react-router";
+import { ArrowLeft, Loader2 } from "lucide-react";
+import { Link, useLocation, useNavigate } from "react-router";
 
 import { WindowControlsBar, windowDragRegionProps } from "~/components/window-controls";
 import { SidebarBrandRow } from "~/components/sidebar-brand";
-import { MemorySection } from "~/components/memory/memory-section";
-import { toast } from "sonner";
+import {
+  resolveSettingsLocation,
+  resolveSettingsSub,
+  settingsPageKey,
+  type SettingsLocation,
+  type SettingsTabId,
+} from "~/components/settings/settings-nav";
+import {
+  SETTINGS_PAGE_PANEL_ID,
+  SettingsPageHeader,
+  useSettingsSnapshot,
+} from "~/components/settings/settings-panel";
+import { SettingsSidebarNav, useSettingsSearchFocus } from "~/components/settings/settings-search";
+import { SETTINGS_PAGES, SETTINGS_DOCKED_PAGES } from "~/components/settings/settings-registry";
 
 import { Button } from "~/components/ui/button";
 import { ScrollArea } from "~/components/ui/scroll-area";
-import { AboutSection, DonateSection } from "~/components/settings/about";
-import { AssistantsSection } from "~/components/settings/assistants";
-import { McpExtensionsSection } from "~/components/settings/extensions";
-import { ProvidersSection } from "~/components/settings/providers";
-import { DataSection } from "~/components/settings/data";
-import { GeneralSection } from "~/components/settings/general";
-import { LogsSection, type RequestLog } from "~/components/settings/logs";
-import { ProxyNavDot, ProxySection } from "~/components/settings/proxy";
-import { DefaultModelsSection } from "~/components/settings/default-models";
-import { SearchSection } from "~/components/settings/search";
-import { SpeechSection } from "~/components/settings/speech";
-import { StatsSection, type StatsPayload } from "~/components/settings/stats";
+import { useIsDesktop } from "~/hooks/use-mobile";
 import { cn } from "~/lib/utils";
-import api from "~/services/api";
-import { useSettingsStore } from "~/stores/app-store";
-import { confirmDialog } from "~/stores/confirm-store";
-import type { Settings } from "~/types";
-
-type Section =
-  | "general"
-  | "providers"
-  | "models"
-  | "assistants"
-  | "search"
-  | "mcp"
-  | "speech"
-  | "memory"
-  | "data"
-  | "stats"
-  | "logs"
-  | "proxy"
-  | "donate"
-  | "about";
-
-const navItems: Array<{
-  id: Section;
-  labelKey: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: "general", labelKey: "settings:nav.general", icon: UserRound },
-  { id: "assistants", labelKey: "settings:nav.assistants", icon: Bot },
-  { id: "providers", labelKey: "settings:nav.providers", icon: KeyRound },
-  { id: "models", labelKey: "settings:nav.models", icon: Settings2 },
-  { id: "search", labelKey: "settings:nav.search", icon: Search },
-  { id: "mcp", labelKey: "settings:nav.mcp", icon: CopyPlus },
-  { id: "speech", labelKey: "settings:nav.speech", icon: Mic },
-  { id: "memory", labelKey: "settings:nav.memory", icon: Brain },
-  { id: "data", labelKey: "settings:nav.data", icon: Database },
-  { id: "stats", labelKey: "settings:nav.stats", icon: Database },
-  { id: "logs", labelKey: "settings:nav.logs", icon: FileClock },
-  { id: "proxy", labelKey: "settings:nav.proxy", icon: Globe },
-  { id: "donate", labelKey: "settings:nav.donate", icon: Heart },
-  { id: "about", labelKey: "settings:nav.about", icon: CheckCircle2 },
-];
+import {
+  openSettingsDialog,
+  rememberSettingsLocation,
+  useSettingsDialogStore,
+  withSettingsLocation,
+} from "~/stores/settings-dialog-store";
 
 export function meta() {
   return [{ title: i18n.t("settings:nav.meta_title") }];
 }
 
-export default function SettingsPage() {
+/** 进入整页时的位置:地址栏有合法位置则用之(二级缺省时取记忆/默认),否则回到记忆的一级。纯读,不写 store。 */
+function initialLocation(search: string): SettingsLocation {
+  const fromUrl = resolveSettingsLocation(search);
+  const state = useSettingsDialogStore.getState();
+  const section = fromUrl?.section ?? state.section;
+  return { section, sub: resolveSettingsSub(section, fromUrl?.sub ?? state.subBySection[section]) };
+}
+
+// /settings 路由在两种形态间分流:窄屏渲染整页钻取式;桌面端把深链交给设置模态,
+// 自身让位回到上一页(直达或拉宽窗口时)。路由始终存在——深链、窄屏访问都依赖它。
+export default function SettingsRoute() {
+  const isDesktop = useIsDesktop();
+  const location = useLocation();
+  const [current, setCurrent] = React.useState<SettingsLocation>(() => initialLocation(location.search));
+  // 深链带来的位置记进共用记忆(渲染期不写 store,放到提交后)。
+  React.useEffect(() => {
+    rememberSettingsLocation(current);
+    // 只在进入时记一次;之后的切换由 SettingsPage 的 go() 负责写记忆。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return isDesktop ? (
+    <SettingsRouteHandoff search={withSettingsLocation(location.search, current.section, current.sub)} />
+  ) : (
+    <SettingsPage
+      location={current}
+      onLocation={setCurrent}
+      initialContentOpen={resolveSettingsLocation(location.search) !== null}
+    />
+  );
+}
+
+function SettingsRouteHandoff({ search }: { search: string }) {
+  const navigate = useNavigate();
+  React.useLayoutEffect(() => {
+    openSettingsDialog(search);
+    // 有站内上一页则退回(模态盖在用户原本所在的页面上),直达则落到首页。整页切位置时
+    // 用 replace 改写过地址栏,location.key 不再可靠;React Router 在 history.state 记的
+    // 栈序号 idx 才是"站内是否有上一页"的真值——误判会让 navigate(-1) 跳出应用。
+    const idx = (window.history.state as { idx?: number } | null)?.idx ?? 0;
+    if (idx > 0) navigate(-1);
+    else navigate("/", { replace: true });
+    // 只在挂载时交接一次;search 随后的变化与本次交接无关。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return <div className="h-svh bg-background" />;
+}
+
+function SettingsPage({
+  location,
+  onLocation,
+  initialContentOpen,
+}: {
+  location: SettingsLocation;
+  onLocation: (location: SettingsLocation) => void;
+  initialContentOpen: boolean;
+}) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const streamedSettings = useSettingsStore((state) => state.settings);
-  const setStreamedSettings = useSettingsStore((state) => state.setSettings);
-  const [settings, setSettings] = React.useState<Settings | null>(streamedSettings);
-  const [section, setSection] = React.useState<Section>("general");
+  const { settings, setSettings } = useSettingsSnapshot();
   // issue(1.4.1 反馈):手机浏览器访问时设置页只剩左栏可见——固定 w-64+flex-1 双栏
   // 在窄屏下内容区被挤出且 overflow-hidden 不可滑。窄屏改钻取式:先导航列表,
-  // 点击进全屏内容并带返回;md 及以上被 md: 类覆盖,双栏行为不变。
-  const [mobileContentOpen, setMobileContentOpen] = React.useState(false);
-  const [logs, setLogs] = React.useState<RequestLog[]>([]);
-  const [stats, setStats] = React.useState<StatsPayload | null>(null);
+  // 点击进全屏内容并带返回。
+  const [contentOpen, setContentOpen] = React.useState(initialContentOpen);
 
-  React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const querySection = params.get("section");
-    if (querySection && navItems.some((item) => item.id === querySection)) {
-      setSection(querySection as Section);
-      setMobileContentOpen(true);
-    }
-  }, []);
-
-  React.useEffect(() => {
-    if (streamedSettings) setSettings(streamedSettings);
-  }, [streamedSettings]);
-
-  React.useEffect(() => {
-    if (settings) return;
-    api
-      .get<Settings>("settings")
-      .then(setSettings)
-      .catch((error: Error) => toast.error(error.message));
-  }, [settings]);
-
-  React.useEffect(() => {
-    if (section !== "logs") return;
-    api
-      .get<RequestLog[]>("logs")
-      .then(setLogs)
-      .catch((error: Error) => toast.error(error.message));
-  }, [section]);
-
-  // 日志问题 3:二次确认收口到 LogsSection.clearVisible(一次确认管请求+错误两类);
-  // 本回调退化为纯删除动作,绝不能再各自弹确认(双弹窗)或先删后问。
-  const clearLogs = React.useCallback(async () => {
-    try {
-      await api.delete("logs");
-      setLogs([]);
-      toast.success(t("settings:logs.cleared"));
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  }, [t]);
-
-  React.useEffect(() => {
-    if (section !== "stats") return;
-    api
-      .get<StatsPayload>("stats")
-      .then(setStats)
-      .catch((error: Error) => toast.error(error.message));
-  }, [section]);
-
-  // 返回 = 回退到进入设置前的页面(会话/首页原样返回);直接以 /settings 冷启动
-  // (无历史栈)时兜底回首页,避免 navigate(-1) 跳出应用。
-  const handleBack = React.useCallback(() => {
-    const idx = (window.history.state as { idx?: number } | null)?.idx;
-    if (typeof idx === "number" && idx > 0) {
-      navigate(-1);
-    } else {
-      navigate("/");
-    }
-  }, [navigate]);
+  // 用户主动换位置:写进共用的二级记忆,并把地址栏改写成纯位置——刷新能回到当前页,
+  // 页内一次性深链参数(providerId…)随之去掉,不会在页面重挂载时再次生效。replace 不进
+  // 历史,返回手势仍是离开设置。
+  const go = (section: SettingsTabId, sub: string | null) => {
+    const resolved = rememberSettingsLocation({ section, sub });
+    onLocation({ section, sub: resolved });
+    navigate(`/settings${withSettingsLocation("", section, resolved)}`, { replace: true });
+  };
+  const pageKey = settingsPageKey(location.section, location.sub);
+  useSettingsSearchFocus(pageKey);
 
   if (!settings) {
     return (
       <div className="flex h-svh flex-col overflow-hidden bg-background">
-        <WindowControlsBar className="mt-1.5 mr-2" />
+        <WindowControlsBar className="mt-1.5 mr-2" data-app-titlebar="" />
         <div className="flex min-h-0 flex-1 items-center justify-center text-muted-foreground">
           <Loader2 className="mr-2 size-4 animate-spin" />
-          {t("settings:providers.loading")}
+          {t("settings:common.loading")}
         </div>
       </div>
     );
   }
 
-  const updateLocal = (next: Settings) => {
-    setSettings(next);
-    setStreamedSettings(next);
-  };
+  const Page = SETTINGS_PAGES[pageKey];
+  // 停靠页(双栏独立滚动)判据与模态外壳同源(SETTINGS_DOCKED_PAGES)。
+  const docked = SETTINGS_DOCKED_PAGES.has(pageKey);
 
   return (
     <div className="flex h-svh overflow-hidden bg-background">
-      {/* 问题7(2.0.0 内测):镶边结构与主界面对齐——侧栏通顶(品牌行兼窗口拖拽区),
-          窗控条只嵌在右侧内容列顶部,不再横贯全宽把侧栏压下一条。 */}
       <aside
+        data-sidebar-surface=""
+        data-app-titlebar=""
         className={cn(
-          "w-full flex-col border-r border-divider bg-sidebar text-sidebar-foreground md:w-64",
-          mobileContentOpen ? "hidden md:flex" : "flex",
+          "w-full flex-col bg-sidebar text-sidebar-foreground",
+          contentOpen ? "hidden" : "flex",
         )}
       >
-        {/* border-divider:用比 --border 更淡的分界色,让区域分隔退到背景里。
-            问题7回访:品牌行(Logo+RikkaHub,SidebarBrandRow 三页同源)延续主界面设计,
-            pt-1 使品牌行距顶 4px——与主界面(SidebarHeader p-2 + -mt-1)同一几何;
-            下方动作行放返回键+分区标题(text-sm font-semibold,与旧版大标题同级,
-            勿降为小字)。两行都是拖拽区(放行选择器覆盖 button 等交互元素)。 */}
+        {/* 品牌行(SidebarBrandRow 三页同源)+ 返回键与设置标题;两行都是窗口拖拽区
+            (放行选择器已覆盖 asChild Link 的 <a>)。 */}
         <div className="border-b border-divider px-4 pb-3 pt-1">
           <SidebarBrandRow />
           <div className="mt-2 flex items-center gap-2" {...windowDragRegionProps()}>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              onClick={handleBack}
-              aria-label={t("settings:nav.back")}
-            >
-              <ArrowLeft className="size-4" />
+            <Button asChild size="icon-sm" variant="ghost">
+              <Link to="/" aria-label={t("settings:nav.back")}>
+                <ArrowLeft className="size-4" />
+              </Link>
             </Button>
             <div className="text-sm font-semibold">{t("settings:nav.subtitle")}</div>
           </div>
         </div>
-        <nav className="space-y-1 p-2">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = item.id === section;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={cn(
-                  "relative flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition-all duration-200",
-                  active
-                    ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
-                    : "text-sidebar-foreground hover:bg-sidebar-accent/70",
-                  active &&
-                    "before:absolute before:left-0 before:top-1/2 before:h-5 before:w-[3px] before:-translate-y-1/2 before:rounded-r-full before:bg-sidebar-primary",
-                )}
-                onClick={() => {
-                  setSection(item.id);
-                  setMobileContentOpen(true);
-                }}
-              >
-                <Icon
-                  className={cn(
-                    "size-4 transition-colors",
-                    active ? "text-sidebar-primary" : "text-muted-foreground",
-                  )}
-                />
-                {t(item.labelKey)}
-                {/* 专题10-⑥:代理运行态小绿点——打开设置任意分区即可看到,不必点进代理页 */}
-                {item.id === "proxy" && <ProxyNavDot />}
-              </button>
-            );
-          })}
-        </nav>
+        <div className="flex min-h-0 flex-1 flex-col pt-2">
+          <SettingsSidebarNav
+            active={location.section}
+            onSelect={(next) => {
+              go(next, useSettingsDialogStore.getState().subBySection[next] ?? null);
+              setContentOpen(true);
+            }}
+            onLocate={(section, sub) => {
+              go(section, sub);
+              setContentOpen(true);
+            }}
+            listClassName="px-2 pb-2"
+          />
+        </div>
       </aside>
-      <div className={cn("min-w-0 flex-1 flex-col", mobileContentOpen ? "flex" : "hidden md:flex")}>
-        {/* I1:无边框窗口拖拽区 + 窗控钮(仅内容列;侧栏顶部由品牌行承担)。
-            mt-1.5/mr-2 对齐主界面 SidebarInset 的 pt-1.5/pr-2:窗控钮三页同一坐标。 */}
-        <WindowControlsBar className="mt-1.5 mr-2" />
-        <main className="min-h-0 flex-1">
-        <ScrollArea className="h-full">
-          <div className="mx-auto w-full max-w-5xl px-6 py-6">
-            {/* 窄屏内容页头:返回导航列表 + 当前分区名(md 起隐藏) */}
-            <div className="mb-4 flex items-center gap-2 md:hidden">
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                aria-label={t("settings:nav.back")}
-                onClick={() => setMobileContentOpen(false)}
-              >
-                <ArrowLeft className="size-4" />
-              </Button>
-              <span className="text-sm font-semibold">
-                {t(navItems.find((item) => item.id === section)?.labelKey ?? "")}
-              </span>
+      <div
+        className={cn(
+          "min-w-0 flex-1 flex-col bg-[var(--ds-surface-200)] text-foreground",
+          contentOpen ? "flex" : "hidden",
+        )}
+      >
+        <WindowControlsBar className="mt-1.5 mr-2" data-app-titlebar="" />
+        <SettingsPageHeader
+          key={`header:${location.section}`}
+          section={location.section}
+          sub={location.sub}
+          onSub={(sub) => go(location.section, sub)}
+          className="pt-2"
+          leading={
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              className="-ml-2 shrink-0"
+              aria-label={t("settings:nav.back")}
+              onClick={() => setContentOpen(false)}
+            >
+              <ArrowLeft className="size-4" />
+            </Button>
+          }
+        />
+        <main className="flex min-h-0 flex-1 flex-col">
+          {docked ? (
+            // 停靠页不走 Radix ScrollArea(其 display:table 内容层掐断栏内滚动的高度链),
+            // 定高 + overflow 收口的容器让 Split 栏内滚动接管。窄屏钻取式下 Split 堆叠成
+            // 单栏、栏内滚动类不生效(@2xl 以下),堆叠内容的滚动靠 min-h-0 撑出来的这根
+            // 容器滚动条——双栏宽时 Split 定高占满、容器本身无溢出,滚动条不出现。
+            <div
+              key={pageKey}
+              id={SETTINGS_PAGE_PANEL_ID}
+              role={location.sub ? "tabpanel" : undefined}
+              className="mx-auto min-h-0 w-full max-w-5xl animate-in fade-in-0 overflow-y-auto px-6 pt-1 pb-8 duration-(--ds-duration-fast) ease-(--ds-ease-swift) motion-reduce:animate-none"
+            >
+              <Page settings={settings} onSettings={setSettings} />
             </div>
-            {section === "general" && (
-              <GeneralSection settings={settings} onSettings={updateLocal} />
-            )}
-            {section === "providers" && (
-              <ProvidersSection settings={settings} onSettings={updateLocal} />
-            )}
-            {section === "models" && (
-              <DefaultModelsSection settings={settings} onSettings={updateLocal} />
-            )}
-            {section === "assistants" && (
-              <AssistantsSection settings={settings} onSettings={updateLocal} />
-            )}
-            {section === "search" && <SearchSection settings={settings} onSettings={updateLocal} />}
-            {section === "mcp" && (
-              <McpExtensionsSection settings={settings} onSettings={updateLocal} />
-            )}
-            {section === "speech" && <SpeechSection settings={settings} onSettings={updateLocal} />}
-            {section === "memory" && <MemorySection settings={settings} onSettings={updateLocal} />}
-            {section === "data" && <DataSection settings={settings} onSettings={updateLocal} />}
-            {section === "stats" && <StatsSection stats={stats} />}
-            {section === "logs" && (
-              <>
-                <LogsSection logs={logs} onClear={clearLogs} />
-              </>
-            )}
-            {section === "proxy" && <ProxySection settings={settings} onSettings={updateLocal} />}
-            {section === "donate" && <DonateSection />}
-            {section === "about" && <AboutSection />}
-          </div>
-        </ScrollArea>
+          ) : (
+            <ScrollArea key={pageKey} className="h-full">
+              <div
+                id={SETTINGS_PAGE_PANEL_ID}
+                role={location.sub ? "tabpanel" : undefined}
+                className="mx-auto w-full max-w-5xl px-6 pt-1 pb-8"
+              >
+                <Page settings={settings} onSettings={setSettings} />
+              </div>
+            </ScrollArea>
+          )}
         </main>
       </div>
     </div>
   );
 }
-

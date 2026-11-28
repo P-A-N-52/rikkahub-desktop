@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.2'
+          bun-version: '1.4.5'
       - uses: ./.github/actions/restore-pi
       - name: Capture public model inputs once for both architectures
         run: bun run pc-server/scripts/model-catalog.ts generate
@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.2'
+          bun-version: '1.4.5'
       - uses: ./.github/actions/restore-pi
       - uses: actions/download-artifact@v8
         with:

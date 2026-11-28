@@ -7,20 +7,24 @@ import { describe, expect, test } from "bun:test";
 import {
   apiContentFromParts,
   appendAssistantApiMessages,
+  chatCompletionsWireMessages,
   claudeBlocksFromUiParts,
   claudeContentFromApiContent,
   dataUrlForMessageUrl,
   documentPartsFirst,
   groupAssistantPartsByToolBoundary,
+  googleFunctionDeclarations,
   isModelAllowTemperature,
-  parseDataUrl,
   reasoningPayloadForProvider,
   responseApiContentFromUiParts,
+  responseApiFunctionTool,
   responseApiMessagesFromUiMessages,
   shouldUseExternalWebSearch,
   supportsInputModality,
+  toolResultApiMessage,
 } from "./message-builder";
 import type { MessagePart, Model, Provider } from "../foundation/types";
+import { parseDataUrl } from "../foundation/utils";
 
 const textModel = { inputModalities: ["TEXT"] } as unknown as Model;
 const visionModel = { inputModalities: ["TEXT", "IMAGE"] } as unknown as Model;
@@ -165,6 +169,55 @@ describe("supportsInputModality", () => {
   });
 });
 
+// Gemini functionDeclarations.parameters 是 OpenAPI 子集,只认少数 JSON Schema 关键字;
+// 开源 MCP 工具 schema 越来越常用高级校验关键字(安卓 4391d5a5 加 propertyNames,#1935),
+// 逐个补齐清单并锁行为——清单缺一个,撞上的工具就整条请求 400。
+describe("googleFunctionDeclarations — 不兼容 schema 关键字剥离", () => {
+  const mcpTool = (parameters: unknown) => ({
+    type: "function",
+    function: { name: "run_job", description: "d", parameters },
+  });
+
+  test("propertyNames/const/format/additionalProperties/enum 等全清单递归剥除;properties/items 下行", () => {
+    const declarations = googleFunctionDeclarations([
+      mcpTool({
+        type: "object",
+        properties: {
+          trigger: { type: "string", minLength: 3 },
+          nested: {
+            type: "object",
+            properties: { key: { type: "string", format: "date-time" } },
+            propertyNames: { type: "string", pattern: "^[a-z]+$" },
+            additionalProperties: false,
+          },
+          items: { type: "array", items: { type: "string", const: "fixed" } },
+          amount: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 10 },
+        },
+        enum: ["a", "b"],
+      }),
+    ]);
+    const params = declarations[0]!.parameters as Record<string, any>;
+    expect(params.propertyNames).toBeUndefined();
+    expect(params.enum).toBeUndefined();
+    expect(params.properties.nested.propertyNames).toBeUndefined();
+    expect(params.properties.nested.additionalProperties).toBeUndefined();
+    expect(params.properties.nested.properties.key.format).toBeUndefined();
+    expect(params.properties.items.items.const).toBeUndefined();
+    expect(params.properties.amount.exclusiveMinimum).toBeUndefined();
+    expect(params.properties.amount.exclusiveMaximum).toBeUndefined();
+    // 兼容关键字原样保留:模型仍能看到类型与约束语义。
+    expect(params.properties.trigger).toEqual({ type: "string", minLength: 3 });
+    expect(params.properties.nested.properties.key.type).toBe("string");
+  });
+
+  test("无关键字命中的 schema 原样透传;无 parameters 工具落空 schema", () => {
+    const clean = { type: "object", properties: { q: { type: "string" } }, required: ["q"] };
+    const declarations = googleFunctionDeclarations([mcpTool(clean), { type: "function", function: { name: "no_args", description: "d" } }]);
+    expect((declarations[0] as any).parameters).toEqual(clean);
+    expect((declarations[1] as any).parameters).toEqual({ type: "object", properties: {} });
+  });
+});
+
 // issue10:Gemini 经 OpenAI 兼容层(官方 /openai 端点、各类中转网关)时,必须显式
 // 请求 extra_body.google.thinking_config.include_thoughts,否则上游不回传思维链。
 describe("reasoningPayloadForProvider — Gemini via OpenAI 兼容层", () => {
@@ -273,10 +326,18 @@ describe("reasoningPayloadForProvider — Moonshot Kimi 代际", () => {
     const relay = { type: "openai", baseUrl: "https://relay.example.com/v1", apiKey: "k" } as unknown as Provider;
     expect(reasoningPayloadForProvider(relay, m("kimi-k3"), "medium")).toEqual({ reasoning_effort: "high" });
     expect(reasoningPayloadForProvider(relay, m("kimi-k3"), "xhigh")).toEqual({ reasoning_effort: "max" });
+    // K3 官方不收 none:off 仍映 low(此判定先于下方 none 放行,K3 例外不受影响)。
     expect(reasoningPayloadForProvider(relay, m("kimi-k3"), "off")).toEqual({ reasoning_effort: "low" });
     expect(reasoningPayloadForProvider(relay, m("kimi-k3"), "auto")).toEqual({});
     // 非 K3 模型经中转不受影响,档位原样透传(既有兜底行为)。
     expect(reasoningPayloadForProvider(relay, m("some-model"), "medium")).toEqual({ reasoning_effort: "medium" });
+  });
+
+  test("completions off→none 原样传,不再钳 low(官方 GPT-5.1+ 起收 none;安卓 40426e93 同步)", () => {
+    const relay = { type: "openai", baseUrl: "https://relay.example.com/v1", apiKey: "k" } as unknown as Provider;
+    expect(reasoningPayloadForProvider(relay, m("some-model"), "off")).toEqual({ reasoning_effort: "none" });
+    expect(reasoningPayloadForProvider(relay, m("some-model"), "auto")).toEqual({});
+    expect(reasoningPayloadForProvider(relay, m("some-model"), "max")).toEqual({ reasoning_effort: "max" });
   });
 
   test("温度禁发:K2.5+ 采样参数官方固定(跨 host 生效);旧 kimi 与其他模型不受影响", () => {
@@ -372,13 +433,28 @@ describe("reasoningPayloadForProvider — 2026-09 新格式方言", () => {
     });
   });
 
-  test("百炼:qwen 系发 thinking_budget;直供 kimi-k3 官方不支持该参数,只发开关", () => {
+  test("百炼分代:qwen3.8 走 reasoning_effort;直供 kimi-k3 开关+effort;旧系 enable_thinking+budget", () => {
+    // qwen3.8 系(2026-10 官方):effort 推荐控制面,档位收拢(max/high→xhigh、minimal→low),
+    // off 发 none(这代思考可关),auto 不发;旧参数与 effort 互斥,绝不并发。
+    expect(reasoningPayloadForProvider(dashscope, model("qwen3.8-max"), "max")).toEqual({ reasoning_effort: "xhigh" });
+    expect(reasoningPayloadForProvider(dashscope, model("qwen3.8-flash"), "minimal")).toEqual({ reasoning_effort: "low" });
+    expect(reasoningPayloadForProvider(dashscope, model("qwen3.8-2.4t-a95b"), "medium")).toEqual({ reasoning_effort: "medium" });
+    expect(reasoningPayloadForProvider(dashscope, model("qwen3.8-max"), "off")).toEqual({ reasoning_effort: "none" });
+    expect(reasoningPayloadForProvider(dashscope, model("qwen3.8-max"), "auto")).toEqual({});
+    // 直供 kimi-k3:enable_thinking 开关(官方支持 false 关思考)+effort 档位(max/high/low)。
+    expect(reasoningPayloadForProvider(dashscope, model("kimi-k3"), "high")).toEqual({
+      enable_thinking: true,
+      reasoning_effort: "high",
+    });
+    expect(reasoningPayloadForProvider(dashscope, model("kimi-k3"), "off")).toEqual({ enable_thinking: false });
+    // Qwen3~3.7/VL 混合思考系:文档未废弃旧参数,维持 enable_thinking+thinking_budget。
     expect(reasoningPayloadForProvider(dashscope, model("qwen3-max"), "high")).toEqual({
       enable_thinking: true,
       thinking_budget: 8000,
     });
-    expect(reasoningPayloadForProvider(dashscope, model("kimi-k3"), "high")).toEqual({
+    expect(reasoningPayloadForProvider(dashscope, model("qwen3.5-397b-a17b"), "low")).toEqual({
       enable_thinking: true,
+      thinking_budget: 1000,
     });
   });
 });
@@ -465,6 +541,91 @@ describe("responseApiMessagesFromUiMessages — 历史 reasoning 项方言（202
     const assistantTurn = items.find((item) => Array.isArray(item.tool_calls))!;
     const toolCalls = assistantTurn.tool_calls as Array<{ function: { arguments: string } }>;
     expect(toolCalls[0]!.function.arguments).toBe("{}");
+  });
+});
+
+// tool 消息内部字段不上网线(安卓 6e98691c 同步移除 name;PC 追加剥 _rikkahub_tool_output_parts):
+// name 是部分严格网关 400 的来源,内部 parts 会随 JSON.stringify 原样泄漏到第三方请求体。
+// 内部形态保留 name/完整 parts 供协议转换层消费(Google functionResponse / Claude 富媒体投影),
+// 出线投影只剥字段、不动其他消息——两条纪律分立锁定。
+describe("chatCompletionsWireMessages — tool 消息内部字段出线剥离", () => {
+  const internalToolMessage = {
+    role: "tool",
+    name: "search_web",
+    tool_call_id: "call_1",
+    content: "result text",
+    _rikkahub_tool_output_parts: [{ type: "image", url: "data:image/png;base64,AAAA" }],
+  };
+
+  test("role:tool 消息剥 name 与 _rikkahub_tool_output_parts,其余字段原样保留", () => {
+    const wire = chatCompletionsWireMessages([internalToolMessage as never]);
+    expect(wire).toHaveLength(1);
+    expect(wire[0]).toEqual({ role: "tool", tool_call_id: "call_1", content: "result text" });
+    const serialized = JSON.stringify(wire[0]);
+    expect(serialized).not.toContain("search_web");
+    expect(serialized).not.toContain("_rikkahub");
+    expect(serialized).not.toContain("base64");
+  });
+
+  test("非 tool 消息(user/assistant/system)逐字透传,不受投影影响", () => {
+    const untouched = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok", tool_calls: [{ id: "call_1", type: "function", function: { name: "search_web", arguments: "{}" } }] },
+    ];
+    expect(chatCompletionsWireMessages(untouched as never)).toEqual(untouched);
+  });
+
+  test("原始内部数组不被就地修改(三条出线共享同一份 messagesForApi)", () => {
+    const messages = [internalToolMessage as never];
+    chatCompletionsWireMessages(messages);
+    expect((messages[0] as Record<string, unknown>).name).toBe("search_web");
+    expect(Array.isArray((messages[0] as Record<string, unknown>)._rikkahub_tool_output_parts)).toBe(true);
+  });
+
+  test("内部形态完整闭环:toolResultApiMessage 携带 name 与完整 parts 供转换层消费", () => {
+    const msg = toolResultApiMessage({
+      type: "tool",
+      toolCallId: "call_2",
+      toolName: "mcp__fetch",
+      input: "{}",
+      output: [{ type: "text", text: "done" }],
+    } as never);
+    expect(msg).toEqual({
+      role: "tool",
+      name: "mcp__fetch",
+      tool_call_id: "call_2",
+      content: "done",
+      _rikkahub_tool_output_parts: [{ type: "text", text: "done" }],
+    });
+  });
+});
+
+// Responses 函数工具显式关 strict(安卓 a6dbb8cd 同步,#1990):不带 strict 时
+// Responses 按严格模式处理,schema 可选字段全变必填,模型硬填默认值致参数校验失败。
+// 单源投影 responseApiFunctionTool(orchestrator 流式/非流式两出口共用)。
+describe("responseApiFunctionTool — strict:false 显式声明", () => {
+  test("声明带 strict:false,四个字段齐备", () => {
+    const tool = responseApiFunctionTool({
+      function: {
+        name: "get_weather",
+        description: "Get weather",
+        parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+      },
+    });
+    expect(tool).toEqual({
+      type: "function",
+      name: "get_weather",
+      description: "Get weather",
+      parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+      strict: false,
+    });
+  });
+
+  test("参数缺省时兜底空 schema,不因 undefined 出线(Responses 拒非法 parameters)", () => {
+    const tool = responseApiFunctionTool({ function: { name: "noop" } });
+    expect(tool.parameters).toEqual({ type: "object", properties: {} });
+    expect(tool.strict).toBe(false);
   });
 });
 

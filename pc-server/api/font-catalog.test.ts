@@ -45,7 +45,7 @@ async function fixture(mode: HelperMode) {
   writeFileSync(join(dataDir, "models-dev-cache.json"), "{}");
   writeFileSync(join(dataDir, "state.json"), JSON.stringify({ settings: { proxyConfig: { mode: "direct" } } }));
   setMode(mode);
-  writeFileSync(helper, `#!${process.execPath}
+  writeFileSync(helper, `#!/usr/bin/env bun
 import { appendFileSync, readFileSync } from "node:fs";
 if (!process.argv.includes("--list-system-fonts")) process.exit(9);
 const config = JSON.parse(readFileSync(${JSON.stringify(control)}, "utf8"));

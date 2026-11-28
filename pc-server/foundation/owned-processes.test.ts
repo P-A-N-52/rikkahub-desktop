@@ -153,7 +153,7 @@ describe("owned process shutdown", () => {
       console.log(JSON.stringify({ gone, starts: readFileSync("starts", "utf8").trim().split("\\n").length, rejected: results.filter(r => r.status === "rejected").length }));
     `, (dir) => {
       const path = join(dir, "espeak-ng");
-      writeFileSync(path, `#!${process.execPath}\nimport { appendFileSync } from "node:fs"; appendFileSync("starts", process.pid + "\\n"); process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`);
+      writeFileSync(path, `#!/usr/bin/env bun\nimport { appendFileSync } from "node:fs"; appendFileSync("starts", process.pid + "\\n"); process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`);
       chmodSync(path, 0o755);
     });
     expect(result).toEqual({ gone: true, starts: 1, rejected: 3 });
@@ -162,9 +162,16 @@ describe("owned process shutdown", () => {
   test("extraction shutdown closes its queue before killed workers can pump replacements", async () => {
     const result = await isolated(`
       import { appendFileSync, existsSync, readFileSync } from "node:fs";
-      if (process.env.RIKKAHUB_EXTRACT_WORKER === "1") {
+      const role = "--rikkahub-role=extract-worker";
+      if (Bun.argv[2] === role) {
         appendFileSync("starts", process.pid + "\\n"); process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);
       } else {
+        // Keep the real role argument and retained child handle; only replace
+        // the extraction workload with a deterministic waiting fixture.
+        const nativeSpawn = Bun.spawn.bind(Bun);
+        Bun.spawn = (options, other) => options.cmd?.[2] === role
+          ? nativeSpawn({ ...options, cmd: [process.execPath, Bun.argv[1], role] })
+          : nativeSpawn(options, other);
         const { ensureExtractedTextAsync, getExtractionStatus, shutdownExtractions } = await import(${JSON.stringify(join(serverDir, "files/extraction.ts"))});
         const entries = [1, 2, 3, 4].map(id => ({ id, path: "fixture.pdf", fileName: "fixture.pdf", mime: "application/pdf", size: 1 }));
         for (const entry of entries) ensureExtractedTextAsync(entry);

@@ -18,6 +18,9 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { error, json, readJson } from "./request";
 import { state } from "../persistence/json-store";
 import { updateSettings } from "../app-config";
+import { isLoopbackHostname } from "../foundation/port-binding";
+import { OAUTH_FLOWS, oauthFlowFor } from "../model-providers/auth/flows";
+import type { OAuthFlowId } from "../foundation/types";
 
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天，前端 localStorage 按 expiresAt 自行过期
 const TOKEN_PREFIX = "v1";
@@ -168,11 +171,49 @@ export function webPasswordConfigured(): boolean {
 /** 下发前端前剥掉认证敏感字段。webPasswordHash 是认证者(非凭证):泄露它在暴力破解前
  *  即可冒充访问全部数据,代价高于 providers 的 apiKey(那些是凭证,本明文下发——可信本地
  *  UI 模型)。故 settings 的 GET/SSE 两个暴露面统一经此净化;state.json 与备份不受影响
- *  (它们读 state.settings 原值,不经这里)。 */
+ *  (它们读 state.settings 原值,不经这里)。
+ *
+ *  订阅供应商(方案 §3):oauth.credential 含长效 refresh token,是「值单向进不出」的凭证
+ *  (Cherry/dsh 同款纪律)——剥成 oauthStatus 安全视图,前端只见登录态/账号/过期,不见 token。 */
 export function stripAuthSecrets<T>(settings: T): T {
   if (settings == null || typeof settings !== "object") return settings;
   const copy = { ...(settings as Record<string, unknown>) };
   delete copy.webPasswordHash;
+  if (Array.isArray(copy.providers)) {
+    copy.providers = copy.providers.map((p: any) => {
+      if (!p || typeof p !== "object") return p;
+      // oauthStatus 是这里现算的派生视图,不是存储字段——旧版 settings/provider POST 曾把前端
+      // 回传的视图原样落进 state,登出后残留 signedIn:true。无论 state 里有没有,一律丢弃重算。
+      const { oauth, oauthStatus: _persisted, ...rest } = p;
+      // 订阅供应商(authMode:"oauth"):凭证永不下发。有 oauth 行 → 剥成 oauthStatus 安全视图;
+      // 无 oauth 行(未登录)→ 也发安全视图(signedIn:false):登录卡要在首登前挂「仅工作区/
+      // 合规」提示、聊天选择器要按 chatCapable 过滤,flow 经预置 UUID 反查(查不到给空串)。
+      if (oauth == null) {
+        if (p.authMode !== "oauth") return rest;
+        const flow = oauthFlowFor(p);
+        return {
+          ...rest,
+          oauthStatus: {
+            signedIn: false,
+            flow: flow?.id ?? "",
+            chatCapable: flow?.chatCapable !== false,
+          },
+        };
+      }
+      const credential = (oauth?.credential ?? {}) as Record<string, unknown>;
+      return {
+        ...rest,
+        oauthStatus: {
+          signedIn: true,
+          flow: oauth.flow,
+          signedInAt: oauth.signedInAt,
+          expiresAt: typeof credential.expires === "number" ? credential.expires : undefined,
+          accountId: typeof credential.accountId === "string" ? credential.accountId : undefined,
+          chatCapable: OAUTH_FLOWS[oauth.flow as OAuthFlowId]?.chatCapable !== false,
+        },
+      };
+    });
+  }
   return copy as T;
 }
 
@@ -235,10 +276,9 @@ export function handleWebAuthStatus(): Response {
 
 /** 启动时提示：绑定了非回环地址却没配密码 → 全部数据对同网络裸奔，必须让用户知道。 */
 export function warnIfExposedWithoutAuth(bindHostname: string): void {
-  const loopback = bindHostname === "127.0.0.1" || bindHostname === "localhost" || bindHostname === "::1";
-  if (loopback || webAuthEnabled()) return;
+  if (isLoopbackHostname(bindHostname) || webAuthEnabled()) return;
   console.warn(
     "[security] 服务绑定在 " + bindHostname + " 且未设置访问密码：同一网络内任何设备都能读取全部会话与 API Key。" +
-    "可在设置 → 数据中设置访问密码,或通过 --password <密码> / 环境变量 RIKKAHUB_PASSWORD 注入。",
+    "可在 设置 → 数据管理 → Web 服务 中设置访问密码,或通过 --password <密码> / 环境变量 RIKKAHUB_PASSWORD 注入。",
   );
 }

@@ -3,6 +3,7 @@
 
 import type { Settings } from "./settings";
 import type { MessagePart } from "./parts";
+import type { ConversationExtensionSelection } from "../../assistants/extension-selection";
 
 export * from "./parts";
 export * from "./dto";
@@ -28,6 +29,28 @@ export interface Model {
   manuallyAdded?: boolean;
 }
 
+// ── 订阅制供应商登录(OAuth)────────────────────────────────────────────────
+// 授权流标识,与 pi-ai 内建 provider id 同名(openai-codex 等)——是跨「我们 / pi /
+// dsh 的 llm-pi-ai/<id> record」三方的公共键。credential 存 pi-ai OAuthCredential
+// 原样 opaque JSON(含 access/refresh/expires 及厂商扩展字段),刷新权唯一在核心
+// (model-providers/auth/),引擎只拿短命 access。
+// (openrouter 的订阅形态是余额制而非订阅,不纳入;flow 登记表见 model-providers/auth/flows.ts)
+export type OAuthFlowId =
+  | "openai-codex"
+  | "openai-chatgpt"
+  | "kimi-coding"
+  | "github-copilot"
+  | "xai"
+  | "anthropic";
+
+export interface ProviderOAuth {
+  flow: OAuthFlowId;
+  /** pi-ai OAuthCredential 原样 opaque JSON。refresh token 是长效凭证:永不下发前端
+   *  (stripAuthSecrets 剥成 oauthStatus)、PC→APP 导出剥离(不扩散到移动端 zip)。 */
+  credential: Record<string, JsonValue>;
+  signedInAt: number;
+}
+
 export interface Provider {
   type: "openai" | "google" | "claude";
   id: string;
@@ -37,9 +60,17 @@ export interface Provider {
   shortDescription: string;
   description: string;
   apiKey: string;
+  // 订阅制登录:缺省 "apiKey"(老数据零感知);"oauth" 时凭证在 oauth、apiKey 恒为空。
+  // Provider.type 枚举不变(跨端共享,备份契约),Codex=openai+useResponseApi、Kimi/Claude=claude。
+  authMode?: "apiKey" | "oauth";
+  oauth?: ProviderOAuth;
   baseUrl: string;
   chatCompletionsPath?: string;
   useResponseApi?: boolean;
+  // 对齐安卓 ProviderSetting.Google.useInteractionsApi(APP 2.5.6 2cd62ad2):google 型
+  // 供应商走 Interactions API(POST /interactions,GA 2026-06)的开关,默认关(缺省/
+  // false 走 generateContent)。跨端共享字段:APP 同名 boolean 默认 false,形状无超界。
+  useInteractionsApi?: boolean;
   // 对齐安卓 ProviderSetting.responsesPath(commit §2.3):Responses API 的请求路径,
   // 默认 /responses,仅 useResponseApi 开启时生效。Azure/自建网关把 Responses 挂在
   // 非标准路径时由用户改这里;留空回落 /responses。与 chatCompletionsPath 同语义、
@@ -51,12 +82,20 @@ export interface Provider {
   includeHistoryReasoning?: boolean;
   promptCaching?: boolean;
   promptCacheTtl?: "5m" | "1h";
+  // 「缓存预热」(方案 §5.17.3):工作区会话一轮之内在缓存到期前重发一次请求续期。三态,不填 = 官方端点与 Claude
+  // 订阅开、其余关(model-providers/prompt-cache-defaults.ts)。桌面端独有字段,APP 端解析时忽略。
+  promptCacheWarming?: boolean;
   // 专题12:OpenAI 系请求附带 prompt_cache_key=会话ID,官方端据此把同一会话路由到
   // 同一缓存分片提高命中率(codex 同款)。第三方兼容端可能不识别该字段报 400,
   // 故做成 provider 级开关,默认关。
   promptCacheKey?: boolean;
   testPassed?: boolean;
   testPassedAt?: number;
+  // 供应商级自定义请求头(对齐 APP #1952/ProviderSetting.customHeaders,APP 同名字段
+  // 默认空列表):对该供应商的全部请求(对话/辅助/图像/模型列表/余额/连通性测试)生效,
+  // 优先级最低——助手/模型层同名头覆盖。跨端共享字段:条目形状 {name,value} 与 APP
+  // CustomHeader 一致,备份互通零超界。
+  customHeaders?: JsonValue[];
   models: Model[];
   balanceOption: {
     enabled: boolean;
@@ -153,10 +192,13 @@ export interface Assistant {
   modeInjectionIds: string[];
   lorebookIds: string[];
   enabledSkills: string[];
+  /** PC-only:本助手启用的引擎插件 id(D16,与 mcpServers / enabledSkills 同一模式;插件记录在
+   *  settings.enginePlugins)。导出给 APP 时剥离,APP→桌面端导入按助手 id 还原桌面端的值。 */
+  enginePluginIds: string[];
   enableTimeReminder: boolean;
   allowConversationSystemPrompt: boolean;
-  /** 专题9:允许"会话级"绑定提示词注入/世界书(对齐安卓 Assistant.allowConversationPromptInjection)。
-   *  开启后生效的注入 id 集来自 Conversation.modeInjectionIds/lorebookIds,完全取代助手级集合。 */
+  /** 与 APP 共用的助手字段,界面已不再提供开关(会话层选择成为常态,D19)。桌面端只在读还没固定过选择的
+   *  老会话时认它(见 extension-selection.ts 的 LEGACY-READ);导出给 APP 时原样保留存量值。 */
   allowConversationPromptInjection: boolean;
 }
 
@@ -282,8 +324,8 @@ export interface Conversation {
   isPinned: boolean;
   createAt: number;
   updateAt: number;
-  /** 专题9:会话级绑定的注入/世界书 id(仅当助手开启 allowConversationPromptInjection 时生效,
-   *  对齐安卓 Conversation.modeInjectionIds/lorebookIds)。缺省 = 空集。 */
+  /** 会话层选择里的模式注入 / 世界书 id(与 APP 共用的两列;其余几类在 extensionSelection 里)。
+   *  取数规则见 extension-selection.ts 的 effectiveSelection。 */
   modeInjectionIds?: string[];
   lorebookIds?: string[];
   /** 工作区归属(agent 模式)。null/缺省 = 对话模式。创建时绑定,不随会话迁移。
@@ -298,6 +340,9 @@ export interface Conversation {
    *  (编码器自校验,编辑/fork 后失效记录自动跳过)。仅存 PC 自有库;跨端导出
    *  白名单不含此列。 */
   engineCompactions?: JsonValue[] | null;
+  /** 会话层的拓展选择(D19,P6a.4;模式注入 / 世界书在上面两列)。null / 缺省 = 还没固定过,
+   *  取数时跟随助手当前的默认;缺的键同理。规则在 assistants/extension-selection。仅存桌面端自有库。 */
+  extensionSelection?: ConversationExtensionSelection | null;
 }
 
 // ----- 工作区(agent 模式)领域模型 -----
@@ -305,7 +350,8 @@ export interface Conversation {
 export type WorkspaceType = "managed" | "folder";
 
 /** 审批档位(§3.2):read 恒免审;confirm_each=write/edit/bash 全审批;
- *  balanced=区内写免审、bash 审批;full_access=全免审(危险命令拦截独立于档位,恒生效)。 */
+ *  balanced=区内写免审、bash 审批;full_access=全免审——连危险命令静态拦截也跳过
+ *  (runtime.ts 执行层显式排除,用户选档即知情;恒生效的只剩体积闸门与保留设备名阻断)。 */
 export type WorkspacePermissionPreset = "confirm_each" | "balanced" | "full_access";
 
 /** 运行时健康状态(计算属性,不落库):missing = 根目录丢失(对齐安卓 BROKEN 语义,不静默删记录)。 */
@@ -338,6 +384,28 @@ export interface PcWorkspaceRow {
   last_access_at: number;
 }
 
+// 引擎私有条目两表的原始行(conversations/engine-entries.ts),payload / header 是 JSON 文本。
+export interface PcEngineSessionRow {
+  conversation_id: string;
+  engine: string;
+  format: string;
+  header: string;
+}
+export interface PcEngineEntryRow {
+  conversation_id: string;
+  engine: string;
+  seq: number;
+  format: string;
+  anchor_message_id: string;
+  entry_id: string | null;
+  payload: string;
+  digest: string | null;
+}
+export interface PcEngineTablesRows {
+  sessions: PcEngineSessionRow[];
+  entries: PcEngineEntryRow[];
+}
+
 export interface RequestLog {
   id: string;
   at: number;
@@ -355,6 +423,13 @@ export interface RequestLog {
   responseBody?: string;
   responseHeaders?: Record<string, string>;
   toolName?: string;
+  /** 请求体 / 响应体的字符数(PF.4):入列时记下,正文被释放后列表与详情仍能显示大小。 */
+  requestBodyLength?: number;
+  responseBodyLength?: number;
+  /** 正文因内存预算被释放(api/logs.ts 的 LOG_BODY_BUDGET_CHARS);条目本身还在。 */
+  bodiesReleased?: boolean;
+  /** "cache_warm" = 工作区引擎续期提示缓存的重发(契约 ModelRequestRecord.purpose):日志页标「预热」,不计入统计。 */
+  purpose?: "cache_warm";
 }
 
 // 与 logs 解耦的持久化请求统计累加器。logs 已改为内存态(重启清空,对齐移动端),
@@ -411,6 +486,8 @@ export interface State {
   // B6-①a:备份导入流程的工作区暂存中转(dump format 2 的 pc_workspace 行),与 conversations
   // 同生命周期——finalize 随会话同事务灌库后 delete。仅暂存,运行时权威在活库。
   pcWorkspaces?: PcWorkspaceRow[];
+  // 备份导入流程的引擎私有条目暂存(dump format 3),同上生命周期;不写进 state.json。
+  pcEngineTables?: PcEngineTablesRows;
   files: StoredFile[];
   generatedImages: GeneratedImage[];
   logs: RequestLog[];
@@ -538,6 +615,7 @@ export interface PcConversationRow {
   workspace_id?: string | null;
   workspace_cwd?: string | null;
   engine_compactions?: string | null;
+  extension_selection?: string | null;
 }
 export interface PcMessageNodeRow {
   id: string;

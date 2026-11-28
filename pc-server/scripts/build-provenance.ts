@@ -3,8 +3,8 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlink
 import { join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 
-export const PI_COMMIT = "d981de1229ef899957bbe968bc8dcda02a21f477";
-export const BUN_VERSION = "1.4.2";
+export const PI_COMMIT = "dd30101cfc5b0609411dd80b6f93adbc14db14cf";
+export const BUN_VERSION = "1.4.5";
 export type FileRecord = { path: string; bytes?: number; sha256?: string; link?: string; executable?: boolean };
 
 export function sha256(value: Uint8Array | string): string {

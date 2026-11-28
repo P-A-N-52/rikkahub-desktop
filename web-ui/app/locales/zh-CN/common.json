@@ -9,6 +9,7 @@
     "unnamed_conversation": "未命名会话",
     "generating": "生成中",
     "awaiting_approval": "等待审批",
+    "awaiting_answer": "等待回答",
     "conversation_actions": "会话操作",
     "action_failed_retry": "操作失败，请稍后重试",
     "pin": "置顶",
@@ -27,6 +28,14 @@
     "title_update_failed": "更新标题失败",
     "cancel": "取消",
     "save": "保存",
+    "saving": "保存中…",
+    "regenerate_title_loading": "正在生成标题…",
+    "edit_profile": "编辑资料",
+    "edit_profile_description": "保存在本机，所有对话都会用到。",
+    "profile_name": "名字",
+    "profile_name_placeholder": "你的名字",
+    "profile_saved": "资料已保存",
+    "profile_save_failed": "保存资料失败",
     "move_to_assistant": "移动到助手",
     "no_available_assistants": "没有可用助手",
     "moved_to_assistant": "已移动到 {{assistant}}",
@@ -271,5 +280,19 @@
     "message": "服务正对外暴露且未设访问密码：同一网络的任何人都能读取你的会话与 API Key。",
     "action": "去设置密码",
     "dismiss": "暂时关闭"
+  },
+  "avatar_cropper": {
+    "click_to_change": "点击更换头像",
+    "reset": "恢复默认",
+    "title": "裁剪头像",
+    "description": "拖动调整位置，滚轮或滑块缩放，可旋转后保存。",
+    "zoom": "缩放",
+    "rotate_left": "左转",
+    "rotate_right": "右转",
+    "cancel": "取消",
+    "save": "保存头像",
+    "saved": "头像已保存",
+    "upload_failed": "头像上传失败",
+    "process_failed": "头像处理失败"
   }
 }

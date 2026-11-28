@@ -90,6 +90,10 @@ export function defaultSettings(): Settings {
     favoriteModels: [],
     chatModelId: DEFAULT_AUTO_MODEL_ID,
     fastModelId: DEFAULT_AUTO_MODEL_ID,
+    // 快速模型子功能开关默认开(= 历史行为):老 state 无此字段经 normalize 回填 true,
+    // 行为不变;APP 备份带来的 enableSuggestion:false 以备份为准(parsedSettings 覆盖默认)。
+    enableSuggestion: true,
+    titleGenerationEnabled: true,
     translateModeId: DEFAULT_AUTO_MODEL_ID,
     translateThinkingBudget: 0,
     imageGenerationModelId: "",
@@ -108,6 +112,10 @@ export function defaultSettings(): Settings {
     selectedTTSProviderId: DEFAULT_SYSTEM_TTS_ID,
     assistantId: assistant.id,
     providers: defaultProviders(),
+    // 预置项删除墓碑(R1-12 同款,见 model-layer.ts 字段注释):老 state 无此字段 → 空墓碑,
+    // 行为与旧版完全一致。
+    dismissedProviderIds: [],
+    dismissedAssistantIds: [],
     assistants: [
       assistant,
       {
@@ -138,6 +146,7 @@ export function defaultSettings(): Settings {
       { type: "grok", id: id(), name: "Grok", apiKey: "", customUrl: "https://api.x.ai/v1/responses", model: "grok-4-fast" },
       { type: "tinyfish", id: id(), name: "Tinyfish", apiKey: "" },
       { type: "serper", id: id(), name: "Serper", apiKey: "" },
+      { type: "deepseek", id: id(), name: "DeepSeek", apiKey: "" },
     ],
     searchCommonOptions: { resultSize: 10 },
     searchServiceSelected: 0,
@@ -186,6 +195,9 @@ export function defaultSettings(): Settings {
     preferredPort: null,
     workspaceLastPermissionPreset: null,
     shellPath: "",
+    devPiPluginPaths: [],
+    enginePlugins: [],
+    pluginMarketSources: [],
     keybindings: defaultKeybindings(process.platform === "darwin" ? "macos" : process.platform),
     // 默认开启全局记忆层(叠加注入开箱可用)。老用户迁移时由 normalizeState 的 M1 逻辑
     // 推断:若所有助手 enableMemory=false,改为 false(避免被动注入全局记忆)。

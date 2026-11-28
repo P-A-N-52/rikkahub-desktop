@@ -5,6 +5,17 @@
 // "端口出现≠可服务"的竞态,批7 R1-7 给 bootstrap 加了系统代理预热耗时后被集体暴露,
 // 统一收敛到本助手(等端口 + 轮询就绪闸门)。
 
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/** Fresh data for E2E cases that do not exercise model catalog fetching. */
+export function createE2EServerFixture(prefix: string) {
+  const dataDir = mkdtempSync(join(tmpdir(), prefix));
+  writeFileSync(join(dataDir, "models-dev-cache.json"), "{}", { flag: "wx" });
+  return { dataDir, env: { ...process.env, RIKKAHUB_PC_DATA_DIR: dataDir, RIKKAHUB_ANALYTICS: "0" } };
+}
+
 export async function waitForServerReady(proc: ReturnType<typeof Bun.spawn>, timeoutMs = 20_000): Promise<number> {
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder();

@@ -42,6 +42,52 @@ pub(crate) fn parse_port_marker(line: &str) -> Option<Result<u16, String>> {
     })
 }
 
+pub(crate) struct UiStartup {
+    pub port: u16,
+    pub origin: Url,
+    pub entry: Url,
+}
+
+#[derive(Default)]
+pub(crate) struct UiStartupMarkers {
+    origin: Option<String>,
+    entry: Option<String>,
+}
+
+impl UiStartupMarkers {
+    /// The backend writes both URLs before the port. Only use a valid pair; dev/fallback
+    /// still starts at the conventional loopback address for the reported port.
+    pub fn observe(&mut self, line: &str) -> Option<Result<UiStartup, String>> {
+        if let Some(value) = line.strip_prefix("RIKKAHUB_UI_ORIGIN:") {
+            self.origin.get_or_insert_with(|| value.trim().into());
+        } else if let Some(value) = line.strip_prefix("RIKKAHUB_UI_ENTRY:") {
+            self.entry.get_or_insert_with(|| value.trim().into());
+        }
+        parse_port_marker(line).map(|port| {
+            let port = port?;
+            let origin = self.origin.take().and_then(|value| loopback_url(&value));
+            let entry = self.entry.take().and_then(|value| loopback_url(&value));
+            let (origin, entry) = match (origin, entry) {
+                (Some(origin), Some(entry)) if origin.port_or_known_default() == Some(port)
+                    && origin.path() == "/" && origin.query().is_none() && origin.fragment().is_none() => (origin, entry),
+                _ => {
+                    let url = Url::parse(&format!("http://localhost:{port}/")).expect("valid loopback URL");
+                    (url.clone(), url)
+                }
+            };
+            Ok(UiStartup { port, origin, entry })
+        })
+    }
+}
+
+fn loopback_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    (url.scheme() == "http"
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        && url.port_or_known_default().is_some_and(|port| port != 0)
+        && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
 fn parse_dev_url(value: &str) -> Result<Url, String> {
     let url = Url::parse(value).map_err(|e| format!("Invalid desktop dev URL: {e}"))?;
     // Url normalizes an explicit :80 to no port; inspect the supplied authority so
@@ -118,6 +164,33 @@ mod tests {
             "RIKKAHUB_PORT:not-a-port",
         ] {
             assert!(parse_port_marker(line).unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn first_navigation_uses_relay_entry_without_changing_shutdown_port() {
+        let mut startup = UiStartupMarkers::default();
+        assert!(startup.observe("RIKKAHUB_UI_ORIGIN:http://localhost:17455").is_none());
+        assert!(startup.observe("RIKKAHUB_UI_ENTRY:http://localhost:8080/relay?transfer=fixture").is_none());
+        let ready = startup.observe("RIKKAHUB_PORT:17455").unwrap().unwrap();
+        assert_eq!(ready.port, 17455);
+        assert_eq!(ready.origin.as_str(), "http://localhost:17455/");
+        assert_eq!(ready.entry.as_str(), "http://localhost:8080/relay?transfer=fixture");
+    }
+
+    #[test]
+    fn incomplete_or_inconsistent_markers_fall_back_as_a_pair() {
+        for (origin, entry) in [
+            ("", "http://localhost:8080/relay"),
+            ("http://localhost:8080", "http://localhost:8080/relay"),
+            ("http://localhost:17455", "https://example.invalid/relay"),
+        ] {
+            let mut startup = UiStartupMarkers::default();
+            startup.observe(&format!("RIKKAHUB_UI_ORIGIN:{origin}"));
+            startup.observe(&format!("RIKKAHUB_UI_ENTRY:{entry}"));
+            let ready = startup.observe("RIKKAHUB_PORT:17455").unwrap().unwrap();
+            assert_eq!(ready.origin.as_str(), "http://localhost:17455/");
+            assert_eq!(ready.entry, ready.origin);
         }
     }
 

@@ -1,12 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
+import { DESKTOP_DEFAULT_PORT } from "../foundation/port-binding";
 import { nativeMacTarget } from "./build-desktop";
 
 const rootDir = resolve(import.meta.dir, "../..");
 
 export function parseDesktopDevPorts(args: string[]): { backendPort: number; frontendPort: number } {
-  const ports = { backendPort: 8080, frontendPort: 5173 };
+  const ports = { backendPort: DESKTOP_DEFAULT_PORT, frontendPort: 5173 };
   for (let index = 0; index < args.length; index += 1) {
     const [flag, inlineValue, extraValue] = args[index]!.split("=");
     const key = flag === "--backend-port" ? "backendPort" : flag === "--frontend-port" ? "frontendPort" : undefined;
@@ -110,7 +111,7 @@ export async function stopProcessGroups(children: ChildProcess[], graceMs = 5_00
 
 async function desktopDev(): Promise<void> {
   if (process.argv.includes("--help")) {
-    console.log("Usage: bun run scripts/desktop-dev.ts [--backend-port 8080] [--frontend-port 5173]");
+    console.log(`Usage: bun run scripts/desktop-dev.ts [--backend-port ${DESKTOP_DEFAULT_PORT}] [--frontend-port 5173]`);
     console.log("RIKKAHUB_PC_DATA_DIR overrides the isolated development data directory.");
     return;
   }

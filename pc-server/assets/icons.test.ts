@@ -58,12 +58,21 @@ describe("iconForName", () => {
     expect(iconForName("doubao")).toBe("doubao-color.svg");
     expect(iconForName("Ollama")).toBe("ollama.svg");
     expect(iconForName("Exa")).toBe("exa.png");
+    expect(iconForName("DeepSeek")).toBe("deepseek-color.svg");
   });
 
   test("预置供应商新类型:MiniMax/MIMO 图标命中(label 作图标键)", () => {
     // 与 APP AIIconMatcher 对齐:MiniMax→minimax-color.svg,MIMO(小米)→xiaomimimo.svg
     expect(iconForName("MiniMax")).toBe("minimax-color.svg");
     expect(iconForName("MIMO")).toBe("xiaomimimo.svg");
+  });
+
+  test("改名后的预置显示名仍命中图标:智谱/Copilot/Vercel", () => {
+    expect(iconForName("智谱")).toBe("zhipu-color.svg");
+    // GitHub Copilot 显示名精简为「Copilot」后不含 github 字串,规则须显式兜住。
+    expect(iconForName("Copilot")).toBe("github.svg");
+    expect(iconForName("GitHub Copilot")).toBe("github.svg");
+    expect(iconForName("Vercel")).toBe("vercel.svg");
   });
 
   test("腾讯混元新旗舰 hy3/hy4:裸小写 id 命中混元标(词边界防误伤)", () => {

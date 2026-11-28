@@ -170,6 +170,14 @@ export const OUTPUT_LIMIT_FACTS: readonly OutputLimitFact[] = [
     source: "OpenAI 官方模型页(gpt-6-astra / gpt-5.6-sol/terra/luna)「Max output 128K · Context 1.05M」(2026-09-17 官方截图直证)",
   },
   {
+    // Anthropic Claude Opus 5.5 / Sonnet 5.5:同步 API 128K(Batch+beta 头可到 300K,取同步保守值)。
+    // 5.5 与 4.8 同规格;5.0 系目录同值但未在本行登记前发布,一并收进(同一代定价行,官方表格并列)。
+    match: (id) => /claude-(opus|sonnet)[-._]?5([.-]5)?\b/i.test(id) || /claude-(opus|sonnet)-5-5/i.test(id),
+    cap: 128_000,
+    source:
+      "platform.claude.com/docs/en/about-claude/models/overview「Claude Opus 5.5 / Sonnet 5.5 Context 1M · Max output 128K」(2026-10-04 直抓)",
+  },
+  {
     // Anthropic Claude Opus 4.8:同步 API 128K(Batch+beta 头可到 300K,取同步保守值)。
     match: (id) => /claude-opus-4[.-]8/i.test(id),
     cap: 128_000,
@@ -333,6 +341,32 @@ export function isArkSeed2Model(modelId: string): boolean {
   return /doubao-seed-[2-9]/i.test(modelId);
 }
 
+/** DashScope 上走顶层 reasoning_effort 的 Qwen 代际(qwen3.8 全系,2026-10 官方文档
+ *  核实):thinking_summaries 世代以 effort 为推荐控制面,旧 enable_thinking+
+ *  thinking_budget 对这代不再是推荐参数(且与 effort 互斥,同发报错)。Qwen3/3.5/
+ *  3.6/3.7/VL 混合思考系文档仍按旧参数描述、未标废弃——维持 enable_thinking 路。
+ *  版本号判定:3.8 及以上走 effort,3.7 及以下走旧路(未来 3.9/4 默认跟随新口径)。 */
+export function isDashScopeEffortQwenModel(modelId: string): boolean {
+  const m = /qwen[-._]?(\d+)(?:\.(\d+))?/i.exec(modelId);
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2] ?? 0);
+  return major > 3 || (major === 3 && minor >= 8);
+}
+
+/** 方言事实:DashScope qwen3.8 系的 effort 收拢表(官方 2026-10 文档:可选
+ *  xhigh(默认)/medium/low;max/high 映射 xhigh、minimal 映射 low、none 表示关闭
+ *  思考,越界值报错)。用户档位收拢后再发,off→none(这代思考可关)。 */
+export const DASHSCOPE_QWEN38_EFFORT_BY_LEVEL = {
+  off: "none",
+  minimal: "low",
+  low: "low",
+  medium: "medium",
+  high: "xhigh",
+  xhigh: "xhigh",
+  max: "xhigh",
+} as const;
+
 /** 小米 MiMo 官方主机(api.xiaomimimo.com 与订阅制 token-plan-cn 子域):思考开关走
  *  thinking:{type}(官方 OpenAI 兼容文档 mimo.mi.com/docs/zh-CN/api/chat/openai-api,
  *  安卓 ChatCompletionsAPI L354-360 同口径)。独立谓词与主机族写法,同 isOfficialOpenAiHost。 */
@@ -352,8 +386,8 @@ export function isSiliconFlowEffortModel(modelId: string): boolean {
 // low/high（minimal 收 low、medium 收 high），非 Pro（3.5 Flash 等）全值域
 // minimal/low/medium/high。口径逐值对齐 pi getThinkingLevel（含 [RIKKAHUB PATCH:
 // budget-xhigh-max] 的 xhigh/max→high），两引擎恒同。off 不在表内：Gemini 3 思考
-// 不可关，聊天引擎 off 时查 minimal 行取最少思考（pi 上游 off→high 为已知两引擎
-// 差异，改动需扩 patch，暂记录不动）。
+// 不可关，聊天引擎 off 时查 minimal 行取最少思考；工作区经 model-bridge 对
+// Gemini 3 系不登记 off 映射（pi 原生 clamp off→minimal 发 thinkingLevel，同义收口）。
 const GEMINI3_PRO_THINKING_LEVEL_BY_LEVEL = {
   minimal: "low",
   low: "low",
@@ -376,8 +410,19 @@ export function isGemini3ProModel(modelId: string): boolean {
   return /gemini-3(?:\.\d+)?-pro/i.test(modelId);
 }
 
-/** 六档 → Gemini 3 thinking_level 官方值（按型号查对应表；未知档位保守收 high，
- *  与 pi 对未映射高档位的行为一致）。 */
+/** 走 thinkingLevel(而非 thinkingBudget)思考参数的 Gemini 系判定。Gemini 3 起官方
+ *  以 thinking_level 为推荐控制面(2.5 系仍是 thinking_budget)。Gemini 4 尚未发布,
+ *  此处按安卓 ModelRegistry.GEMINI_4 的抢先口径一并纳入——发布后模型沿用代际语义,
+ *  若届时官方改用别的参数名,这里的判定错误会在真机首测暴露,再修一处即可。
+ *  消费面:聊天引擎 Google 原生路 + OpenAI 兼容路的 gemini 分支(message-builder)。
+ *  pi 侧 0.85.1 无 gemini-4 谓词(落 budgetTokens),属两引擎已知差异,升 pi 时对齐。 */
+export function isThinkingLevelGeminiModel(modelId: string): boolean {
+  return /\bgemini[-._]?[34]\b/i.test(modelId);
+}
+
+/** 六档 → Gemini thinking_level 官方值（按型号查对应表；未知档位保守收 high，
+ *  与 pi 对未映射高档位的行为一致）。Pro 表当前仅 Gemini 3 Pro 实证,gemini-4-pro
+ *  尚无官方文档,先行按非 Pro 全值域表(发布后核对再改)。 */
 export function gemini3ThinkingLevelFor(modelId: string, level: string): string {
   const table = isGemini3ProModel(modelId) ? GEMINI3_PRO_THINKING_LEVEL_BY_LEVEL : GEMINI3_THINKING_LEVEL_BY_LEVEL;
   return (table as Record<string, string>)[level] ?? "high";
@@ -445,7 +490,14 @@ export type OpenAiThinkingSwitchProtocol =
   | "suppress";
 
 export function openAiThinkingSwitchProtocol(host: string, modelId: string): OpenAiThinkingSwitchProtocol {
-  if (host === "dashscope.aliyuncs.com") return "enable-thinking-flag";
+  if (host === "dashscope.aliyuncs.com") {
+    // qwen3.8 系:reasoning_effort 是推荐控制面(旧参数与 effort 互斥,同发报错);
+    // 直供 kimi-k3:官方明示「kimi-k3 不支持 thinking_budget」且档位走 max/high/low,
+    // effort 即强度入口;其余(qwen3~3.7/VL 混合思考系、直供 GLM 等)维持旧参数路。
+    if (isDashScopeEffortQwenModel(modelId)) return "reasoning-effort";
+    if (isKimiK3Model(modelId)) return "reasoning-effort";
+    return "enable-thinking-flag";
+  }
   if (host === "api.siliconflow.cn") {
     return SILICONFLOW_THINKING_MODELS.has(modelId) ? "enable-thinking-flag" : "suppress";
   }

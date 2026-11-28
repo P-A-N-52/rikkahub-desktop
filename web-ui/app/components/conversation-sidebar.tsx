@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { Link } from "react-router";
+import { SettingsLink } from "~/components/settings/settings-link";
 import { useTranslation } from "react-i18next";
 
 import { InfiniteScrollArea } from "~/components/extended/infinite-scroll-area";
@@ -33,7 +34,6 @@ import { AvatarCropper } from "~/components/avatar-cropper";
 import { RenameConversationDialog } from "~/components/rename-conversation-dialog";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import { SidebarBrandRow } from "~/components/sidebar-brand";
 import {
   Dialog,
   DialogContent,
@@ -242,6 +242,7 @@ const ConversationListRow = React.memo(
   }: ConversationListRowProps) => {
     const { t } = useTranslation();
     const [menuOpen, setMenuOpen] = React.useState(false);
+    const actionRef = React.useRef<HTMLButtonElement>(null);
     const [pendingAction, setPendingAction] = React.useState<string | null>(null);
     const [renameOpen, setRenameOpen] = React.useState(false);
     // 域4-1(交互审查 2A):生成中绿点升级为双态——琥珀=有工具审批在等待用户裁决,
@@ -249,6 +250,7 @@ const ConversationListRow = React.memo(
     // 窄选择器订阅本行会话的瞬态状态,压缩/重试/审批帧跳变才重渲染本行。
     const engineStatus = useConversationEngineStatus(conversation.id);
     const awaitingApproval = engineStatus?.phase === "awaiting_approval";
+    const waitingLabel = engineStatus?.dialog ? "conversation_sidebar.awaiting_answer" : "conversation_sidebar.awaiting_approval";
 
     const moveTargets = React.useMemo(
       () => assistants.filter((assistant) => assistant.id !== conversation.assistantId),
@@ -268,7 +270,7 @@ const ConversationListRow = React.memo(
         setPendingAction(actionId);
         const loadingToastId =
           actionId === "regenerate-title"
-            ? toast.loading(t("conversation_sidebar.regenerate_title_loading", "正在生成标题..."))
+            ? toast.loading(t("conversation_sidebar.regenerate_title_loading"))
             : undefined;
         try {
           await action();
@@ -293,7 +295,17 @@ const ConversationListRow = React.memo(
     );
     return (
       <SidebarMenuItem>
-        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+        <DropdownMenu
+          open={menuOpen}
+          onOpenChange={(open) => {
+            setMenuOpen(open);
+            // 菜单关闭时 Radix 把焦点还给「⋯」钮:鼠标点按留下的 :focus 会让 focus-within
+            // 常显类滞留(菜单已关「⋯」仍常显)。收回鼠标焦点,键盘焦点(:focus-visible)不动。
+            if (!open && actionRef.current?.matches(":focus:not(:focus-visible)")) {
+              actionRef.current.blur();
+            }
+          }}
+        >
           <SidebarMenuButton
             isActive={isActive}
             onClick={() => {
@@ -325,8 +337,8 @@ const ConversationListRow = React.memo(
                     "inline-block size-2 rounded-full",
                     awaitingApproval ? "animate-pulse bg-warning" : "bg-success",
                   )}
-                  aria-label={t(awaitingApproval ? "conversation_sidebar.awaiting_approval" : "conversation_sidebar.generating")}
-                  title={t(awaitingApproval ? "conversation_sidebar.awaiting_approval" : "conversation_sidebar.generating")}
+                  aria-label={t(awaitingApproval ? waitingLabel : "conversation_sidebar.generating")}
+                  title={t(awaitingApproval ? waitingLabel : "conversation_sidebar.generating")}
                 />
               )}
             </span>
@@ -336,6 +348,7 @@ const ConversationListRow = React.memo(
             <>
               <DropdownMenuTrigger asChild>
                 <SidebarMenuAction
+                  ref={actionRef}
                   showOnHover
                   aria-label={t("conversation_sidebar.conversation_actions")}
                   title={t("conversation_sidebar.conversation_actions")}
@@ -828,13 +841,13 @@ export const ConversationSidebar = React.memo(
       setProfileSaving(true);
       try {
         await saveProfile(profileName, profileAvatar);
-        toast.success(t("conversation_sidebar.profile_saved", "Profile saved"));
+        toast.success(t("conversation_sidebar.profile_saved"));
         setProfileOpen(false);
       } catch (profileError) {
         toast.error(
           profileError instanceof Error
             ? profileError.message
-            : t("conversation_sidebar.profile_save_failed", "Failed to save profile"),
+            : t("conversation_sidebar.profile_save_failed"),
         );
       } finally {
         setProfileSaving(false);
@@ -858,12 +871,9 @@ export const ConversationSidebar = React.memo(
 
     return (
       <Sidebar collapsible="offcanvas" variant="sidebar">
-        <SidebarHeader>
-          {/* 品牌行(G8/I5):只留 Logo+应用名(折叠钮已挪到用户资料行右侧);
-              I1:与右侧窗控带同属顶部窗控行,整行可拖拽窗口。
-              问题7回访:抽成 SidebarBrandRow,设置页/图像页同源延续。 */}
-          <SidebarBrandRow className="-mt-1 pl-2 pr-0.5" />
-          {/* 用户资料行(F1:按用户要求保持顶部,不学 NewMax 的用户归底);
+        <SidebarHeader className="p-2 pt-3">
+          {/* 品牌行已上移到画布顶带(conversations.tsx),此处只余头像行。
+              用户资料行(F1:按用户要求保持顶部,不做归底布局);
               I5:折叠钮居其右侧垂直居中。 */}
           <div className="flex items-center gap-1">
           <Dialog open={profileOpen} onOpenChange={setProfileOpen}>
@@ -890,18 +900,13 @@ export const ConversationSidebar = React.memo(
             </DialogTrigger>
             <DialogContent className="max-w-md">
               <DialogHeader>
-                <DialogTitle>{t("conversation_sidebar.edit_profile", "Edit profile")}</DialogTitle>
-                <DialogDescription>
-                  {t(
-                    "conversation_sidebar.edit_profile_description",
-                    "This is saved by the local PC backend and used in every chat.",
-                  )}
-                </DialogDescription>
+                <DialogTitle>{t("conversation_sidebar.edit_profile")}</DialogTitle>
+                <DialogDescription>{t("conversation_sidebar.edit_profile_description")}</DialogDescription>
               </DialogHeader>
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
                   <AvatarCropper
-                    size="default"
+                    hint={false}
                     fallbackName={profileName || userName}
                     value={profileAvatar}
                     onChange={async (avatar) => {
@@ -915,22 +920,22 @@ export const ConversationSidebar = React.memo(
                 </div>
                 <div className="space-y-2">
                   <label className="text-sm font-medium" htmlFor="profile-name">
-                    {t("conversation_sidebar.profile_name", "Name")}
+                    {t("conversation_sidebar.profile_name")}
                   </label>
                   <Input
                     id="profile-name"
                     value={profileName}
                     onChange={(event) => setProfileName(event.target.value)}
-                    placeholder={t("conversation_sidebar.profile_name_placeholder", "Your name")}
+                    placeholder={t("conversation_sidebar.profile_name_placeholder")}
                   />
                 </div>
               </div>
               <DialogFooter>
                 <Button variant="outline" onClick={() => setProfileOpen(false)}>
-                  {t("common:cancel", "Cancel")}
+                  {t("conversation_sidebar.cancel")}
                 </Button>
                 <Button onClick={() => void handleProfileSave()} disabled={profileSaving}>
-                  {profileSaving ? t("common:saving", "Saving") : t("common:save", "Save")}
+                  {profileSaving ? t("conversation_sidebar.saving") : t("conversation_sidebar.save")}
                 </Button>
               </DialogFooter>
             </DialogContent>
@@ -940,11 +945,15 @@ export const ConversationSidebar = React.memo(
         </SidebarHeader>
         <SidebarContent className="min-h-0">
           <SidebarGroup>
-            <div className="space-y-1">
+            {/* 分组面板(SidebarSection 配方):radius-md 圆角 +
+                6px 内边距,常态无阴影;卡面色是 --sidebar-module-card-bg 单一切换点
+                (app.css):显色=surface-400(恰比侧栏卡面 surface-300 深一档),未来
+                褪色只改那个变量为 transparent——形态保留,视觉退平。 */}
+            <div className="space-y-1 rounded-[var(--ds-radius-md)] bg-[var(--sidebar-module-card-bg)] p-1.5">
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-9 w-full justify-start gap-3 rounded-[10px] px-2 font-medium text-[var(--ds-text-primary)]"
+                className="h-9 w-full justify-start gap-3 rounded-[var(--ds-radius-sm)] px-2 font-medium text-[13px] text-[var(--ds-text-primary)]"
                 onClick={onCreateConversation}
               >
                 <Plus className="size-[18px] text-[var(--ds-icon)]" strokeWidth={1.75} />
@@ -957,7 +966,7 @@ export const ConversationSidebar = React.memo(
                   <Button
                     variant="outline"
                     size="sm"
-                    className="flex-1 justify-start"
+                    className="h-9 flex-1 justify-start rounded-[var(--ds-radius-sm)] px-2 font-medium text-[13px]"
                     onClick={() => void handleBatchDelete()}
                     disabled={batchDeleting || selectedConversationIds.length === 0}
                   >
@@ -984,7 +993,7 @@ export const ConversationSidebar = React.memo(
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="h-9 w-full justify-start gap-3 rounded-[10px] px-2 font-medium text-[var(--ds-text-primary)]"
+                  className="h-9 w-full justify-start gap-3 rounded-[var(--ds-radius-sm)] px-2 font-medium text-[13px] text-[var(--ds-text-primary)]"
                   onClick={() => setSelectionMode(true)}
                   disabled={!onDeleteMany || conversations.length === 0}
                 >
@@ -1092,11 +1101,10 @@ export const ConversationSidebar = React.memo(
             }}
           >
             <DialogTrigger asChild>
-              <Button
-                variant="outline"
-                className="w-full justify-start gap-2 text-foreground"
-                type="button"
-              >
+              {/* 助手选择行复用会话行配方(同一 SidebarMenuButton):常态无边框无
+                  填充融入侧栏,悬停 on-surface 晕染与会话行同形;页脚 8px+行内 8px
+                  使头像左缘与会话标题字轨对齐。 */}
+              <SidebarMenuButton>
                 {currentAssistant ? (
                   <>
                     <UIAvatar
@@ -1105,14 +1113,16 @@ export const ConversationSidebar = React.memo(
                       name={getAssistantDisplayName(currentAssistant.name)}
                       avatar={currentAssistant.avatar}
                     />
-                    <span className="truncate">
+                    <span className="flex-1 truncate">
                       {getAssistantDisplayName(currentAssistant.name)}
                     </span>
                   </>
                 ) : (
-                  <span className="truncate">{t("conversation_sidebar.select_assistant")}</span>
+                  <span className="flex-1 truncate">
+                    {t("conversation_sidebar.select_assistant")}
+                  </span>
                 )}
-              </Button>
+              </SidebarMenuButton>
             </DialogTrigger>
             <DialogContent className="max-h-[80svh] max-w-xl overflow-hidden p-0">
               <DialogHeader className="border-b px-6 py-4">
@@ -1217,9 +1227,9 @@ export const ConversationSidebar = React.memo(
               aria-label={t("conversation_sidebar.settings", "Settings")}
               title={t("conversation_sidebar.settings", "Settings")}
             >
-              <Link to="/settings">
+              <SettingsLink>
                 <Settings className="size-4" />
-              </Link>
+              </SettingsLink>
             </Button>
 
             <Button
