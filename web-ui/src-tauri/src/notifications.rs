@@ -333,21 +333,28 @@ async fn present_or_create_notification_window(
         .parse()
         .map_err(|e| format!("Invalid notification URL: {e}"))?;
 
-    tauri::WebviewWindowBuilder::new(&app, WINDOW_LABEL, tauri::WebviewUrl::External(url))
-        .title("RikkaHub")
-        .inner_size(WIN_WIDTH_LOGICAL, WIN_DEFAULT_HEIGHT_LOGICAL)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .always_on_top(true)
-        .visible_on_all_workspaces(true)
-        .accept_first_mouse(true)
-        .skip_taskbar(true)
-        .focused(false)
-        .visible(false)
+    let builder =
+        tauri::WebviewWindowBuilder::new(&app, WINDOW_LABEL, tauri::WebviewUrl::External(url))
+            .title("RikkaHub")
+            .inner_size(WIN_WIDTH_LOGICAL, WIN_DEFAULT_HEIGHT_LOGICAL)
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .always_on_top(true)
+            .visible_on_all_workspaces(true)
+            .accept_first_mouse(true)
+            .skip_taskbar(true)
+            .focused(false)
+            .visible(false);
+    // On macOS, tao's WebviewWindow::show() calls makeKeyAndOrderFront:; keep the floating
+    // notification non-focusable so showing it never steals keyboard focus from the main window,
+    // while accept_first_mouse(true) still delivers clicks directly to the card and close button.
+    #[cfg(target_os = "macos")]
+    let builder = builder.focusable(false);
+    builder
         .build()
         .map_err(|e| format!("Failed to create notification window: {e}"))?;
 

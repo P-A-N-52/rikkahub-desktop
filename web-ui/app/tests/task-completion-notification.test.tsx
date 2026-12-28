@@ -233,6 +233,8 @@ describe("统一桌面提醒弹窗（终局完成/异常 + 待审批/待回复�
     expect(rustSrc).toContain("content_height: Option<f64>");
     expect(rustSrc).toContain("SW_SHOWNOACTIVATE");
     expect(rustSrc).toContain("SWP_NOACTIVATE");
+    expect(rustSrc).toContain(".accept_first_mouse(true)");
+    expect(rustSrc).toContain(".focusable(false)");
     expect(rustSrc).not.toContain("tauri_plugin_notification");
   });
 });
