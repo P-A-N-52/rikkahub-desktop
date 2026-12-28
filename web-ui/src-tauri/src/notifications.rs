@@ -343,6 +343,8 @@ async fn present_or_create_notification_window(
         .maximizable(false)
         .minimizable(false)
         .always_on_top(true)
+        .visible_on_all_workspaces(true)
+        .accept_first_mouse(true)
         .skip_taskbar(true)
         .focused(false)
         .visible(false)

@@ -72,47 +72,55 @@ function DialogContent({
   return (
     <DialogPortal data-slot="dialog-portal">
       <DialogOverlay className={overlayClassName} {...overlayProps} />
-      <DialogPrimitive.Content
-        data-slot="dialog-content"
-        onPointerDownOutside={(event) => {
-          if (isSonnerToastTarget(event.detail.originalEvent.target) || isSonnerToastTarget(event.target)) {
-            event.preventDefault()
-            return
-          }
-          onPointerDownOutside?.(event)
-        }}
-        onInteractOutside={(event) => {
-          const origTarget = "originalEvent" in event.detail ? event.detail.originalEvent.target : null
-          if (isSonnerToastTarget(origTarget) || isSonnerToastTarget(event.target)) {
-            event.preventDefault()
-            return
-          }
-          onInteractOutside?.(event)
-        }}
-        className={cn(
-          // 对齐 DsDialog:surface-200 暖画布 + elevation-300 多层投影 + 0.5px 白内衬微环,无硬边框,默认 420px 宽。
-          // 居中采用 CSS Positioned Layout 盒级居中(fixed inset-0 m-auto h-fit)替代 top-1/2 left-1/2 + translate(-50%,-50%):
-          //   1. 彻底根除 Windows 125%/150% 分数缩放及自适应奇数高度下百分比 translate 落入 0.5 物理像素导致的文字/1px 分隔线发糊;
-          //   2. 不再产生 transform 包含块副作用(内部子级 fixed 浮层不再被困在面板局部坐标系内);
-          //   3. 零额外包装 DOM,调用方传入 h-[90vh] / max-h-[85vh] / sm:inset-auto 等均可由 twMerge 直接覆盖。
-          // 用 w-[calc(100%-2rem)] + 无断点前缀 max-w-[420px] 确保调用方传入 max-w-lg / max-w-2xl / max-w-[92vw] 时
-          // twMerge 可直接覆盖默认上限且保留视口双侧留白;grid-cols-[minmax(0,1fr)] 锁死隐式列轨防超长无空格文件名撑爆。
-          "ds-inset-overlay bg-[var(--ds-surface-200)] text-[var(--ds-text-primary)] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-[0.985] data-[state=open]:zoom-in-[0.985] fixed inset-0 z-50 m-auto grid h-fit w-[calc(100%-2rem)] max-w-[420px] grid-cols-[minmax(0,1fr)] gap-4 rounded-[var(--ds-radius-lg)] px-6 pt-[18px] pb-6 shadow-[var(--ds-elevation-300)] duration-150 ease-out data-[state=closed]:duration-(--ds-duration-fast) data-[state=closed]:ease-(--ds-ease-exit) outline-none",
-          className
-        )}
-        {...props}
+      {/* 视口级 Flex 居中舞台：替代直接挂在 grid/flex 对话框本体上的 fixed inset-0 m-auto h-fit。
+          WebKit（macOS WKWebView / Safari / Linux WebKitGTK）对同时设 top:0;bottom:0 与
+          height:fit-content 的 fixed grid/flex 元素会把高度拉满 100vh；拆到外层无命中舞台后，
+          三端引擎（WebKit / Chromium / Firefox）均保持整数像素居中、零百分比 translate 发糊、
+          零 transform 包含块副作用，且弹窗高度严格按内容收缩。 */}
+      <div
+        data-slot="dialog-positioner"
+        className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center"
       >
-        {children}
-        {showCloseButton && (
-          <DialogPrimitive.Close
-            data-slot="dialog-close"
-            className="ring-offset-background focus-visible:ring-ring absolute top-3.5 right-3.5 inline-flex size-8 items-center justify-center rounded-full text-[var(--ds-icon)] transition-[color,background-color,opacity] hover:bg-[var(--ds-on-surface)] hover:text-[var(--ds-text-primary)] active:opacity-70 active:duration-0 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-hidden disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
-          >
-            <XIcon />
-            <span className="sr-only">Close</span>
-          </DialogPrimitive.Close>
-        )}
-      </DialogPrimitive.Content>
+        <DialogPrimitive.Content
+          data-slot="dialog-content"
+          onPointerDownOutside={(event) => {
+            if (isSonnerToastTarget(event.detail.originalEvent.target) || isSonnerToastTarget(event.target)) {
+              event.preventDefault()
+              return
+            }
+            onPointerDownOutside?.(event)
+          }}
+          onInteractOutside={(event) => {
+            const origTarget = "originalEvent" in event.detail ? event.detail.originalEvent.target : null
+            if (isSonnerToastTarget(origTarget) || isSonnerToastTarget(event.target)) {
+              event.preventDefault()
+              return
+            }
+            onInteractOutside?.(event)
+          }}
+          className={cn(
+            // 对齐 DsDialog:surface-200 暖画布 + elevation-300 多层投影 + 0.5px 白内衬微环,无硬边框,默认 420px 宽。
+            // 配合外层 dialog-positioner 实现跨引擎整数像素居中(零 translate(-50%,-50%) 亚像素发糊与 transform 包含块副作用),
+            // 同时调用方传入 h-[90vh] / max-h-[85vh] / sm:fixed sm:inset-auto 等均可由 twMerge 直接覆盖。
+            // 用 w-[calc(100%-2rem)] + 无断点前缀 max-w-[420px] 确保调用方传入 max-w-lg / max-w-2xl / max-w-[92vw] 时
+            // twMerge 可直接覆盖默认上限且保留视口双侧留白;grid-cols-[minmax(0,1fr)] 锁死隐式列轨防超长无空格文件名撑爆。
+            "ds-inset-overlay bg-[var(--ds-surface-200)] text-[var(--ds-text-primary)] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-[0.985] data-[state=open]:zoom-in-[0.985] pointer-events-auto relative m-auto grid h-fit w-[calc(100%-2rem)] max-w-[420px] grid-cols-[minmax(0,1fr)] gap-4 rounded-[var(--ds-radius-lg)] px-6 pt-[18px] pb-6 shadow-[var(--ds-elevation-300)] duration-150 ease-out data-[state=closed]:duration-(--ds-duration-fast) data-[state=closed]:ease-(--ds-ease-exit) outline-none",
+            className
+          )}
+          {...props}
+        >
+          {children}
+          {showCloseButton && (
+            <DialogPrimitive.Close
+              data-slot="dialog-close"
+              className="ring-offset-background focus-visible:ring-ring absolute top-3.5 right-3.5 inline-flex size-8 items-center justify-center rounded-full text-[var(--ds-icon)] transition-[color,background-color,opacity] hover:bg-[var(--ds-on-surface)] hover:text-[var(--ds-text-primary)] active:opacity-70 active:duration-0 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-hidden disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
+            >
+              <XIcon />
+              <span className="sr-only">Close</span>
+            </DialogPrimitive.Close>
+          )}
+        </DialogPrimitive.Content>
+      </div>
     </DialogPortal>
   )
 }

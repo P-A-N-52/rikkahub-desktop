@@ -132,10 +132,14 @@ describe("UpdateDialog pure helpers & stage machine", () => {
     );
     const cssSrc = readFileSync(join(appRoot, "app.css"), "utf8");
 
-    // 1. DialogContent 走 CSS Positioned Layout 盒级居中(fixed inset-0 m-auto h-fit)，禁用百分比 translate(-50%,-50%)
+    // 1. DialogContent 经外层 dialog-positioner(fixed inset-0 flex items-center justify-center) 实现跨引擎盒级居中，
+    //    禁用百分比 translate(-50%,-50%)，且禁止在 fixed inset-0 与 grid h-fit 叠放同一节点（WebKit 会把弹窗拉满 100vh）。
+    expect(dialogSrc).toContain('data-slot="dialog-positioner"');
     expect(dialogSrc).toContain("inset-0");
+    expect(dialogSrc).toContain("flex items-center justify-center");
     expect(dialogSrc).toContain("m-auto");
     expect(dialogSrc).toContain("h-fit");
+    expect(dialogSrc).not.toMatch(/fixed\s+inset-0[^"]*grid[^"]*h-fit/);
     expect(dialogSrc).not.toContain("translate-x-[-50%]");
     expect(dialogSrc).not.toContain("translate-y-[-50%]");
     expect(dialogSrc).not.toContain("-translate-x-1/2");

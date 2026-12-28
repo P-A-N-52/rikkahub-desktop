@@ -418,7 +418,7 @@ export function WallpaperSettingsDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         overlayClassName="bg-transparent"
-        className="max-h-[calc(100svh-4rem)] overflow-y-auto sm:inset-auto sm:bottom-12 sm:left-5 sm:m-0 sm:max-w-[400px]"
+        className="max-h-[calc(100svh-4rem)] overflow-y-auto sm:fixed sm:inset-auto sm:bottom-12 sm:left-5 sm:m-0 sm:h-auto sm:max-w-[400px]"
       >
         <DialogHeader>
           <DialogTitle>{t("settings:general.wallpaper_dialog_title")}</DialogTitle>
