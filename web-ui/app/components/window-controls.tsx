@@ -2,9 +2,14 @@ import * as React from "react";
 import { Copy, Minus, Square, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { getSystemInfo, isLinuxPlatform } from "~/lib/system-info";
+import {
+  getSystemInfo,
+  isLinuxPlatform,
+  isTauriEnvironment,
+  usesCustomWindowControls,
+  usesMacOverlayTitlebar,
+} from "~/lib/system-info";
 import { cn } from "~/lib/utils";
-import { isTauriEnvironment, usesCustomWindowControls } from "~/lib/system-info";
 
 export type ResizeDirection =
   | "East"
@@ -85,14 +90,23 @@ function handleDragDoubleClick(event: React.MouseEvent<HTMLElement>) {
   runWindowAction((api) => api.toggleMaximize());
 }
 
-/** 自绘窗控模式下提供拖拽和双击最大化;原生标题栏模式保留页面原有鼠标行为。 */
+/** 自绘窗控模式(Windows/Linux)提供声明式 + mousedown 拖拽和双击最大化;
+    macOS 原生叠放标题栏使用 Tauri 内置 data-tauri-drag-region="deep"(自动放行交互控件,
+    并按 macOS 习惯在 mouseup 双击缩放);浏览器预览保留页面原有鼠标行为。 */
 export function windowDragRegionProps() {
-  if (!usesCustomWindowControls()) return {};
-  return {
-    "data-tauri-drag-region": true,
-    onMouseDown: handleDragMouseDown,
-    onDoubleClick: handleDragDoubleClick,
-  } as const;
+  if (usesCustomWindowControls()) {
+    return {
+      "data-tauri-drag-region": true,
+      onMouseDown: handleDragMouseDown,
+      onDoubleClick: handleDragDoubleClick,
+    } as const;
+  }
+  if (usesMacOverlayTitlebar()) {
+    return {
+      "data-tauri-drag-region": "deep",
+    } as const;
+  }
+  return {};
 }
 
 /** 摊到「顶带替身」里的窗口拖拽区上:替身本体是 invisible(见 titlebar-overlay.tsx
@@ -243,6 +257,67 @@ export const LINUX_RESIZE_HANDLES: ReadonlyArray<{
   { direction: "SouthWest", className: "bottom-0 left-0 size-1.5 cursor-nesw-resize" },
   { direction: "SouthEast", className: "bottom-0 right-0 size-1.5 cursor-nwse-resize" },
 ];
+
+export function MacTitlebarSpacer({ className }: { className?: string }) {
+  if (!usesMacOverlayTitlebar()) return null;
+  return (
+    <div
+      data-app-titlebar=""
+      {...windowDragRegionProps()}
+      className={cn("h-[var(--app-band-h)] shrink-0 select-none", className)}
+    />
+  );
+}
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? React.useLayoutEffect : React.useEffect;
+
+/** macOS 原生叠放标题栏状态同步:首帧前在 <html> 挂上 data-macos-titlebar="overlay"
+    为左上角红黄绿按钮留出固定物理像素净空,进入 macOS 原生全屏时自动收回净空、退出恢复。 */
+export function MacOverlayTitlebarSync() {
+  useIsomorphicLayoutEffect(() => {
+    if (!usesMacOverlayTitlebar() || typeof document === "undefined") return undefined;
+    const root = document.documentElement;
+    root.dataset.macosTitlebar = "overlay";
+
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        if (cancelled) return;
+        const win = getCurrentWindow();
+        const syncFullscreen = async () => {
+          try {
+            const fullscreen = await win.isFullscreen();
+            if (!cancelled) {
+              if (fullscreen) root.dataset.macosFullscreen = "true";
+              else delete root.dataset.macosFullscreen;
+            }
+          } catch {
+            // 读取全屏状态失败时保持当前净空。
+          }
+        };
+        await syncFullscreen();
+        if (cancelled) return;
+        const dispose = await win.onResized(() => void syncFullscreen());
+        if (cancelled) dispose();
+        else unlisten = dispose;
+      } catch (err) {
+        console.warn("[window-controls] failed to sync macOS fullscreen state", err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      delete root.dataset.macosTitlebar;
+      delete root.dataset.macosFullscreen;
+    };
+  }, []);
+
+  return null;
+}
 
 export function LinuxWindowResizeHandles() {
   const [tauri, setTauri] = React.useState(false);

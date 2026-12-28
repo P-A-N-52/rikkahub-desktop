@@ -365,26 +365,34 @@ fn build_tray(app: &AppHandle) -> Result<(), String> {
 }
 
 pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
+    let window_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|config| config.label == "main")
+        .ok_or("Main window configuration is missing")?;
+    let builder = tauri::WebviewWindowBuilder::from_config(app, window_config)
+        .map_err(|error| error.to_string())?;
+    // Create the main window with final platform chrome from frame zero instead of mutating
+    // decorations after creation (tao's macOS set_decorations dispatches setStyleMask async,
+    // which can otherwise race with and clear FullSizeContentView on TitleBarStyle::Overlay).
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .decorations(true)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(12.0, 18.0));
+    let window = builder.build().map_err(|error| error.to_string())?;
+
     #[cfg(target_os = "macos")]
     {
-        let window = app
-            .get_webview_window("main")
-            .ok_or("Main window is missing")?;
-        // Apply the platform choice before the first show without duplicating the
-        // shared window configuration array or restoring obsolete decorations.
-        window
-            .set_decorations(true)
-            .map_err(|error| error.to_string())?;
-        window
-            .set_title_bar_style(tauri::TitleBarStyle::Visible)
-            .map_err(|error| error.to_string())?;
+        let _ = &window;
         install_menu(app).map_err(|error| error.to_string())?;
     }
     #[cfg(not(target_os = "macos"))]
-    if let Some(window) = app.get_webview_window("main") {
-        if let Some(icon) = main_window_icon() {
-            let _ = window.set_icon(icon);
-        }
+    if let Some(icon) = main_window_icon() {
+        let _ = window.set_icon(icon);
     }
     if let Err(error) = build_tray(app) {
         // Dock and the app menu remain available on macOS if a status item fails.

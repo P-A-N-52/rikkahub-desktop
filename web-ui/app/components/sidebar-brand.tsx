@@ -9,8 +9,14 @@ import { windowDragRegionProps } from "~/components/window-controls";
 export function SidebarBrandRow({ className }: { className?: string }) {
   // data-titlebar-chrome:设置模态打开时真实顶带的 chrome(本组件 + 窗控条)会被
   // body:has([data-settings-overlay]) 规则隐去,由 z-[90] 顶带替身供给清晰版(见 app.css)。
+  // pl-[var(--mac-traffic-light-inset,0px)]:macOS 原生叠放标题栏为红黄绿按钮留出的固定物理净空,
+  // 非 macOS 或进入原生全屏后自动归零,主对话/画室/设置替身/窄屏导航四处同源。
   return (
-    <div data-titlebar-chrome="" className={cn("flex h-7 items-center", className)} {...windowDragRegionProps()}>
+    <div
+      data-titlebar-chrome=""
+      className={cn("flex h-7 items-center pl-[var(--mac-traffic-light-inset,0px)]", className)}
+      {...windowDragRegionProps()}
+    >
       <div className="flex min-w-0 items-center gap-2">
         <Logo className="size-5 shrink-0 text-primary" />
         <span className="truncate text-sm font-medium text-[var(--ds-titlebar-text)]">RikkaHub</span>

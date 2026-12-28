@@ -772,6 +772,14 @@
   * {
     @apply border-border outline-ring/50;
   }
+  /* macOS 原生叠放标题栏:为左上角物理固定尺寸的红黄绿按钮留出净空(用 px 而非 rem,不受界面缩放影响);
+     进入原生全屏后按钮移入系统菜单栏,自动收回净空。 */
+  html[data-macos-titlebar="overlay"] {
+    --mac-traffic-light-inset: 64px;
+  }
+  html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
+    --mac-traffic-light-inset: 0px;
+  }
   /* 设置模态的顶带替身(titlebar-overlay.tsx):本体遮罩(z-50)压住真实顶带让其
      毛玻璃,替身在更高层(z-[90])复刻品牌行 + [-口×] 保持清晰。模态打开时 Radix
      给 body 挂 pointer-events:none(连同后代继承)——替身壳自身 pointer-events:none

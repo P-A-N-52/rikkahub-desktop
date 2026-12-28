@@ -73,9 +73,14 @@ export function isLinuxPlatform(): boolean {
   return getSystemInfoSnapshot().platform === "linux";
 }
 
-/** macOS 由原生标题栏处理窗控和拖拽;浏览器不接管页面鼠标事件。 */
+/** macOS 由原生红黄绿按钮负责窗控,不渲染自绘 [- □ ×];浏览器不接管窗口控制。 */
 export function usesCustomWindowControls(): boolean {
   return isTauriEnvironment() && getSystemInfoSnapshot().platform !== "macos";
+}
+
+/** macOS 桌面壳采用原生叠放标题栏(内容延伸至顶带,红黄绿按钮叠放左上角)。 */
+export function usesMacOverlayTitlebar(): boolean {
+  return isTauriEnvironment() && getSystemInfoSnapshot().platform === "macos";
 }
 
 // 保留关于页等现有异步调用接口。

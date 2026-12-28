@@ -2,13 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { WindowControlsBar, windowDragRegionProps } from "~/components/window-controls";
+import { MacTitlebarSpacer, WindowControlsBar, windowDragRegionProps } from "~/components/window-controls";
 import {
   getSystemInfo,
   getSystemInfoSnapshot,
   isTauriEnvironment,
   isWindowsPlatform,
   usesCustomWindowControls,
+  usesMacOverlayTitlebar,
 } from "~/lib/system-info";
 
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -47,8 +48,10 @@ describe("desktop platform and window ownership", () => {
     setEnvironment();
     expect(await getSystemInfo()).toEqual({ platform: "web", summary: "Web" });
     expect(isTauriEnvironment()).toBe(false);
+    expect(usesMacOverlayTitlebar()).toBe(false);
     expect(windowDragRegionProps()).toEqual({});
     expect(renderToStaticMarkup(<WindowControlsBar />)).toBe("");
+    expect(renderToStaticMarkup(<MacTitlebarSpacer />)).toBe("");
   });
 
   test.each([
@@ -63,18 +66,28 @@ describe("desktop platform and window ownership", () => {
     expect(getSystemInfoSnapshot().platform).toBe(expectedPlatform);
     expect(isWindowsPlatform()).toBe(expectedPlatform === "windows");
     expect(usesCustomWindowControls()).toBe(false);
+    expect(usesMacOverlayTitlebar()).toBe(false);
     expect(windowDragRegionProps()).toEqual({});
     expect(renderToStaticMarkup(<WindowControlsBar />)).toBe("");
+    expect(renderToStaticMarkup(<MacTitlebarSpacer />)).toBe("");
   });
 
-  test("macOS 壳以真实 OS 为准,不渲染第二套窗控或接管页面双击", async () => {
+  test("macOS 壳采用原生叠放标题栏:不渲染第二套窗控,仅声明式启用深层拖拽并保留窄页顶带占位", async () => {
     setEnvironment("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "macos");
     expect(await getSystemInfo()).toEqual({ platform: "macos", summary: "macOS 26.0 aarch64" });
     expect(isTauriEnvironment()).toBe(true);
     expect(isWindowsPlatform()).toBe(false);
     expect(usesCustomWindowControls()).toBe(false);
-    expect(windowDragRegionProps()).toEqual({});
+    expect(usesMacOverlayTitlebar()).toBe(true);
+    const drag = windowDragRegionProps();
+    expect(drag).toEqual({ "data-tauri-drag-region": "deep" });
+    expect("onMouseDown" in drag).toBe(false);
+    expect("onDoubleClick" in drag).toBe(false);
     expect(renderToStaticMarkup(<WindowControlsBar />)).toBe("");
+    expect(renderToStaticMarkup(<WindowControlsBar alwaysVisible />)).toBe("");
+    const spacer = renderToStaticMarkup(<MacTitlebarSpacer />);
+    expect(spacer).toContain('data-app-titlebar=""');
+    expect(spacer).toContain('data-tauri-drag-region="deep"');
   });
 
   test.each(["windows", "linux"])("%s 壳保留自绘条、页面拖拽和双击入口", (platform) => {
@@ -82,10 +95,12 @@ describe("desktop platform and window ownership", () => {
     expect(getSystemInfoSnapshot().platform).toBe(platform);
     expect(isWindowsPlatform()).toBe(platform === "windows");
     expect(usesCustomWindowControls()).toBe(true);
+    expect(usesMacOverlayTitlebar()).toBe(false);
     const drag = windowDragRegionProps();
     expect(drag["data-tauri-drag-region"]).toBe(true);
     expect(typeof drag.onMouseDown).toBe("function");
     expect(typeof drag.onDoubleClick).toBe("function");
     expect(renderToStaticMarkup(<WindowControlsBar />)).toContain('data-tauri-drag-region="true"');
+    expect(renderToStaticMarkup(<MacTitlebarSpacer />)).toBe("");
   });
 });

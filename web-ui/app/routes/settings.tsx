@@ -5,7 +5,7 @@ import i18n from "~/i18n";
 import { ArrowLeft, Loader2 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 
-import { WindowControlsBar, windowDragRegionProps } from "~/components/window-controls";
+import { MacTitlebarSpacer, WindowControlsBar, windowDragRegionProps } from "~/components/window-controls";
 import { SidebarBrandRow } from "~/components/sidebar-brand";
 import {
   resolveSettingsLocation,
@@ -135,6 +135,7 @@ function SettingsPage({
     return (
       <div className="relative flex h-full flex-col overflow-clip bg-background">
         <WindowControlsBar className="mt-1.5 mr-2" data-app-titlebar="" />
+        <MacTitlebarSpacer />
         <div className="flex min-h-0 flex-1 items-center justify-center text-muted-foreground">
           <Loader2 className="mr-2 size-4 animate-spin" />
           {t("settings:common.loading")}
@@ -184,6 +185,7 @@ function SettingsPage({
         )}
       >
         <WindowControlsBar className="mt-1.5 mr-2" data-app-titlebar="" />
+        <MacTitlebarSpacer />
         <SettingsPageHeader
           key={`header:${location.section}`}
           section={location.section}
