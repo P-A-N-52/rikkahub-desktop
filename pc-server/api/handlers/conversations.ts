@@ -36,13 +36,16 @@ import {
 } from "../sse";
 import { bumpAnalyticsMsgCount } from "../../app-config/analytics";
 import { DEFAULT_TRANSLATION_PROMPT } from "../../app-config/prompts";
-import { attachOcrToImageParts, compressConversation, conversationModelIdFor, englishLanguageName, fetchAuxiliaryText, generateTitleForConversation, isQwenMtModel, markOcrPendingParts, modelExists, resolveFastModelId } from "../../conversations/auxiliary";
+import { compressConversation, conversationModelIdFor, englishLanguageName, fetchAuxiliaryText, generateTitleForConversation, isQwenMtModel, modelExists, resolveFastModelId } from "../../conversations/auxiliary";
 import { compactEngineConversation, dispatchMessageQueue, generateAnswer, resolveEngineForConversation } from "../../conversations/orchestrator";
 import { deleteConversationsById, ensureConversation, findAssistant, finishInterruptedPendingToolsInConversation, hasPendingToolApproval } from "../../conversations/helpers";
+import { emitTaskNotificationClear } from "../../conversations/task-notification";
+import { collectMessagePartFileIds, releaseFilesOfRemovedMessages, releaseUnreferencedFileIds } from "../../files/live-refs";
 import { forkConversationTitle } from "../../conversations/fork-title";
-import { editQueuedMessage, enqueueMessage, holdMessageQueue, pauseMessageQueue, releaseMessageQueueHold, removeQueuedMessage, resumeMessageQueue, waitForQueuedReply } from "../../conversations/message-queue";
+import { editQueuedMessage, enqueueMessage, holdMessageQueue, pauseMessageQueue, peekQueuedMessageParts, releaseMessageQueueHold, removeQueuedMessage, resumeMessageQueue, waitForQueuedReply } from "../../conversations/message-queue";
 import { pushSteeringMessage, removeSteeringMessage } from "../../conversations/steering-channel";
 import { abortGeneration, compressing, generating, standingEngineStatuses } from "../../conversations/generation-state";
+import { retryImageToolCall, ImageToolRetryError } from "../../conversations/image-tool-retry";
 import { getWorkspace } from "../../workspace";
 import { allowToolForSession, resolveToolApproval } from "../../inference-engine/approval-gate";
 import { appToolSessionAllowKey } from "../../tools/approval";
@@ -180,9 +183,12 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
     checkoutConversation(conversation.id);
     try { // 块内 300+ 行保持原缩进(纯搬迁最小 diff),与结尾 } finally 配对
 
-    // I-2:REST 详情保持全量(导出/分享/轮询兜底依赖完整数据),但同样附带 stamp 清单,
-    // 客户端 detail 因此永远有清单可参与后续窗口化快照的前缀合并。
-    if (!sub && request.method === "GET") return json(toSnapshotConversationDto(conversation, generating.has(conversation.id), Infinity));
+    // I-2:REST 详情默认保持全量(导出/分享/ensureFullConversationDetail 依赖完整数据);
+    // 流式兜底轮询可显式传 ?window=1 仅取最近窗口 + 全量 nodeStamps 清单,避免百轮长会话每 10s 全量拉取与整树重挂。
+    if (!sub && request.method === "GET") {
+      const windowNodes = url.searchParams.get("window") === "1" ? SNAPSHOT_NODE_WINDOW : Infinity;
+      return json(toSnapshotConversationDto(conversation, generating.has(conversation.id), windowNodes));
+    }
     // I-2(专题2):窗口化快照的向上翻页分片。before/beforeId 双参防结构漂移:
     // beforeId 必须仍是 before 位置的节点(快照后发生删除/截断则 409,客户端重开流
     // 拿新快照与清单,自愈)。返回绝对下标 [max(0, before-limit), before) 的连续节点。
@@ -214,7 +220,6 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       }
       const body = messagesBody ?? {};
       const assistant = findAssistant(conversation.assistantId);
-      const picked = findModel(assistant.chatModelId ?? state.settings.chatModelId);
       const processedParts = applyInputRegexTransformParts((body.parts ?? []) as MessagePart[], assistant);
       // StartOrSteer(对齐 Codex start_or_steer_turn):占用与否由服务端裁决,前端永远只管
       // 提交。此前前端按 SSE 滞后的 isGenerating 选端点,快速连发时误判空闲走到这里,
@@ -229,13 +234,11 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
         broadcastConversation(conversation);
         return json({ status: "queued", queued: true, id: item.id }, { status: 202 });
       }
-      // 空闲:落库用户消息并点火。上一条 ASSISTANT 若残留 pending 工具(聊天引擎审批
-      // 暂停后用户直接发新消息)标记为"用户取消",历史回放时模型看到 denied 结果而非空
-      // output——对齐安卓 commit 05c12488 finishInterruptedPendingTools。
+      // 空闲:落库用户消息并立即进入 generateAnswer(同步占位 generating + 渲染回复加载点,
+      // 图片 OCR 在 generateAnswer 内受同一 controller 信号控制执行,可随时 stop / 排队)。
       finishInterruptedPendingToolsInConversation(conversation);
-      // 直发新消息 = 用户继续对话的明确意图:解除遗留的打断冻结,新流收尾后队列恢复自动续跑。
       releaseMessageQueueHold(conversation.id);
-      const userMessage = message("USER", markOcrPendingParts(processedParts, picked.model));
+      const userMessage = message("USER", processedParts);
       bumpAnalyticsMsgCount();
       const userNode = { id: id(), messages: [userMessage], selectIndex: 0 };
       conversation.messages.push(userNode);
@@ -244,29 +247,7 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       if (!conversation.title) conversation.title = "New Conversation";
       persistConversation(conversation);
       broadcastConversation(conversation);
-      runBackgroundTask(async () => {
-        // R2-2:续体自持引用——路由级 checkout 在 202 返回时即 release,慢 OCR(可 >60s)
-        // 期间实例可能被 sweep 清出:续体写的是孤儿对象,generateAnswer 的 checkout 从活库
-        // 装出第二实例,流式写进孤儿、persist 的却是陈旧实例(屏上看得到回答,重启后消失)。
-        // 自持覆盖续体全程(checkout 在 IIFE 首个 await 前同步执行,与路由级引用无缝衔接),
-        // working-set 不变式"持有实例期间 checkout 必返回同一实例"恢复成立。
-        checkoutConversation(conversation.id);
-        try {
-          userMessage.parts = await attachOcrToImageParts(userMessage.parts, picked.model);
-          // 批6复审 G1:长 await 期间会话可能已被删除/被导入替换——persistConversation 是
-          // 无条件 upsert,直接落库会把已删会话连整棵消息树复活,generateAnswer 还会给僵尸
-          // 会话续写。身份比对(非仅存在性)同时防"导入同 id 会话"后陈旧实例反向覆盖。
-          if (getConversation(conversation.id) !== conversation) return;
-          conversation.updateAt = Date.now();
-          persistConversation(conversation);
-          broadcastNodeUpdate(conversation, userNode);
-          // generateAnswer 入口同步自持引用,续体无需 await 到生成结束。入口不变式「先中止
-          // 旧流再接管」兜住 OCR 窗口内的并发点火(两条空闲直发的续体先后触发时后到者胜)。
-          void generateAnswer(conversation);
-        } finally {
-          releaseConversation(conversation.id);
-        }
-      });
+      void generateAnswer(conversation);
       return json({ status: "accepted", queued: false }, { status: 202 });
     }
     if (sub === "pin" && request.method === "POST") {
@@ -316,6 +297,7 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       // and broadcast immediately — the UI shouldn't have to wait for the next streaming chunk.
       // 意图 interrupted:generateAnswer 的中止分支按它冻结队列。
       abortGeneration(conversation.id, "interrupted");
+      emitTaskNotificationClear(conversation.id);
       generating.delete(conversation.id);
       // 终局三态之 Interrupted(用户问题①,对齐 Codex):停止意图支配队列——正在排队的
       // 消息不接棒点火(否则「打断一条又开始下一条」违背停止的本意),冻结保留等用户
@@ -366,17 +348,24 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
     if (queueItem && request.method === "DELETE") {
       const removed = removeQueuedMessage(conversation.id, decodeURIComponent(queueItem[1]));
       if (!removed) return error("Queue item not found", 404);
+      const candidates = collectMessagePartFileIds(removed.parts);
+      if (candidates.size > 0) releaseUnreferencedFileIds(candidates);
       broadcastConversation(conversation);
       return json({ status: "deleted" });
     }
     if (queueItem && request.method === "POST") {
       const body = await readJson<{ parts?: JsonValue[] }>(request);
       const itemId = decodeURIComponent(queueItem[1]);
-      const ok = editQueuedMessage(conversation.id, itemId, (body.parts ?? []) as MessagePart[]);
-      if (!ok) return error("Queue item not found", 404);
+      const nextParts = (body.parts ?? []) as MessagePart[];
+      const previousParts = peekQueuedMessageParts(conversation.id, itemId);
+      if (!previousParts || !editQueuedMessage(conversation.id, itemId, nextParts)) {
+        return error("Queue item not found", 404);
+      }
       // 编辑使 steering 通道里的同 id 项失效(通道持的是旧内容快照)——移出通道,
       // 编辑后的消息回到「收尾派发」路径(失去即时性,换内容正确性;对齐事实源纪律)。
       removeSteeringMessage(conversation.id, itemId);
+      const oldRefs = collectMessagePartFileIds(previousParts);
+      if (oldRefs.size > 0) releaseUnreferencedFileIds(oldRefs);
       broadcastConversation(conversation);
       return json({ status: "updated" });
     }
@@ -391,16 +380,14 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       const text = textFromParts((body.parts ?? []) as MessagePart[]).trim();
       if (!text) return error("Empty utterance", 400);
       const assistant = findAssistant(conversation.assistantId);
-      const picked = findModel(assistant.chatModelId ?? state.settings.chatModelId);
       const processedParts = applyInputRegexTransformParts((body.parts ?? []) as MessagePart[], assistant);
 
       const idle = !generating.has(conversation.id);
       let reply: string | null;
       if (idle) {
         // 空闲直发(与 send 同构):用户消息落库 → 点火 → 等待生成收尾后读本条 assistant 文本。
-        // 同 send/queue-enqueue 空闲分支:直发=继续对话,解除遗留打断冻结。
         releaseMessageQueueHold(conversation.id);
-        const userMessage = message("USER", markOcrPendingParts(processedParts, picked.model));
+        const userMessage = message("USER", processedParts);
         bumpAnalyticsMsgCount();
         const userNode = { id: id(), messages: [userMessage], selectIndex: 0 };
         conversation.messages.push(userNode);
@@ -412,14 +399,8 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
         reply = await (async () => {
           checkoutConversation(conversation.id);
           try {
-            userMessage.parts = await attachOcrToImageParts(userMessage.parts, picked.model);
-            if (getConversation(conversation.id) !== conversation) return null;
-            conversation.updateAt = Date.now();
-            persistConversation(conversation);
-            broadcastNodeUpdate(conversation, userNode);
             await generateAnswer(conversation);
             if (getConversation(conversation.id) !== conversation) return null;
-            // 读刚才生成的 assistant 消息(最后一条);abort/失败/空回复由文本为空兜成 null。
             const lastNode = conversation.messages[conversation.messages.length - 1];
             const assistantMsg = lastNode?.messages?.[lastNode.selectIndex];
             const replyText = assistantMsg?.role === "ASSISTANT" ? textFromParts(assistantMsg.parts).trim() : "";
@@ -474,6 +455,7 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       abortGeneration(conversation.id, "replaced");
       generating.delete(conversation.id);
       finishInterruptedPendingToolsInConversation(conversation);
+      const nodesBeforeRegenerate = [...conversation.messages];
       let regenerateAtNodeId: string | undefined;
       if (body.messageId) {
         const nodeIndex = conversation.messages.findIndex((n) =>
@@ -507,8 +489,9 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       }
       conversation.updateAt = Date.now();
       persistConversation(conversation);
+      releaseFilesOfRemovedMessages(nodesBeforeRegenerate, conversation.messages);
       broadcastConversation(conversation);
-      void generateAnswer(conversation, regenerateAtNodeId);
+      void generateAnswer(conversation, regenerateAtNodeId, { retryOcr: true });
       return json({ status: "accepted" }, { status: 202 });
     }
     const nodeSelect = sub.match(/^nodes\/([^/]+)\/select$/);
@@ -529,7 +512,17 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
     }
     const messageDelete = sub.match(/^messages\/([^/]+)$/);
     if (messageDelete && request.method === "DELETE") {
+      if (compressing.has(conversation.id)) {
+        return error("已有压缩正在进行，请稍候", 409, "compress_in_progress");
+      }
       const messageId = decodeURIComponent(messageDelete[1]);
+      // 若删除的是当前正在流式输出的末尾节点消息,先中止生成流,防止飞行中的工具/chunk 把文件或文本写进已摘除节点。
+      const tailNode = conversation.messages[conversation.messages.length - 1];
+      if (generating.has(conversation.id) && tailNode?.messages.some((msg) => msg.id === messageId)) {
+        abortGeneration(conversation.id, "interrupted");
+        generating.delete(conversation.id);
+      }
+      const nodesBeforeDelete = conversation.messages;
       let changed = false;
       let survivingChangedNode: MessageNode | null = null;
       conversation.messages = conversation.messages
@@ -544,6 +537,7 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       if (!changed) return error("Message not found", 404);
       conversation.updateAt = Date.now();
       persistConversation(conversation);
+      releaseFilesOfRemovedMessages(nodesBeforeDelete, conversation.messages);
       // I-2:删的是节点内某个分支(节点留存)时,同样按 id 推 node_update(理由同分支切换)。
       // 整节点消失是结构变化,由快照清单比对捕获,无需单帧。
       if (survivingChangedNode) broadcastNodeUpdate(conversation, survivingChangedNode);
@@ -569,7 +563,6 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       const node = conversation.messages[nodeIndex];
       const msg = node.messages.find((item) => item.id === messageId)!;
       const assistant = findAssistant(conversation.assistantId);
-      const picked = findModel(assistant.chatModelId ?? state.settings.chatModelId);
       // 边界断言：body.parts 来自前端，契约即 UIMessagePart[]
       const editedParts = msg.role === "USER"
         ? applyInputRegexTransformParts((body.parts ?? msg.parts) as MessagePart[], assistant)
@@ -578,34 +571,25 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
       // 选中——旧版本保留,气泡下出现 <1/2> 切换器。USER 编辑沿用 PC 一步式语义
       // (等价安卓的 编辑+重新发送 两步):截断后续并重新生成;ASSISTANT 编辑对齐安卓,
       // 只加分支,不截断后续、不重新生成。
-      const edited = message(msg.role, markOcrPendingParts(editedParts, picked.model), msg.modelId);
+      const edited = message(msg.role, editedParts, msg.modelId);
       node.messages.push(edited);
       node.selectIndex = node.messages.length - 1;
       if (msg.role === "USER") {
+        const nodesBeforeEdit = conversation.messages;
         conversation.messages = conversation.messages.slice(0, nodeIndex + 1);
         conversation.chatSuggestions = [];
+        conversation.updateAt = Date.now();
+        persistConversation(conversation);
+        releaseFilesOfRemovedMessages(nodesBeforeEdit, conversation.messages);
+      } else {
+        conversation.updateAt = Date.now();
+        persistConversation(conversation);
       }
-      conversation.updateAt = Date.now();
-      persistConversation(conversation);
       // I-2:被编辑节点按 id 推 node_update(理由同分支切换);其后的截断由快照清单捕获。
       broadcastNodeUpdate(conversation, node);
       broadcastConversation(conversation);
       if (msg.role === "USER") {
-        runBackgroundTask(async () => {
-          // R2-2:同 messages POST 续体——自持引用覆盖 OCR 全程,防实例被 sweep 后分叉。
-          checkoutConversation(conversation.id);
-          try {
-            edited.parts = await attachOcrToImageParts(edited.parts, picked.model);
-            // 批6复审 G1:同 messages POST 续体——会话已删/被替换时丢弃结果,防复活。
-            if (getConversation(conversation.id) !== conversation) return;
-            conversation.updateAt = Date.now();
-            persistConversation(conversation);
-            broadcastNodeUpdate(conversation, node);
-            void generateAnswer(conversation);
-          } finally {
-            releaseConversation(conversation.id);
-          }
-        });
+        void generateAnswer(conversation);
       }
       return json({ status: "updated" }, { status: msg.role === "USER" ? 202 : 200 });
     }
@@ -804,6 +788,7 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
         }
       }
       if (!changed) return error("Tool call not found", 404);
+      emitTaskNotificationClear(conversation.id);
       conversation.updateAt = Date.now();
       persistConversation(conversation);
       broadcastConversation(conversation);
@@ -856,7 +841,29 @@ export async function handleConversationRoutes(request: Request, url: URL, path:
         decision = engineDialogDecision({ cancelled: false, value: value as string | boolean });
       }
       resolveToolApproval(conversation.id, requestId, decision);
+      emitTaskNotificationClear(conversation.id);
       return json({ status: "accepted" }, { status: 202 });
+    }
+    if (sub === "tool-generate-image" && request.method === "POST") {
+      const body = await readJson<{ toolCallId?: string; setAsDefaultModelUuid?: string; overrideModelUuid?: string }>(request);
+      const toolCallId = String(body.toolCallId ?? "").trim();
+      if (!toolCallId) return error("toolCallId is required", 400);
+      try {
+        const outcome = await retryImageToolCall(conversation, {
+          toolCallId,
+          setAsDefaultModelUuid: body.setAsDefaultModelUuid,
+          overrideModelUuid: body.overrideModelUuid,
+          signal: request.signal,
+        });
+        const { payload } = outcome;
+        if (payload.status !== "succeeded") {
+          return error(payload.status === "failed" ? payload.error : "No image generation model is configured", 400);
+        }
+        return json({ status: "ok", images: outcome.images, output: outcome.output });
+      } catch (err) {
+        if (err instanceof ImageToolRetryError) return error(err.message, err.status);
+        throw err;
+      }
     }
     } finally {
       releaseConversation(conversation.id);

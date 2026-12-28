@@ -38,8 +38,9 @@ export const RELAY_POST_PATH = "/__rikkahub/relay";
  * 不搬,敏感键(设置镜像含 API Key)绝不入单——契约测试锁定。
  */
 export const ORIGIN_RELAY_KEYS: readonly string[] = [
-  // 打开的标签页与分栏布局(用户摆出来的工作区,丢了最心疼)
-  "rikkahub.container-tabs.v2",
+  // 一级标签页与分栏布局(用户摆出来的工作区,丢了最心疼)。v3 起二级会话窗格只住
+  // sessionStorage(应用重启即清),不接力——origin 迁移本质等同一次重启。
+  "rikkahub.container-tabs.v3",
   // 代理测试地址(纯 UI 偏好,设置页手填)
   "rikkahub:proxy-test-url",
   // 首帧预绘制:根字号/字体链效果器的最终值(不搬 = 首帧可能闪默认值)
@@ -54,7 +55,7 @@ export const ORIGIN_RELAY_KEYS: readonly string[] = [
  * 旧版(≤ v3)还把主题/语言存在 localStorage 的键族:theme-provider.tsx 的
  * storageKey="vite-ui-theme" 五键 + i18n.ts 的 "lang"。搬它们是为了让跨多版升级的老用户
  * 在新 origin 上照样跑完「主题/语言迁后端」的既有一次性迁移(那些迁移读的就是这些键)。
- * 拆除 = 删本数组(见 tmp_doc 方案 §13.11;到期条件:看板 v3 及更早版本日活 <1% 且
+ * 拆除 = 删本数组(到期条件:看板 v3 及更早版本日活 <1% 且
  * v4 发布满两版/约三个月)。 */
 export const LEGACY_RELAY_KEYS: readonly string[] = [
   "vite-ui-theme",

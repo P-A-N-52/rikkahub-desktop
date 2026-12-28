@@ -63,6 +63,7 @@ function engineTablesDdl(schema: string, withForeignKeys: boolean): string {
 export function ensureEngineEntryTables(db: Db): void {
   db.exec(engineTablesDdl("main", true));
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_pc_engine_entry_id ON pc_engine_entry(conversation_id, engine, entry_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_pc_engine_entry_anchor ON pc_engine_entry(conversation_id, engine, anchor_message_id, seq)");
 }
 
 // ----- 引擎可见摘要 -----
@@ -126,13 +127,31 @@ interface EntryDbRow {
   digest: string | null;
 }
 
-/** 按锚定首次出现的顺序分组。payload 损坏的组记为未封存(整组回退),不抛。 */
-export function loadEngineEntries(db: Db, conversationId: string, engine: string): EngineEntryGroup[] {
-  const rows = db
-    .prepare("SELECT seq, format, anchor_message_id, entry_id, payload, digest FROM pc_engine_entry WHERE conversation_id = ? AND engine = ? ORDER BY seq")
-    .all(conversationId, engine) as EntryDbRow[];
+/** 按锚定首次出现的顺序分组。传入 anchorMessageIds 时仅装载并反序列化当前上下文窗口内的活跃锚定行,避免百轮压缩后仍全表解析远古大 payload。 */
+export function loadEngineEntries(
+  db: Db,
+  conversationId: string,
+  engine: string,
+  anchorMessageIds?: ReadonlySet<string>,
+): EngineEntryGroup[] {
+  if (anchorMessageIds && anchorMessageIds.size === 0) return [];
+  let rows: EntryDbRow[];
+  if (anchorMessageIds && anchorMessageIds.size <= 400) {
+    const ids = [...anchorMessageIds];
+    const placeholders = ids.map(() => "?").join(", ");
+    rows = db
+      .prepare(
+        `SELECT seq, format, anchor_message_id, entry_id, payload, digest FROM pc_engine_entry WHERE conversation_id = ? AND engine = ? AND anchor_message_id IN (${placeholders}) ORDER BY seq`,
+      )
+      .all(conversationId, engine, ...ids) as EntryDbRow[];
+  } else {
+    rows = db
+      .prepare("SELECT seq, format, anchor_message_id, entry_id, payload, digest FROM pc_engine_entry WHERE conversation_id = ? AND engine = ? ORDER BY seq")
+      .all(conversationId, engine) as EntryDbRow[];
+  }
   const groups = new Map<string, EngineEntryGroup & { sealed: Set<string | null> }>();
   for (const row of rows) {
+    if (anchorMessageIds && !anchorMessageIds.has(row.anchor_message_id)) continue;
     let group = groups.get(row.anchor_message_id);
     if (!group) {
       group = { anchorMessageId: row.anchor_message_id, digest: null, entries: [], sealed: new Set() };
@@ -256,13 +275,31 @@ export function copyEngineTablesInto(db: Db, schema: string): void {
 
 /** 两表原始行(payload / header 保持 JSON 文本)。任一表不存在(format 3 之前的转储)返回 null。 */
 export function readEngineTables(db: Db): PcEngineTablesRows | null {
-  for (const table of ENGINE_TABLES) {
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) return null;
+  const tableCheck = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+  try {
+    for (const table of ENGINE_TABLES) {
+      if (!tableCheck.get(table)) return null;
+    }
+  } finally {
+    tableCheck.finalize();
   }
-  return {
-    sessions: db.prepare(`SELECT ${ENGINE_TABLE_COLUMNS.pc_engine_session} FROM pc_engine_session`).all() as PcEngineSessionRow[],
-    entries: db.prepare(`SELECT ${ENGINE_TABLE_COLUMNS.pc_engine_entry} FROM pc_engine_entry ORDER BY conversation_id, engine, seq`).all() as PcEngineEntryRow[],
-  };
+  const sessionStmt = db.prepare(`SELECT ${ENGINE_TABLE_COLUMNS.pc_engine_session} FROM pc_engine_session`);
+  const sessions = (() => {
+    try {
+      return sessionStmt.all() as PcEngineSessionRow[];
+    } finally {
+      sessionStmt.finalize();
+    }
+  })();
+  const entryStmt = db.prepare(`SELECT ${ENGINE_TABLE_COLUMNS.pc_engine_entry} FROM pc_engine_entry ORDER BY conversation_id, engine, seq`);
+  const entries = (() => {
+    try {
+      return entryStmt.all() as PcEngineEntryRow[];
+    } finally {
+      entryStmt.finalize();
+    }
+  })();
+  return { sessions, entries };
 }
 
 /** 活库重灌前的现有行。读失败(库损坏,bak 重灌的场景)按无行处理:私有条目可由中立记录重建。 */

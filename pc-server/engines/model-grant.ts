@@ -15,7 +15,8 @@ import { getDefaultUserAgent } from "../foundation/net";
 import { modelsDevCache } from "../inference-engine/providers";
 import { applyModelRequestHeaders } from "../model-providers";
 import { isOAuthProvider, oauthFlowFor } from "../model-providers/auth";
-import { contextWindowFor, requiredOutputCap } from "../model-providers/model-limits";
+import { contextWindowFor, normalizeUserContextLength, requiredOutputCap } from "../model-providers/model-limits";
+import { resolveModelSpec } from "../model-providers/model-spec";
 import { claudePromptCacheWarmingEnabled, claudePromptCachingEnabled } from "../model-providers/prompt-cache-defaults";
 import type { ModelGrant, ModelProtocol, PromptCachePolicy } from "./contract";
 
@@ -67,6 +68,8 @@ export function modelGrantFor(
   const completionsPath = provider.chatCompletionsPath || DEFAULT_COMPLETIONS_PATH;
   const headers: Record<string, string> = {};
   applyModelRequestHeaders(headers, provider, model, conversationId);
+  const contextWindowOverride = normalizeUserContextLength(model.contextLength);
+  const spec = resolveModelSpec(modelsDevCache, provider, model);
   return {
     providerId: provider.id,
     providerName: provider.name,
@@ -76,10 +79,12 @@ export function modelGrantFor(
     modelId: model.modelId,
     displayName: model.displayName,
     reasoning: model.abilities.includes("REASONING"),
-    imageInput: model.inputModalities.includes("IMAGE"),
+    // 与 supportsInputModality 同口径:大小写不敏感,缺省视为不支持图片输入。
+    imageInput: (model.inputModalities ?? []).some((item) => String(item).toUpperCase() === "IMAGE"),
     limits: {
-      contextWindow: contextWindowFor(modelsDevCache, provider, model.modelId),
+      contextWindow: contextWindowFor(modelsDevCache, provider, model),
       maxTokens: requiredOutputCap(modelsDevCache, provider, model.modelId, assistant?.maxTokens),
+      ...(contextWindowOverride != null ? { contextWindowOverride } : {}),
     },
     headers,
     credential: isOAuthProvider(provider)
@@ -87,5 +92,11 @@ export function modelGrantFor(
       : { kind: "api-key", apiKey: provider.apiKey },
     promptCache: promptCachePolicyFor(provider),
     userAgent: userAgent ?? getDefaultUserAgent(),
+    ...(model.reasoningOverride ? { reasoningOverride: model.reasoningOverride } : {}),
+    resolvedSpec: {
+      reasoning: spec.reasoning,
+      sampling: spec.sampling,
+      replay: spec.replay,
+    },
   };
 }

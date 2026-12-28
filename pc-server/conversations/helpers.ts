@@ -5,7 +5,8 @@ import type { Assistant, Conversation, JsonValue, Message, MessageNode, MessageP
 import { estimateTokens, id, isRecord, message, reasoningFromParts, textFromParts } from "../foundation/utils";
 import { state } from "../persistence/json-store";
 import { broadcastList, dropConversationSse } from "../api/sse";
-import { deletePcConversations, flushConvDirtyNow, getConversation, markConversationRowDirty, persistConversation, selectedConversationMessages } from "./index";
+import { collectConversationFileIdsById, deletePcConversations, flushConvDirtyNow, getConversation, getConversationsDb, markConversationRowDirty, persistConversation, selectedConversationMessages } from "./index";
+import { collectMessagePartFileIds, releaseUnreferencedFileIds } from "../files/live-refs";
 import { registerConversation, removeConversations } from "./working-set";
 import { abortGeneration, generating } from "./generation-state";
 import { clearMessageQueue } from "./message-queue";
@@ -15,6 +16,7 @@ import { fillContextLimit } from "../inference-engine/providers";
 import { finishToolParts } from "../inference-engine/parts";
 import { forgetSessionToolAllowances } from "../inference-engine/approval-gate";
 import { invalidateEngineSessions } from "../engines";
+import { emitTaskNotificationClear } from "./task-notification";
 
 /** 删会话路径的中止(唯一调用方 deleteConversationsById):意图 deleted——队列随会话清除,
  *  旧流收尾无事可做。 */
@@ -36,24 +38,36 @@ export function abortConversationGeneration(conversationId: string) {
 }
 
 export function deleteConversationsById(ids: Set<string>) {
+  const candidateFileIds = new Set<number>();
   for (const conversationId of ids) {
     abortConversationGeneration(conversationId);
+    emitTaskNotificationClear(conversationId);
     // R2-4+R2-6:close 详情流 + 清待发节点广播(见 dropConversationSse 注释)
     dropConversationSse(conversationId);
-    // 会话删除即清其发送队列(纯内存态,孤儿队列只是泄漏,顺手清)。
-    clearMessageQueue(conversationId);
+    // 会话删除即清其发送队列,并把队列中尚未落库的消息附件纳入候选回收池。
+    const droppedQueuedParts = clearMessageQueue(conversationId);
+    for (const fid of collectMessagePartFileIds(droppedQueuedParts)) candidateFileIds.add(fid);
     forgetSessionToolAllowances(conversationId);
     // 长驻引擎会话(P5.6)随会话删除关掉;正在跑的那轮已被上面中止,收尾时关。
     invalidateEngineSessions(conversationId);
   }
   // P7:引擎会话状态(压缩记录)在会话行内(engine_compactions 列),随行删除天然级联,
   // 无文件生命周期可管——P2 的 jsonl 收集/删除逻辑随层退役。
+  // 会话里的附件与生成图只归会话所有:删库前提名其引用过的文件,删库后交由单源裁决回收
+  // (分叉会话、设置、画室作品仍引用的自动保留)。
+  const db = getConversationsDb();
+  if (db) {
+    flushConvDirtyNow();
+    collectConversationFileIdsById(db, ids, candidateFileIds);
+  }
   // 先删 working set,再删活库——避免删活库后残余脏标记 flush 又把节点 upsert 回来
   // (flushConvDirty 经 peekConversation 查注册表,条目没了就跳过)。
   removeConversations(ids);
   deletePcConversations(Array.from(ids));
+  if (candidateFileIds.size > 0) releaseUnreferencedFileIds(candidateFileIds);
   broadcastList();
 }
+
 
 export function findAssistant(idValue = state.settings.assistantId) {
   return findAssistantCore(state.settings.assistants, idValue);

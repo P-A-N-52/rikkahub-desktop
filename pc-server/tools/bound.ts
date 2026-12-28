@@ -4,7 +4,9 @@
 import type { Assistant, Model } from "../foundation/types";
 import { shouldUseExternalWebSearch } from "../inference-engine/message-builder";
 import { state } from "../persistence/json-store";
+import type { GenerateImageToolSchemaOptions } from "./generate-image-contract";
 import {
+  openAiImageTools as openAiImageToolsCore,
   openAiLocalTools as openAiLocalToolsCore,
   openAiMcpTools as openAiMcpToolsCore,
   openAiSearchTools as openAiSearchToolsCore,
@@ -31,6 +33,13 @@ export function openAiLocalTools(assistant: Assistant) {
   return openAiLocalToolsCore(assistant, state.settings.memorySettings);
 }
 
+export function openAiImageTools(options?: GenerateImageToolSchemaOptions) {
+  return openAiImageToolsCore(state.settings.enableImageGeneration !== false, {
+    ...options,
+    description: state.settings.imageGenerationPrompt,
+  });
+}
+
 export function openAiMcpTools(assistant: Assistant) {
   return openAiMcpToolsCore(assistant, state.settings.mcpServers);
 }
@@ -45,6 +54,7 @@ export function openAiMcpTools(assistant: Assistant) {
 export function conversationFunctionTools(assistant: Assistant, model?: Model | null) {
   return [
     ...openAiSearchTools(model),
+    ...openAiImageTools({ workspace: false }),
     ...openAiLocalTools(assistant),
     ...openAiSkillTools(assistant),
     ...openAiMcpTools(assistant),

@@ -12,6 +12,7 @@ import {
   Wrench,
 } from "lucide-react";
 
+import { AppBrandIcon } from "~/components/logo";
 import Markdown from "~/components/markdown/markdown";
 import { workspaceToolExportLabel } from "~/components/message/parts/workspace-tool-part";
 import { workspaceToolKind } from "~/lib/workspace-tool-model";
@@ -61,6 +62,30 @@ const THEME_VAR_NAMES = [
   "--ring",
   "--destructive",
   "--destructive-foreground",
+  "--ds-avatar-paper-1",
+  "--ds-avatar-paper-2",
+  "--ds-avatar-ink",
+  "--ds-avatar-accent",
+  "--ds-avatar-rim",
+  "--ds-persona-eye",
+  "--ds-persona-0-bg",
+  "--ds-persona-0-main",
+  "--ds-persona-0-sub",
+  "--ds-persona-1-bg",
+  "--ds-persona-1-main",
+  "--ds-persona-1-sub",
+  "--ds-persona-2-bg",
+  "--ds-persona-2-main",
+  "--ds-persona-2-sub",
+  "--ds-persona-3-bg",
+  "--ds-persona-3-main",
+  "--ds-persona-3-sub",
+  "--ds-persona-4-bg",
+  "--ds-persona-4-main",
+  "--ds-persona-4-sub",
+  "--ds-persona-5-bg",
+  "--ds-persona-5-main",
+  "--ds-persona-5-sub",
 ] as const;
 
 function readThemeVars(): Record<string, string> {
@@ -73,9 +98,6 @@ function readThemeVars(): Record<string, string> {
   }
   return vars;
 }
-
-// app logo(Vite public 目录, 构建后是 /app-icon.png)。导出图头部右侧的品牌标识。
-const APP_ICON_SRC = "/app-icon.png";
 
 function findModel(
   modelId: string | null | undefined,
@@ -161,8 +183,16 @@ function toolCardLabel(tool: ToolPart, t: (k: string, p?: Record<string, unknown
         ? t("tool_part.search_web_with_query", { query })
         : t("tool_part.search_web");
     }
-    case "scrape_web":
-      return t("tool_part.scrape_web");
+    case "scrape_web": {
+      let url = "";
+      try {
+        const input = JSON.parse(tool.input);
+        url = typeof input.url === "string" ? input.url.trim() : "";
+      } catch {
+        // ignore
+      }
+      return url ? t("tool_part.scrape_web_with_url", { url }) : t("tool_part.scrape_web");
+    }
     case "memory_tool": {
       let action = "";
       try {
@@ -251,11 +281,10 @@ export const ExportedImage = React.forwardRef<HTMLDivElement, ExportedImageProps
               {new Date().toLocaleString()} · Rikkahub Desktop
             </div>
           </div>
-          <img
-            src={APP_ICON_SRC}
-            alt="Rikkahub Desktop"
-            crossOrigin="anonymous"
-            style={{ width: 48, height: 48, borderRadius: 12, objectFit: "cover" }}
+          <AppBrandIcon
+            role="img"
+            aria-label="Rikkahub Desktop"
+            style={{ width: 48, height: 48, flexShrink: 0 }}
           />
         </header>
 
@@ -364,11 +393,11 @@ function ExportedMessage({
           <span style={{ fontSize: 14, fontWeight: 600, color: "var(--foreground)" }}>
             {userName}
           </span>
-          <UIAvatar name={userName} avatar={userAvatar} size="sm" />
+          <UIAvatar role="user" name={userName} avatar={userAvatar} size="sm" />
         </div>
       ) : showModelHeader ? (
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <AIIcon name={model?.modelId || "AI"} size={32} />
+          <AIIcon name={model?.modelId || "AI"} role="model" size={32} />
           <span style={{ fontSize: 14, fontWeight: 600, color: "var(--foreground)" }}>
             {modelName}
           </span>

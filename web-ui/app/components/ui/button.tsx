@@ -5,11 +5,11 @@ import { Slot } from "radix-ui"
 import { cn } from "~/lib/utils"
 import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip"
 
-// 前端重构R4:通用按钮对齐参考项目 DsButton 交互语言——胶囊圆角、transition-all、
-// 按压 opacity-70(替代 scale 缩放)、实底钮 hover opacity-80、ghost hover 走
-// on-surface 底色。花色主题下由 ds 令牌派生自动跟随。
+// 通用按钮交互语言:胶囊圆角;按压即时变暗(active:duration-0,不等过渡)、松手 micro 回弹;
+// 全项目只用这一种按压语言(不用 scale/内阴影)。过渡只列颜色类属性——transition-all 会把
+// 尺寸/位移也拖进缓动,主题切换时还会让按钮各自渐变。
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full text-sm font-medium transition-all duration-150 active:opacity-70 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 outline-none focus-visible:border-ring focus-visible:ring-ring/40 focus-visible:ring-2 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive",
+  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full text-sm font-medium transition-[color,background-color,border-color,opacity,box-shadow] active:opacity-70 active:duration-0 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 shrink-0 [&_svg]:shrink-0 outline-none focus-visible:border-ring focus-visible:ring-ring/40 focus-visible:ring-2 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive",
   {
     variants: {
       variant: {
@@ -78,9 +78,11 @@ function Button({
 
   // G7:title 统一升级为 DS Tooltip(替代 Windows 原生黄条,对齐参考项目)。
   // disabled 按钮收不到 hover 事件,保留原生 title 兜底。
-  // 注意:被 XxxTrigger asChild 包裹的 Button 不能带 title(Slot 属性会合并到
-  //   Tooltip 根组件上而丢失)——此类调用点一律只留 aria-label。
-  if (!title || disabled) return element
+  // 防护门禁:当 Button 直接作为 Radix XxxTrigger asChild 的子元素时,Slot 会注入 aria-haspopup
+  //   与点击/定位处理器;若外层再包 <Tooltip>(Context Provider,不透传 Slot 属性与 ref),
+  //   不仅 TooltipTrigger 会覆盖 data-state="open",还会吞掉触发器点击!此处检测到 aria-haspopup
+  //   自动直返裸 element,从根源杜绝 Trigger+Button title 组合引发的静默失效。
+  if (!title || disabled || props["aria-haspopup"]) return element
 
   return (
     <Tooltip>

@@ -3,8 +3,13 @@
 // resolveProviderAuth(读-改-写锁内刷新)+ toAuth 归一成 headers/baseUrl。
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { freshSubscriptionCredential, resolveProviderAuthForProvider } from "./resolve";
-import { overrideOAuthFlow } from "./flows";
+import {
+  forceRefreshProviderAuthForProvider,
+  forceRefreshSubscriptionCredential,
+  freshSubscriptionCredential,
+  resolveProviderAuthForProvider,
+} from "./resolve";
+import { clearOAuthFlowOverride, overrideOAuthFlow } from "./flows";
 import { setState, state } from "../../persistence/json-store";
 import { defaultSettings } from "../../app-config/defaults";
 import type { Provider } from "../../foundation/types";
@@ -246,5 +251,124 @@ describe("freshSubscriptionCredential(引擎取令牌的应用侧实现)", () =>
     const provider = makeProvider({ id: "f9622c8b-5037-4540-b875-3d301521367b", authMode: "oauth", apiKey: "" });
     setState({ ...state, settings: { ...state.settings, providers: [provider] } } as any);
     await expect(freshSubscriptionCredential(provider)).rejects.toThrow("OAuth credential unavailable");
+  });
+});
+
+describe("多账号 OAuth 订阅凭据与刷新隔离", () => {
+  afterEach(() => {
+    clearOAuthFlowOverride("openai-chatgpt");
+    setState({ ...state, settings: { ...state.settings, providers: [] } } as any);
+  });
+
+  test("同 flow 两个订阅实例（预置 id + 多开副本）各自读写与刷新互不串号", async () => {
+    const presetId = "7ff4695a-4eec-4e91-8c6a-c5b1e1c349a8"; // ChatGPT 预置
+    const cloneId = "clone-chatgpt-account-2";
+    const refreshedRefreshTokens: string[] = [];
+    overrideOAuthFlow("openai-chatgpt", {
+      name: "Test ChatGPT",
+      login: async () => { throw new Error("not in test"); },
+      refresh: async (cred) => {
+        refreshedRefreshTokens.push(cred.refresh);
+        return {
+          type: "oauth" as const,
+          access: `fresh-for-${cred.refresh}`,
+          refresh: `rotated-${cred.refresh}`,
+          expires: Date.now() + 3600_000,
+        };
+      },
+      toAuth: async (cred) => ({ apiKey: cred.access }),
+    });
+
+    const accountA = makeProvider({
+      id: presetId,
+      name: "ChatGPT",
+      authMode: "oauth",
+      oauthFlow: "openai-chatgpt",
+      apiKey: "",
+      oauth: {
+        flow: "openai-chatgpt",
+        signedInAt: 100,
+        credential: { type: "oauth", access: "a-expired", refresh: "r-account-A", expires: Date.now() + 30_000 },
+      },
+    });
+    const accountB = makeProvider({
+      id: cloneId,
+      presetId,
+      name: "ChatGPT-2",
+      authMode: "oauth",
+      oauthFlow: "openai-chatgpt",
+      apiKey: "",
+      oauth: {
+        flow: "openai-chatgpt",
+        signedInAt: 200,
+        credential: { type: "oauth", access: "b-valid", refresh: "r-account-B", expires: Date.now() + 30 * 60_000 },
+      },
+    });
+    setState({ ...state, settings: { ...state.settings, providers: [accountA, accountB] } } as any);
+
+    // 账号 A 触发刷新，账号 B 余量充足不刷新；各自拿到独立 access token 且回写只动各自的行。
+    const [credA, credB] = await Promise.all([
+      freshSubscriptionCredential(accountA),
+      freshSubscriptionCredential(accountB),
+    ]);
+    expect(refreshedRefreshTokens).toEqual(["r-account-A"]);
+    expect(credA.access).toBe("fresh-for-r-account-A");
+    expect(credB.access).toBe("b-valid");
+
+    const storedA = state.settings.providers.find((p) => p.id === presetId);
+    const storedB = state.settings.providers.find((p) => p.id === cloneId);
+    expect(storedA?.oauth?.credential?.refresh).toBe("rotated-r-account-A");
+    expect(storedB?.oauth?.credential?.refresh).toBe("r-account-B");
+
+    // 对话轨解析同样按宿主 id 隔离。
+    const authA = await resolveProviderAuthForProvider(storedA!);
+    const authB = await resolveProviderAuthForProvider(storedB!);
+    expect(authA.headers.Authorization).toBe("Bearer fresh-for-r-account-A");
+    expect(authB.headers.Authorization).toBe("Bearer b-valid");
+  });
+
+  test("forceRefreshSubscriptionCredential / forceRefreshProviderAuthForProvider: 401 强制刷新且按 failedAccessToken 并发去重", async () => {
+    let refreshCount = 0;
+    overrideOAuthFlow("openai-chatgpt", {
+      name: "Test ChatGPT",
+      login: async () => {
+        throw new Error("not in test");
+      },
+      refresh: async () => {
+        refreshCount += 1;
+        return {
+          type: "oauth" as const,
+          access: `forced-access-${refreshCount}`,
+          refresh: `forced-refresh-${refreshCount}`,
+          expires: Date.now() + 3600_000,
+        };
+      },
+      toAuth: async (cred) => ({ apiKey: cred.access }),
+    });
+    const row = makeProvider({
+      id: "7ff4695a-4eec-4e91-8c6a-c5b1e1c349a8",
+      authMode: "oauth",
+      oauthFlow: "openai-chatgpt",
+      apiKey: "",
+      oauth: {
+        flow: "openai-chatgpt",
+        signedInAt: 1,
+        credential: {
+          type: "oauth",
+          access: "early-revoked-token",
+          refresh: "r-initial",
+          expires: Date.now() + 45 * 60_000, // 远未到 5 分钟窗口
+        },
+      },
+    });
+    setState({ ...state, settings: { ...state.settings, providers: [row] } } as any);
+
+    const [c1, c2] = await Promise.all([
+      forceRefreshSubscriptionCredential(row, { failedAccessToken: "early-revoked-token" }),
+      forceRefreshProviderAuthForProvider(row, { failedAccessToken: "early-revoked-token" }),
+    ]);
+    expect(refreshCount).toBe(1);
+    expect(c1.access).toBe("forced-access-1");
+    expect(c2.headers.Authorization).toBe("Bearer forced-access-1");
   });
 });

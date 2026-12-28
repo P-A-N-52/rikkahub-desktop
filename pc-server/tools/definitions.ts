@@ -6,6 +6,12 @@ import type { Assistant, JsonValue, MemorySettings } from "../foundation/types";
 import { isMcpToolEnabledForAssistant } from "./approval";
 import { listSkills } from "./skills";
 import { ASK_USER_TOOL_DESCRIPTION, ASK_USER_TOOL_NAME, askUserQuestionsSchema } from "./ask-user";
+import {
+  GENERATE_IMAGE_TOOL_DESCRIPTION,
+  GENERATE_IMAGE_TOOL_NAME,
+  type GenerateImageToolSchemaOptions,
+  generateImageToolParametersSchema,
+} from "./generate-image-contract";
 import { inlineMcpToolSchema } from "./schema-inline";
 import { isMcpServerSelected } from "./mcp-source";
 
@@ -199,6 +205,29 @@ Do not mention to the user that you are saving a memory.`,
     });
   }
   return tools;
+}
+
+export interface OpenAiImageToolsOptions extends GenerateImageToolSchemaOptions {
+  /** 用户在「设置 › 模型 › 场景模型 › 图像生成」自定义的工具说明提示词；空白或未传时回落内置默认。 */
+  description?: string;
+}
+
+export function openAiImageTools(
+  enableImageGeneration = true,
+  options?: OpenAiImageToolsOptions,
+) {
+  if (!enableImageGeneration) return [];
+  const customDescription = options?.description?.trim();
+  return [
+    {
+      type: "function" as const,
+      function: {
+        name: GENERATE_IMAGE_TOOL_NAME,
+        description: customDescription || GENERATE_IMAGE_TOOL_DESCRIPTION,
+        parameters: generateImageToolParametersSchema(options),
+      },
+    },
+  ];
 }
 
 export function openAiMcpTools(assistant: Assistant, mcpServers: JsonValue[]) {

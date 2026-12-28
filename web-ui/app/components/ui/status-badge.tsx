@@ -6,7 +6,7 @@ import { cn } from "~/lib/utils"
 // 小号状态徽标(「订阅」「已授权」「使用中」、日志级别…):胶囊、色底与 Notice 同源令牌。
 // 作开关用时(模型能力「工具/推理」)用 StatusBadgeButton,未激活态 = neutral。
 const statusBadgeVariants = cva(
-  "inline-flex h-5 shrink-0 items-center gap-1 rounded-[var(--ds-radius-pill)] px-1.5 text-[11px] leading-none font-medium whitespace-nowrap [&>svg]:size-3 [&>svg]:shrink-0",
+  "inline-flex h-5 shrink-0 items-center gap-1 rounded-[var(--ds-radius-pill)] px-1.5 text-mini leading-none font-medium tabular-nums whitespace-nowrap [&>svg]:size-3 [&>svg]:shrink-0",
   {
     variants: {
       tone: {
@@ -44,7 +44,7 @@ function StatusBadgeButton({
       aria-pressed={pressed}
       className={cn(
         statusBadgeVariants({ tone: pressed ? tone : "neutral" }),
-        "cursor-pointer outline-none transition-[background-color,color,opacity] hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50",
+        "cursor-pointer outline-none transition-[background-color,color,opacity] hover:opacity-80 active:opacity-70 active:duration-0 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50",
         className
       )}
       {...props}

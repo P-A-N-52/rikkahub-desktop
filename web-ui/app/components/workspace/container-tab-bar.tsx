@@ -32,11 +32,8 @@ import {
   ContextMenuTrigger,
 } from "~/components/ui/context-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip";
-import { cn } from "~/lib/utils";
-import {
-  CreateFolderWorkspaceDialog,
-  WorkspaceTrustDialog,
-} from "~/components/workspace/workspace-create-dialogs";
+import { cn, scrollBehavior } from "~/lib/utils";
+import { WorkspaceTrustDialog } from "~/components/workspace/workspace-create-dialogs";
 import api from "~/services/api";
 import {
   CHAT_CONTAINER,
@@ -113,7 +110,6 @@ export function ContainerTabBar({
   const activeTab = useContainerTabsStore((state) => state.activeTab);
   const groupsCount = useContainerTabsStore((state) => state.groups.length);
   const [dragKey, setDragKey] = React.useState<ContainerKey | null>(null);
-  const [folderDialogOpen, setFolderDialogOpen] = React.useState(false);
   // 信任门目标 + 拒绝语义:创建流拒绝=删除记录;重开已有未信任工作区拒绝=仅关门。
   const [trustTarget, setTrustTarget] = React.useState<{ workspace: WorkspaceDto; fromCreate: boolean } | null>(null);
   // R7 工作区管理:重命名对话框目标 + 输入值(提交 PATCH workspaces/:id)。
@@ -398,7 +394,7 @@ export function ContainerTabBar({
                 placeholder={t("workspace.menu.rename_placeholder")}
                 onChange={(event) => setRenameValue(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") void submitRename();
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing) void submitRename();
                 }}
               />
             </div>
@@ -455,11 +451,6 @@ export function ContainerTabBar({
         </DialogContent>
       </Dialog>
 
-      <CreateFolderWorkspaceDialog
-        open={folderDialogOpen}
-        onOpenChange={setFolderDialogOpen}
-        onCreated={(workspace) => setTrustTarget({ workspace, fromCreate: true })}
-      />
       <WorkspaceTrustDialog
         workspace={trustTarget?.workspace ?? null}
         onOpenChange={(open) => {
@@ -539,18 +530,21 @@ function ContainerTab({
   // 反圆角左右各溢 13px,不论左邻是谁都照画:非焦点标签本身是透明的(只有 hover 才着色),
   // 溢出盖住的是画布而非邻居内容——这就是"面板边缘收束进标签"的那道曲线,少了就成直角台阶。
   const cornerClip = active ? "inset(-2px -15px -2px -15px)" : undefined;
+  const tabRef = React.useRef<HTMLButtonElement>(null);
+  React.useEffect(() => {
+    // I3:仅在激活态切换时平滑滚入视野(不再放在内联 ref 回调里每次重渲染误触发)
+    if (active) tabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest", behavior: scrollBehavior() });
+  }, [active]);
   return (
     <ContextMenu>
       <Tooltip delayDuration={800}>
         <TooltipTrigger asChild>
           <ContextMenuTrigger asChild>
     <button
+      ref={tabRef}
       type="button"
+      data-container-tab=""
       draggable
-      ref={(node) => {
-        // I3:激活标签滚入视野(超过容量收缩下限后靠横向滚动兜底)
-        if (node && active) node.scrollIntoView({ inline: "nearest", block: "nearest" });
-      }}
       onClick={onActivate}
       onAuxClick={(event) => {
         if (event.button === 1 && closable) onClose();
@@ -576,14 +570,22 @@ function ContainerTab({
     >
       <div
         className={cn(
-          "group relative flex h-7 w-full items-center gap-1.5 pl-2.5 pr-1.5 text-compact font-medium transition-colors duration-150",
+          "group relative flex h-7 w-full items-center gap-1.5 pl-2.5 pr-1.5 text-compact font-medium transition-[color,background-color,opacity] active:opacity-80 active:duration-0",
           active
-            ? "rounded-t-[10px] bg-[var(--ds-surface-200)] text-[var(--ds-text-primary)]"
-            : "rounded-[10px] text-[var(--ds-text-secondary)] hover:bg-[var(--ds-on-surface)]",
+            ? "rounded-t-[10px] bg-[var(--ds-active-tab-surface)] text-[var(--ds-text-primary)]"
+            : "rounded-[10px] text-[var(--ds-tab-band-text)] hover:bg-[var(--ds-on-surface)]",
         )}
       >
         <Icon className="size-4 shrink-0" strokeWidth={1.75} />
-        <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-left",
+            // 关闭钮悬停时浮在标签末尾,文字末端淡出让位:不占常驻宽度,悬停时文字也不被挤动。
+            closable && "group-hover:[mask-image:linear-gradient(to_left,transparent_20px,black_36px)]",
+          )}
+        >
+          {label}
+        </span>
         {closable ? (
           <span
             role="button"
@@ -592,7 +594,7 @@ function ContainerTab({
               event.stopPropagation();
               onClose();
             }}
-            className="flex h-5 w-0 shrink-0 items-center justify-center overflow-hidden rounded-full opacity-0 transition-all duration-150 group-hover:ml-0.5 group-hover:w-5 group-hover:opacity-100 hover:bg-[var(--ds-on-surface)]"
+            className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded-full opacity-0 transition-[opacity,background-color] group-hover:opacity-100 hover:bg-[var(--ds-on-surface)] active:opacity-70 active:duration-0 [@media(hover:none)]:opacity-60"
           >
             <X className="size-3.5" strokeWidth={1.75} />
           </span>
@@ -606,25 +608,27 @@ function ContainerTab({
       </div>
       {active ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center">
-          <div className="h-[3px] flex-1 bg-[var(--ds-surface-200)]" />
+          <div className="h-[3px] flex-1 bg-[var(--ds-active-tab-surface)]" />
           <div
+            data-container-tab-ear=""
             className="absolute"
             style={{
               left: -TAB_CORNER_R,
               bottom: -2,
               width: TAB_CORNER_R,
               height: TAB_CORNER_R + 2,
-              background: `radial-gradient(circle ${TAB_CORNER_R}px at 0 0, transparent ${TAB_CORNER_R - 0.5}px, var(--ds-surface-200) ${TAB_CORNER_R}px)`,
+              background: `radial-gradient(circle ${TAB_CORNER_R}px at 0 0, transparent ${TAB_CORNER_R - 0.5}px, var(--ds-active-tab-surface) ${TAB_CORNER_R}px)`,
             }}
           />
           <div
+            data-container-tab-ear=""
             className="absolute"
             style={{
               right: -TAB_CORNER_R,
               bottom: -2,
               width: TAB_CORNER_R,
               height: TAB_CORNER_R + 2,
-              background: `radial-gradient(circle ${TAB_CORNER_R}px at 100% 0, transparent ${TAB_CORNER_R - 0.5}px, var(--ds-surface-200) ${TAB_CORNER_R}px)`,
+              background: `radial-gradient(circle ${TAB_CORNER_R}px at 100% 0, transparent ${TAB_CORNER_R - 0.5}px, var(--ds-active-tab-surface) ${TAB_CORNER_R}px)`,
             }}
           />
         </div>

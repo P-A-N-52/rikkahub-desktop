@@ -3,6 +3,7 @@ import { Bell, ChevronDown, RefreshCw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
+import { Collapse } from "~/components/ui/collapse";
 import { cn } from "~/lib/utils";
 import type { NoticePart as UINoticePart } from "~/types";
 
@@ -12,7 +13,7 @@ import { ChainOfThoughtStep } from "../chain-of-thought";
 // 展开时照原样等宽显示。
 
 /** 助手消息里的一步(与工具调用同在思维链里)。 */
-export function NoticeStepPart({
+export const NoticeStepPart = React.memo(function NoticeStepPart({
   notice,
   isFirst,
   isLast,
@@ -22,7 +23,7 @@ export function NoticeStepPart({
   isLast?: boolean;
 }) {
   return (
-    <div data-part="notice">
+    <div data-part="notice" className="min-w-0 max-w-full">
       <ChainOfThoughtStep
         isFirst={isFirst}
         isLast={isLast}
@@ -33,7 +34,7 @@ export function NoticeStepPart({
       </ChainOfThoughtStep>
     </div>
   );
-}
+});
 
 /** 只有 notice 的用户消息:不画成气泡,不能编辑。一张可展开的卡,每条一行;展开看原文,可重试(最后一条且不在生成时)或删除。 */
 export function NoticeCard({
@@ -64,11 +65,11 @@ export function NoticeCard({
           ))}
         </span>
         <ChevronDown
-          className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform duration-200", expanded && "-rotate-180")}
+          className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform duration-(--ds-duration-base) ease-(--ds-ease-soft)", expanded && "-rotate-180")}
         />
       </button>
-      {expanded ? (
-        <div className="mt-2 flex flex-col gap-2">
+      <Collapse open={expanded}>
+        <div className="flex flex-col gap-2 pt-2">
           {notices.map((notice, index) => (
             <NoticeText key={index} text={notice.text} />
           ))}
@@ -89,7 +90,7 @@ export function NoticeCard({
             </div>
           ) : null}
         </div>
-      ) : null}
+      </Collapse>
     </div>
   );
 }

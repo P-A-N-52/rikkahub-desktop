@@ -7,6 +7,15 @@ import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Assistant, JsonValue, Provider, ProxyConfig, SearchService } from "../../foundation/types";
 import type { Settings } from "../../foundation/types/settings";
+import {
+  DEFAULT_CHAT_COLUMN_MAX_REM,
+  DEFAULT_WIDE_LAYOUT_MARGIN,
+  MAX_WIDE_LAYOUT_MARGIN_PERCENT,
+  MAX_WIDE_LAYOUT_MARGIN_PX,
+  normalizeWideLayoutMarginOrDefault,
+  parseWideLayoutMargin,
+  resolveChatColumnCssMaxWidth,
+} from "../../foundation/chat-layout";
 import { getStringArray, id, isRecord } from "../../foundation/utils";
 import { RUNNING_IN_CONTAINER } from "../../foundation/platform";
 import { searchSelectionAfterDelete } from "../../foundation/search-selection";
@@ -23,11 +32,15 @@ import {
   resolveEffectiveProxy,
 } from "../../foundation/net";
 import { state } from "../../persistence/json-store";
-import { defaultAssistant } from "../../assistants/index";
+import { defaultAssistant, SECOND_DEFAULT_ASSISTANT_ID } from "../../assistants/index";
+import { pickNonRepeatingAssistantId, resolveAssistantBauhausPresets } from "../../assets/icon-rules";
 import { selectionOf, withMcpServerSelected, withMcpToolOverride, type McpSelection } from "../../assistants/extension-selection";
-import { firstProviderModel } from "../../model-providers/index";
-import { loadModelsDev, modelsDevCache } from "../../inference-engine/providers";
-import { backfillModelDisplayNames } from "../../model-providers/display-names";
+import { effectiveProviderForModel, firstProviderModel, CORE_PROVIDER_IDS, companionParentIdOfProvider, isCoreProviderId, normalizeDisabledAbilities, presetIdOfProvider, providerTestModel } from "../../model-providers/index";
+import { oauthFlowFor } from "../../model-providers/auth/flows";
+import { loadModelsDev, modelsDevCache, resetModelsDevRetryCooldown } from "../../inference-engine/providers";
+import { normalizeUserContextLength } from "../../model-providers/model-limits";
+import { normalizeModelReasoningOverride } from "../../model-providers/model-spec";
+import { backfillModelCapabilities, backfillModelDisplayNames } from "../../model-providers/display-names";
 import { syncMcpServerTools } from "../../tools/mcp";
 import { normalizeMcpHeaders } from "../../tools/mcp-headers";
 import { clearMcpOAuth, completeMcpOAuth, ensureFreshMcpToken, startMcpOAuth } from "../../tools/mcp-oauth";
@@ -35,20 +48,34 @@ import { retryMcpServerNow } from "../../tools/mcp-health";
 import { listSkills } from "../../tools/skills";
 import { testSearchService } from "../../search/index";
 import { callImageGeneration } from "../../media/image-gen";
+import { isImageCapableModel } from "../../media/image-capabilities";
 import { memoryStore } from "../../memory/index";
 import { invalidateContextSnapshots } from "../../inference-engine/context-snapshots";
 import { addLog } from "../logs";
 import { error, json, readJson, sseHeaders } from "../request";
 import { broadcastMemoryUpdate, sseFrame } from "../sse";
 import { deleteById, reorderByIds, uniqueStrings, upsertById, validateKnownJsonIds } from "../../foundation/utils";
+import { captureDeletedPosition, insertListItem, upsertOrderedById } from "../../foundation/list-insert";
 import { normalizePreferredPort, normalizeProxyConfig } from "../../foundation/net";
-import { defaultSettings } from "../../app-config/defaults";
-import { DEFAULT_COMPRESS_PROMPT, DEFAULT_OCR_PROMPT, DEFAULT_PROMPT_OPTIMIZE_PROMPT, DEFAULT_SUGGESTION_PROMPT, DEFAULT_TITLE_PROMPT, DEFAULT_TRANSLATION_PROMPT } from "../../app-config/prompts";
+import { DEFAULT_LEARNING_MODE_ID, defaultSettings } from "../../app-config/defaults";
+import { DEFAULT_ASSISTANT_ID } from "../../conversations";
+import { DEFAULT_COMPRESS_PROMPT, DEFAULT_IMAGE_GENERATION_PROMPT, DEFAULT_OCR_PROMPT, DEFAULT_PROMPT_OPTIMIZE_PROMPT, DEFAULT_SUGGESTION_PROMPT, DEFAULT_TITLE_PROMPT, DEFAULT_TRANSLATION_PROMPT } from "../../app-config/prompts";
 import { PI_COMPACTION_PROMPT } from "../../pi-engine/compaction-prompt-text";
 import { updateSettings } from "../../app-config";
 import { markProviderTestResult, providerAuthChanged } from "../../model-providers/checks";
 import { endpointFor, fetchProviderBalance, fetchProviderModels, runProviderCheck } from "../../model-providers/checks";
-import { cancelLogin, currentLoginEvent, loginInProgress, logoutProvider, resumePrompt, startLogin } from "../../model-providers/auth";
+import {
+  cachedUsageSnapshotOf,
+  invalidateProviderUsage,
+  listUsageSnapshots,
+  providerUsageConfigChanged,
+  recordBalanceUsage,
+  refreshProvidersUsage,
+  refreshProviderUsage,
+} from "../../model-providers/usage/executor";
+import { defaultBalanceCurrencyFor, resolveUsageCapability } from "../../model-providers/usage/probe-meta";
+import type { UsageAxis, UsageCapability } from "../../model-providers/usage/types";
+import { cancelLogin, currentLoginEvent, loginInProgress, logoutProvider, resumePrompt, shapingFor, startLogin } from "../../model-providers/auth";
 
 // 全面审查 R5-4:MCP 服务器写操作按 id 串行化。detail/sync 在 await 网络同步(秒级)
 // 期间存在并发写窗口——同 id 的第二个写请求先落地后,慢的那个整对象覆盖会吃掉它的改动
@@ -106,8 +133,136 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
   // settings 快照推送已并入 /api/events 通道(settings 事件)。
   if (path === "settings/display" && request.method === "POST") {
     const body = await readJson<Record<string, JsonValue>>(request);
-    updateSettings({ ...state.settings, displaySetting: { ...state.settings.displaySetting, ...body } });
+    const patch: Record<string, JsonValue> = { ...body };
+    if ("wideLayout" in patch && typeof patch.wideLayout !== "boolean") {
+      return error("wideLayout must be a boolean", 400);
+    }
+    if ("notifyOnTaskComplete" in patch && typeof patch.notifyOnTaskComplete !== "boolean") {
+      return error("notifyOnTaskComplete must be a boolean", 400);
+    }
+    if ("sendOnEnter" in patch && typeof patch.sendOnEnter !== "boolean") {
+      return error("sendOnEnter must be a boolean", 400);
+    }
+    if ("modifierOnlySend" in patch && typeof patch.modifierOnlySend !== "boolean") {
+      return error("modifierOnlySend must be a boolean", 400);
+    }
+    if ("wideLayoutMargin" in patch) {
+      const raw = patch.wideLayoutMargin;
+      if (raw === null || raw === "") {
+        patch.wideLayoutMargin = DEFAULT_WIDE_LAYOUT_MARGIN;
+      } else {
+        const parsed = parseWideLayoutMargin(raw);
+        if (!parsed) {
+          return error(
+            `Invalid wideLayoutMargin: expected 0..${MAX_WIDE_LAYOUT_MARGIN_PX}px or "0%".."${MAX_WIDE_LAYOUT_MARGIN_PERCENT}%"`,
+            400,
+          );
+        }
+        patch.wideLayoutMargin = parsed.css;
+      }
+    }
+    updateSettings({ ...state.settings, displaySetting: { ...state.settings.displaySetting, ...patch } });
     return json({ status: "ok" });
+  }
+  // 开发调参专用接口:查询或实时调节对话界面宽布局左右单侧边距(写入 displaySetting 并经 SSE 即时推送前端热更新;
+  // 用户侧设置界面仅呈现「宽布局模式」开/关两档)。
+  if (path === "settings/chat-layout") {
+    if (request.method === "GET") {
+      const wideLayout = state.settings.displaySetting.wideLayout === true;
+      const wideLayoutMargin = normalizeWideLayoutMarginOrDefault(
+        state.settings.displaySetting.wideLayoutMargin,
+      );
+      return json({
+        wideLayout,
+        wideLayoutMargin,
+        defaultWideLayoutMargin: DEFAULT_WIDE_LAYOUT_MARGIN,
+        defaultMaxWidthRem: DEFAULT_CHAT_COLUMN_MAX_REM,
+        cssMaxWidth: resolveChatColumnCssMaxWidth(wideLayout, wideLayoutMargin),
+      });
+    }
+    if (request.method === "POST" || request.method === "PATCH" || request.method === "PUT") {
+      const body = await readJson<{
+        wideLayout?: unknown;
+        margin?: unknown;
+        wideLayoutMargin?: unknown;
+        marginPx?: unknown;
+        marginPercent?: unknown;
+        reset?: unknown;
+      }>(request);
+      if (!isRecord(body)) return error("Invalid JSON object", 400);
+      if (body.reset !== undefined && typeof body.reset !== "boolean") {
+        return error("reset must be a boolean", 400);
+      }
+      if (body.wideLayout !== undefined && typeof body.wideLayout !== "boolean") {
+        return error("wideLayout must be a boolean", 400);
+      }
+
+      let nextWideLayout =
+        body.reset === true
+          ? false
+          : state.settings.displaySetting.wideLayout === true;
+      if (typeof body.wideLayout === "boolean") {
+        nextWideLayout = body.wideLayout;
+      }
+
+      let nextMargin =
+        body.reset === true
+          ? DEFAULT_WIDE_LAYOUT_MARGIN
+          : normalizeWideLayoutMarginOrDefault(state.settings.displaySetting.wideLayoutMargin);
+
+      const hasMarginInput =
+        body.margin !== undefined ||
+        body.wideLayoutMargin !== undefined ||
+        body.marginPx !== undefined ||
+        body.marginPercent !== undefined;
+
+      if (hasMarginInput) {
+        let candidate: unknown;
+        if (body.marginPx !== undefined) {
+          if (typeof body.marginPx !== "number") {
+            return error(`marginPx must be a number between 0 and ${MAX_WIDE_LAYOUT_MARGIN_PX}`, 400);
+          }
+          candidate = body.marginPx;
+        } else if (body.marginPercent !== undefined) {
+          if (typeof body.marginPercent !== "number" || !Number.isFinite(body.marginPercent)) {
+            return error(`marginPercent must be a number between 0 and ${MAX_WIDE_LAYOUT_MARGIN_PERCENT}`, 400);
+          }
+          candidate = `${body.marginPercent}%`;
+        } else {
+          candidate = body.margin !== undefined ? body.margin : body.wideLayoutMargin;
+        }
+
+        if (candidate === null || candidate === "") {
+          nextMargin = DEFAULT_WIDE_LAYOUT_MARGIN;
+        } else {
+          const parsed = parseWideLayoutMargin(candidate);
+          if (!parsed) {
+            return error(
+              `Invalid horizontal margin: expected 0..${MAX_WIDE_LAYOUT_MARGIN_PX} (px) or "0%".."${MAX_WIDE_LAYOUT_MARGIN_PERCENT}%"`,
+              400,
+            );
+          }
+          nextMargin = parsed.css;
+        }
+      }
+
+      updateSettings({
+        ...state.settings,
+        displaySetting: {
+          ...state.settings.displaySetting,
+          wideLayout: nextWideLayout,
+          wideLayoutMargin: nextMargin,
+        },
+      });
+      return json({
+        status: "ok",
+        wideLayout: nextWideLayout,
+        wideLayoutMargin: nextMargin,
+        defaultWideLayoutMargin: DEFAULT_WIDE_LAYOUT_MARGIN,
+        defaultMaxWidthRem: DEFAULT_CHAT_COLUMN_MAX_REM,
+        cssMaxWidth: resolveChatColumnCssMaxWidth(nextWideLayout, nextMargin),
+      });
+    }
   }
   // 更新单个 action 的快捷键(keys 录制结果)或 enabled 开关。仅接受默认 action 列表内的条目。
   if (path === "settings/keybindings" && request.method === "POST") {
@@ -135,7 +290,11 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
     updateSettings({
       ...state.settings,
       keybindings: defaults.keybindings,
-      displaySetting: { ...state.settings.displaySetting, sendOnEnter: defaults.displaySetting.sendOnEnter },
+      displaySetting: {
+        ...state.settings.displaySetting,
+        sendOnEnter: defaults.displaySetting.sendOnEnter,
+        modifierOnlySend: defaults.displaySetting.modifierOnlySend,
+      },
     });
     return json({ status: "ok" });
   }
@@ -147,20 +306,30 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
   }
   if (path === "settings/assistant/detail" && request.method === "POST") {
     const body = await readJson<Assistant>(request);
-    const assistant = { ...defaultAssistant(), ...body, id: body.id || id() };
+    let nextId = body.id;
+    if (!nextId) {
+      const presetMap = resolveAssistantBauhausPresets(state.settings.assistants.map((item) => item.id));
+      const lastId = state.settings.assistants[state.settings.assistants.length - 1]?.id;
+      const lastPreset = lastId ? presetMap.get(lastId) : undefined;
+      nextId = pickNonRepeatingAssistantId(lastPreset, id);
+    }
+    const assistant = { ...defaultAssistant(), ...body, id: nextId };
+    const defaultAssistantIds = [DEFAULT_ASSISTANT_ID, SECOND_DEFAULT_ASSISTANT_ID];
+    const { items: assistants } = upsertOrderedById(state.settings.assistants, assistant, {
+      getId: (item) => item.id,
+      anchorIds: defaultAssistantIds,
+    });
     updateSettings({
       ...state.settings,
       assistantId: assistant.id,
-      assistants: state.settings.assistants.some((item) => item.id === assistant.id)
-        ? state.settings.assistants.map((item) => (item.id === assistant.id ? assistant : item))
-        : [...state.settings.assistants, assistant],
+      assistants,
       // 保存/重加预置助手 id → 撤销其删除墓碑(同供应商保存语义)。
       dismissedAssistantIds: state.settings.dismissedAssistantIds.filter((item) => item !== assistant.id),
     });
     // 助手改名后刷新 assistant_memory.json 里的 assistantName 快照(§12.4-22),推前端同步。
     memoryStore.refreshAssistantNames(state.settings.assistants);
     broadcastMemoryUpdate();
-    return json({ status: "ok", assistant });
+    return json({ status: "ok", assistant, assistants });
   }
   // 复制助手:克隆配置(新 id、名字由前端算好序号后缀传入)+ 可选一并复制独立记忆。
   // 一条端点做完两件事是刻意的原子性——拆两条会让"助手落库成功、记忆复制失败"留下
@@ -168,22 +337,32 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
   // (对齐 APP copyAssistant:引用同一图片文件的两份助手,删一份会连带删掉另一份的头像)。
   if (path === "settings/assistant/copy" && request.method === "POST") {
     const body = await readJson<{ id?: string; name?: string; copyMemories?: boolean }>(request);
-    const source = state.settings.assistants.find((item) => item.id === body.id);
+    const sourceIndex = state.settings.assistants.findIndex((item) => item.id === body.id);
+    const source = sourceIndex >= 0 ? state.settings.assistants[sourceIndex] : undefined;
     if (!source) return error("Assistant not found", 404);
+    const presetMap = resolveAssistantBauhausPresets(state.settings.assistants.map((item) => item.id));
+    const avoidPresets = [
+      presetMap.get(source.id),
+      state.settings.assistants[sourceIndex + 1] ? presetMap.get(state.settings.assistants[sourceIndex + 1]!.id) : undefined,
+    ].filter((value): value is number => typeof value === "number");
     const copied: Assistant = {
       ...source,
-      id: id(),
+      id: pickNonRepeatingAssistantId(avoidPresets, id),
       name: String(body.name ?? "").trim() || source.name,
-      // 头像 Image→Dummy:头像图片是文件系统实体,两份助手引用同一文件,删一份连带
+      // 头像 Image/Url→Dummy:头像图片是文件系统实体,两份助手引用同一文件,删一份连带
       // 删文件会让另一份头像裂图(对齐 APP copyAssistant 同款处理)。
-      avatar: source.avatar?.type === "image" ? { type: "dummy" } : source.avatar,
+      avatar: source.avatar?.type === "image" || source.avatar?.type === "url" ? { type: "dummy" } : source.avatar,
     };
+    const assistants = insertListItem(state.settings.assistants, copied, {
+      getId: (item) => item.id,
+      duplicateAfterId: source.id,
+    });
     updateSettings({
       ...state.settings,
-      assistants: [...state.settings.assistants, copied],
+      assistants,
     });
     if (body.copyMemories) memoryStore.copyAssistantMemories(source.id, copied.id);
-    return json({ status: "ok", assistant: copied });
+    return json({ status: "ok", assistant: copied, assistants });
   }
   const assistantDelete = path.match(/^settings\/assistant\/([^/]+)$/);
   if (assistantDelete && request.method === "DELETE") {
@@ -359,7 +538,9 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
     return json({ status: "ok" });
   }
   if (path === "settings/mcp-server/detail" && request.method === "POST") {
-    const body = await readJson<Record<string, JsonValue>>(request);
+    const rawBody = await readJson<Record<string, JsonValue> & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const serverId = String(body.id ?? id());
     return withMcpServerWriteLock(serverId, async () => {
       const common = isRecord(body.commonOptions) ? body.commonOptions : {};
@@ -455,9 +636,12 @@ export async function handleSettingsRoutes(request: Request, url: URL, path: str
       const liveSource = (state.settings.mcpServers as Array<Record<string, JsonValue>>).find((item) => String(item.id) === serverId)?.source;
       delete server.source;
       if (liveSource !== undefined) server.source = liveSource;
-      const result = upsertById(state.settings.mcpServers as JsonValue[], server);
+      const result = upsertOrderedById(state.settings.mcpServers as JsonValue[], server as JsonValue, {
+        getId: (entry) => (isRecord(entry) ? String(entry.id ?? "") : ""),
+        duplicateAfterId: insertAfterId,
+      });
       updateSettings({ ...state.settings, mcpServers: result.items });
-      return json({ status: "ok", server: result.item });
+      return json({ status: "ok", server: result.item, mcpServers: result.items });
     });
   }
   const mcpDelete = path.match(/^settings\/mcp-server\/([^/]+)$/);
@@ -562,7 +746,9 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
   if (path === "settings/mode-injection/detail" && request.method === "POST") {
-    const body = await readJson<Record<string, JsonValue>>(request);
+    const rawBody = await readJson<Record<string, JsonValue> & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const item = {
       type: "mode",
       enabled: true,
@@ -575,9 +761,13 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
       id: String(body.id ?? id()),
       name: String(body.name ?? "Mode Injection"),
     };
-    const result = upsertById(state.settings.modeInjections as JsonValue[], item);
+    const result = upsertOrderedById(state.settings.modeInjections as JsonValue[], item as JsonValue, {
+      getId: (entry) => (isRecord(entry) ? String(entry.id ?? "") : ""),
+      duplicateAfterId: insertAfterId,
+      anchorIds: [DEFAULT_LEARNING_MODE_ID],
+    });
     updateSettings({ ...state.settings, modeInjections: result.items });
-    return json({ status: "ok", item: result.item });
+    return json({ status: "ok", item: result.item, modeInjections: result.items });
   }
   const modeDelete = path.match(/^settings\/mode-injection\/([^/]+)$/);
   if (modeDelete && request.method === "DELETE") {
@@ -598,7 +788,9 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return json({ status: "ok" });
   }
   if (path === "settings/lorebook/detail" && request.method === "POST") {
-    const body = await readJson<Record<string, JsonValue>>(request);
+    const rawBody = await readJson<Record<string, JsonValue> & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const item = {
       enabled: true,
       description: "",
@@ -607,9 +799,12 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
       id: String(body.id ?? id()),
       name: String(body.name ?? "Lorebook"),
     };
-    const result = upsertById(state.settings.lorebooks as JsonValue[], item);
+    const result = upsertOrderedById(state.settings.lorebooks as JsonValue[], item as JsonValue, {
+      getId: (entry) => (isRecord(entry) ? String(entry.id ?? "") : ""),
+      duplicateAfterId: insertAfterId,
+    });
     updateSettings({ ...state.settings, lorebooks: result.items });
-    return json({ status: "ok", item: result.item });
+    return json({ status: "ok", item: result.item, lorebooks: result.items });
   }
   const lorebookDelete = path.match(/^settings\/lorebook\/([^/]+)$/);
   if (lorebookDelete && request.method === "DELETE") {
@@ -630,11 +825,16 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return json({ status: "ok" });
   }
   if (path === "settings/quick-message/detail" && request.method === "POST") {
-    const body = await readJson<Record<string, JsonValue>>(request);
+    const rawBody = await readJson<Record<string, JsonValue> & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const item = { title: "", content: "", ...body, id: String(body.id ?? id()) };
-    const result = upsertById(state.settings.quickMessages as JsonValue[], item);
+    const result = upsertOrderedById(state.settings.quickMessages as JsonValue[], item as JsonValue, {
+      getId: (entry) => (isRecord(entry) ? String(entry.id ?? "") : ""),
+      duplicateAfterId: insertAfterId,
+    });
     updateSettings({ ...state.settings, quickMessages: result.items });
-    return json({ status: "ok", item: result.item });
+    return json({ status: "ok", item: result.item, quickMessages: result.items });
   }
   const quickMessageDelete = path.match(/^settings\/quick-message\/([^/]+)$/);
   if (quickMessageDelete && request.method === "DELETE") {
@@ -659,6 +859,13 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     updateSettings({ ...state.settings, enableWebSearch: body.enabled });
     return json({ status: "ok" });
   }
+  if (path === "settings/image-generation/enabled" && request.method === "POST") {
+    const body = await readJson<{ enabled: boolean }>(request);
+    if (typeof body.enabled === "boolean") {
+      updateSettings({ ...state.settings, enableImageGeneration: body.enabled });
+    }
+    return json({ status: "ok" });
+  }
   if (path === "settings/search/service" && request.method === "POST") {
     const body = await readJson<{ index: number }>(request);
     updateSettings({ ...state.settings, searchServiceSelected: body.index });
@@ -677,12 +884,14 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     return json({ status: "ok" });
   }
   if (path === "settings/search/service/detail" && request.method === "POST") {
-    const body = await readJson<SearchService>(request);
+    const rawBody = await readJson<SearchService & { insertAfterId?: unknown }>(request);
+    const insertAfterId = typeof rawBody.insertAfterId === "string" && rawBody.insertAfterId ? rawBody.insertAfterId : undefined;
+    const { insertAfterId: _ignoreInsertAfter, ...body } = rawBody;
     const service: SearchService = { ...body, id: String(body.id ?? id()) };
     const services = state.settings.searchServices as SearchService[];
     const existing = services.find((item) => String(item.id) === String(service.id));
     // Invalidate testPassed when any auth/endpoint field changes. Preset types
-    // (bing_local, rikkahub) don't need testPassed gating — they always show in chat.
+    // (bing_local) don't need testPassed gating — they always show in chat.
     if (existing && existing.testPassed === true) {
       const changed = SEARCH_SERVICE_AUTH_FIELDS.some((key) => String(existing[key] ?? "") !== String(service[key] ?? ""));
       if (changed) {
@@ -693,15 +902,29 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
         service.testPassedAt = existing.testPassedAt;
       }
     }
+    const prevSelectedId = String(services[state.settings.searchServiceSelected]?.id ?? "");
+    const { items: nextServices } = upsertOrderedById(services, service, {
+      getId: (item) => String(item.id ?? ""),
+      getFamilyKey: (item) => String(item.type ?? "").trim().toLowerCase() || null,
+      duplicateAfterId: insertAfterId,
+      isAnchor: (item) => {
+        const t = String(item.type ?? "").trim().toLowerCase();
+        return t === "bing_local";
+      },
+    });
+    // 插入在原选中项之前会导致其下标右移：按原选中项 id 重算下标，确保对话正在用的搜索服务绝不漂移。
+    const nextSelectedIdx = prevSelectedId
+      ? Math.max(0, nextServices.findIndex((item) => String(item.id ?? "") === prevSelectedId))
+      : state.settings.searchServiceSelected;
     updateSettings({
       ...state.settings,
-      // 新建只追加,不改对话正在用的搜索服务:当前服务只在主界面搜索选择器里切换。
-      searchServices: existing ? services.map((item) => (String(item.id) === String(service.id) ? service : item)) : [...services, service],
+      searchServices: nextServices,
+      searchServiceSelected: nextSelectedIdx,
       // R1-12:手动保存/重加某 type → 撤销其删除墓碑(之后再删会重新记录)。
       dismissedSearchServiceTypes: state.settings.dismissedSearchServiceTypes
         .filter((t) => t !== String(service.type ?? "").toLowerCase()),
     });
-    return json({ status: "ok", service });
+    return json({ status: "ok", service, searchServices: nextServices, searchServiceSelected: nextSelectedIdx });
   }
   if (path === "settings/search/service/test" && request.method === "POST") {
     const body = await readJson<SearchService>(request);
@@ -762,10 +985,15 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
       titleGenerationEnabled: typeof body.titleGenerationEnabled === "boolean" ? body.titleGenerationEnabled : state.settings.titleGenerationEnabled,
       translateModeId: String(body.translateModeId ?? state.settings.translateModeId),
       imageGenerationModelId: String(body.imageGenerationModelId ?? state.settings.imageGenerationModelId),
+      enableImageGeneration:
+        typeof body.enableImageGeneration === "boolean"
+          ? body.enableImageGeneration
+          : state.settings.enableImageGeneration,
       ocrModelId: String(body.ocrModelId ?? state.settings.ocrModelId),
       compressModelId: String(body.compressModelId ?? state.settings.compressModelId),
       promptOptimizeModelId: String(body.promptOptimizeModelId ?? state.settings.promptOptimizeModelId ?? ""),
       promptOptimizePrompt: String(body.promptOptimizePrompt ?? state.settings.promptOptimizePrompt ?? DEFAULT_PROMPT_OPTIMIZE_PROMPT),
+      imageGenerationPrompt: String(body.imageGenerationPrompt ?? state.settings.imageGenerationPrompt ?? DEFAULT_IMAGE_GENERATION_PROMPT),
       titlePrompt: String(body.titlePrompt ?? state.settings.titlePrompt ?? DEFAULT_TITLE_PROMPT),
       translatePrompt: String(body.translatePrompt ?? state.settings.translatePrompt ?? DEFAULT_TRANSLATION_PROMPT),
       suggestionPrompt: String(body.suggestionPrompt ?? state.settings.suggestionPrompt ?? DEFAULT_SUGGESTION_PROMPT),
@@ -800,54 +1028,169 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
   }
   if (path === "settings/provider" && request.method === "POST") {
     // oauthStatus 是 stripAuthSecrets 下发给前端的派生视图,前端 draft 整对象回传时会带上它;
-    // 落进 state 就成了不随 oauth 同步的僵尸字段(登出后仍 signedIn:true)。入口即剥。
-    const { oauthStatus: _view, ...body } = await readJson<Provider & { oauthStatus?: unknown }>(request);
-    updateSettings({
-      ...state.settings,
-      providers: state.settings.providers.some((item) => item.id === body.id)
-        ? state.settings.providers.map((item) => {
-          if (item.id !== body.id) return item;
-          // 订阅供应商(方案 §3):前端只见 oauthStatus 安全视图,绝不会回传 credential;
-          // 若直接 {...item, ...body},body 缺 oauth 会把服务端凭证清空。这里强制保留现凭证,
-          // 登录/注销只能走 oauth/start|logout 端点(它们才是凭证写路径)。
-          const preservedOAuth = item.oauth;
-          // 订阅供应商的 authMode 由服务端唯一写路径(登录/注销端点)管理,前端 draft 的
-          // authMode 可能滞后于 SSE 同步(如登录成功后 draft 仍是旧值),直接采信会丢登录态。
-          const preservedAuthMode = item.authMode === "oauth" ? item.authMode : body.authMode;
-          // 全面审查 R5-3:凭据/端点字段变更即撤销"已验证"(对齐 search/service/detail 的
-          // 失效规则)——apiKey/baseUrl 都换了,旧测试结论不再成立,徽章不能继续绿着。
-          // 未变更时保持既有语义:测过一次即保留,防止无关字段编辑抖掉测试状态。
-          if (providerAuthChanged(item, body)) return { ...item, ...body, oauth: preservedOAuth, authMode: preservedAuthMode, testPassed: false, testPassedAt: 0 };
+    // insertAfterId 是本次插入意图元数据(右键复制);两者入口即剥,绝不落进 state。
+    const { oauthStatus: _view, insertAfterId: rawInsertAfterId, ...rawBody } = await readJson<
+      Provider & { oauthStatus?: unknown; insertAfterId?: unknown }
+    >(request);
+    // 清洗模型的 contextLength / reasoningOverride / disabledAbilities:非法或空值一律剥离,防止脏值落盘。
+    const body: Provider = {
+      ...rawBody,
+      models: Array.isArray(rawBody.models)
+        ? rawBody.models.map((m) => {
+            let next = m;
+            if ("contextLength" in next) {
+              const valid = normalizeUserContextLength(next.contextLength);
+              if (valid != null) {
+                next = valid === next.contextLength ? next : { ...next, contextLength: valid };
+              } else {
+                const { contextLength: _drop, ...rest } = next;
+                next = rest;
+              }
+            }
+            if ("reasoningOverride" in next) {
+              const validOverride = normalizeModelReasoningOverride(next.reasoningOverride);
+              if (validOverride != null) {
+                next = { ...next, reasoningOverride: validOverride };
+              } else {
+                const { reasoningOverride: _drop, ...rest } = next;
+                next = rest;
+              }
+            }
+            if ("disabledAbilities" in next) {
+              const validDisabled = normalizeDisabledAbilities(next.disabledAbilities);
+              if (validDisabled != null) {
+                next = { ...next, disabledAbilities: validDisabled };
+              } else {
+                const { disabledAbilities: _drop, ...rest } = next;
+                next = rest;
+              }
+            }
+            return next;
+          })
+        : [],
+    };
+    const insertAfterId = typeof rawInsertAfterId === "string" && rawInsertAfterId ? rawInsertAfterId : undefined;
+    const exists = state.settings.providers.some((item) => item.id === body.id);
+    let nextProviders: Provider[];
+    let nextDeletedPositions = state.settings.deletedProviderPositions ?? {};
+    let savedId = body.id;
+
+    const previousProvider = exists ? state.settings.providers.find((item) => item.id === body.id) ?? null : null;
+    if (exists) {
+      nextProviders = state.settings.providers.map((item) => {
+        if (item.id !== body.id) return item;
+        // 订阅供应商(方案 §3):前端只见 oauthStatus 安全视图,绝不会回传 credential;
+        // 若直接 {...item, ...body},body 缺 oauth 会把服务端凭证清空。这里强制保留现凭证,
+        // 登录/注销只能走 oauth/start|logout 端点(它们才是凭证写路径)。
+        const preservedOAuth = item.oauth;
+        // 订阅供应商的 authMode / oauthFlow 由服务端唯一写路径管理,前端 draft 可能滞后于 SSE 同步。
+        const preservedAuthMode = item.authMode === "oauth" ? item.authMode : body.authMode;
+        const preservedOAuthFlow = item.oauthFlow ?? body.oauthFlow;
+        const preservedPresetId = item.presetId ?? body.presetId;
+        // 全面审查 R5-3:凭据/端点字段变更即撤销"已验证"(对齐 search/service/detail 的
+        // 失效规则)——apiKey/baseUrl 都换了,旧测试结论不再成立,徽章不能继续绿着。
+        if (providerAuthChanged(item, body)) {
           return {
             ...item,
             ...body,
             oauth: preservedOAuth,
             authMode: preservedAuthMode,
-            testPassed: item.testPassed === true ? true : body.testPassed,
-            testPassedAt: item.testPassed === true ? item.testPassedAt : body.testPassedAt,
+            ...(preservedOAuthFlow ? { oauthFlow: preservedOAuthFlow } : {}),
+            ...(preservedPresetId ? { presetId: preservedPresetId } : {}),
+            testPassed: false,
+            testPassedAt: 0,
           };
-        })
-        : [...state.settings.providers, { ...body, id: body.id || id(), builtIn: false }],
+        }
+        return {
+          ...item,
+          ...body,
+          oauth: preservedOAuth,
+          authMode: preservedAuthMode,
+          ...(preservedOAuthFlow ? { oauthFlow: preservedOAuthFlow } : {}),
+          ...(preservedPresetId ? { presetId: preservedPresetId } : {}),
+          testPassed: item.testPassed === true ? true : body.testPassed,
+          testPassedAt: item.testPassed === true ? item.testPassedAt : body.testPassedAt,
+        };
+      });
+    } else {
+      savedId = body.id || id();
+      const inferredPresetId = presetIdOfProvider({ ...body, id: savedId });
+      const inferredFlow = body.oauthFlow ?? oauthFlowFor({ id: savedId, oauth: body.oauth, oauthFlow: body.oauthFlow })?.id;
+      const created: Provider = {
+        ...body,
+        id: savedId,
+        builtIn: inferredPresetId ? (body.builtIn ?? true) : false,
+        ...(inferredPresetId ? { presetId: inferredPresetId } : {}),
+        ...(inferredFlow ? { oauthFlow: inferredFlow } : {}),
+      };
+      const hasSameFamily = inferredPresetId
+        ? state.settings.providers.some((p) => presetIdOfProvider(p) === inferredPresetId)
+        : false;
+      const restoredPosition =
+        !insertAfterId && inferredPresetId && !hasSameFamily
+          ? nextDeletedPositions[inferredPresetId] ?? null
+          : null;
+      nextProviders = insertListItem(state.settings.providers, created, {
+        getId: (item) => item.id,
+        getFamilyKey: (item) => presetIdOfProvider(item),
+        getCompanionParentKey: (item) => companionParentIdOfProvider(item),
+        duplicateAfterId: insertAfterId,
+        restoredPosition,
+        anchorIds: CORE_PROVIDER_IDS,
+      });
+      // 删后重加归位后消费掉位置快照(后续再删会重新记录最新位置)。
+      if (restoredPosition && inferredPresetId) {
+        const { [inferredPresetId]: _consumed, ...restPositions } = nextDeletedPositions;
+        nextDeletedPositions = restPositions;
+      }
+    }
+
+    updateSettings({
+      ...state.settings,
+      providers: nextProviders,
+      deletedProviderPositions: nextDeletedPositions,
       // 保存/重加预置 id → 撤销其删除墓碑(同搜索服务 detail 的 R1-12 语义;新增的自定义
       // id 从未进过墓碑,filter 为天然 no-op)。
-      dismissedProviderIds: state.settings.dismissedProviderIds.filter((item) => item !== body.id),
+      dismissedProviderIds: state.settings.dismissedProviderIds.filter((item) => item !== savedId),
     });
-    return json({ status: "ok" });
+    const updatedProvider = nextProviders.find((item) => item.id === savedId);
+    if (previousProvider && updatedProvider && providerUsageConfigChanged(previousProvider, updatedProvider)) {
+      invalidateProviderUsage(savedId);
+    }
+    const sanitizedProviders = stripAuthSecrets(state.settings).providers;
+    return json({
+      status: "ok",
+      provider: sanitizedProviders.find((p) => p.id === savedId),
+      providers: sanitizedProviders,
+    });
   }
   const providerDelete = path.match(/^settings\/provider\/([^/]+)$/);
   if (providerDelete && request.method === "DELETE") {
     const idValue = decodeURIComponent(providerDelete[1]);
     if (state.settings.providers.length <= 1) return error("At least one provider is required", 400);
-    // 删的是预置供应商 → 记墓碑,防 state-load 的缺省补齐在下次启动复活它(同 R1-12
-    // 搜索服务)。自定义供应商 id 不在默认清单,不产生墓碑。
-    const isPresetProvider = defaultSettings().providers.some((item) => item.id === idValue);
+    const target = state.settings.providers.find((item) => item.id === idValue);
+    const remaining = state.settings.providers.filter((item) => item.id !== idValue);
+    // 删的是预置供应商且删后列表不再有该预置族的存活实例 → 记录相对位置快照,重加时精准归位。
+    let nextDeletedPositions = state.settings.deletedProviderPositions ?? {};
+    if (target) {
+      const presetKey = presetIdOfProvider(target);
+      const stillHasFamily = presetKey ? remaining.some((item) => presetIdOfProvider(item) === presetKey) : false;
+      if (presetKey && !stillHasFamily) {
+        const pos = captureDeletedPosition(state.settings.providers, idValue, (item) => item.id);
+        if (pos) nextDeletedPositions = { ...nextDeletedPositions, [presetKey]: pos };
+      }
+    }
+    // 删的是核心常驻预置 → 记墓碑,防 state-load 的缺省补齐在下次启动复活它。
+    const isCorePreset = isCoreProviderId(idValue);
     updateSettings({
       ...state.settings,
-      providers: state.settings.providers.filter((item) => item.id !== idValue),
-      dismissedProviderIds: isPresetProvider
+      providers: remaining,
+      deletedProviderPositions: nextDeletedPositions,
+      dismissedProviderIds: isCorePreset
         ? uniqueStrings([...state.settings.dismissedProviderIds, idValue])
         : state.settings.dismissedProviderIds,
     });
+    invalidateProviderUsage(idValue);
     return json({ status: "deleted" });
   }
   if (path === "settings/provider/reorder" && request.method === "POST") {
@@ -895,10 +1238,64 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     const providerItem = state.settings.providers.find((item) => item.id === body.providerId);
     if (!providerItem) return error("Provider not found", 404);
     try {
-      return json(await fetchProviderBalance(providerItem));
+      const result = await fetchProviderBalance(providerItem);
+      const numeric = Number(result.value);
+      if (Number.isFinite(numeric)) {
+        recordBalanceUsage(providerItem, numeric, result.preview, defaultBalanceCurrencyFor(providerItem));
+      }
+      return json(result);
     } catch (err) {
       return error(err instanceof Error ? err.message : String(err), 502);
     }
+  }
+  // 统一用量/余额快照通道（始终返回规范化 UsageSnapshot 五态信封：idle/ok/stale/error/unavailable，
+  // 保留 failureKind / code / retryAfterMs 与瞬时故障下的旧读数，供设置页及未来状态栏/侧栏共用）。
+  if (path === "settings/provider/usage" && request.method === "POST") {
+    const body = await readJson<{
+      providerId: string;
+      axis?: UsageAxis;
+      force?: boolean;
+      maxAgeMs?: number;
+    }>(request);
+    const providerItem = state.settings.providers.find((item) => item.id === body.providerId);
+    if (!providerItem) return error("Provider not found", 404);
+    const axis: UsageAxis = body.axis === "windows" || body.axis === "balance" ? body.axis : "all";
+    const snapshot = await refreshProviderUsage(providerItem, {
+      axis,
+      force: body.force ?? true,
+      ...(typeof body.maxAgeMs === "number" && Number.isFinite(body.maxAgeMs) ? { maxAgeMs: body.maxAgeMs } : {}),
+    });
+    return json(snapshot);
+  }
+  if (path === "settings/provider/usage" && request.method === "GET") {
+    const providerId = url.searchParams.get("providerId") ?? "";
+    if (!providerId) return error("providerId is required", 400);
+    return json(cachedUsageSnapshotOf(providerId));
+  }
+  // 批量快照与能力预解析（未来状态栏/侧栏首帧水合单次请求拿全，避免 N 次串行 GET）。
+  if (path === "settings/providers/usage" && request.method === "GET") {
+    const capabilities: Record<string, UsageCapability> = {};
+    for (const provider of state.settings.providers) {
+      capabilities[provider.id] = resolveUsageCapability(provider);
+    }
+    return json({
+      snapshots: listUsageSnapshots(state.settings.providers),
+      capabilities,
+    });
+  }
+  if (path === "settings/providers/usage/refresh" && request.method === "POST") {
+    const body = await readJson<{ providerIds?: string[]; force?: boolean; maxAgeMs?: number }>(request).catch(
+      () => ({}) as { providerIds?: string[]; force?: boolean; maxAgeMs?: number },
+    );
+    const filterSet = Array.isArray(body.providerIds) ? new Set(body.providerIds.map(String)) : null;
+    const targets = filterSet
+      ? state.settings.providers.filter((item) => filterSet.has(item.id))
+      : state.settings.providers.filter((item) => item.enabled);
+    const snapshots = await refreshProvidersUsage(targets, {
+      force: body.force ?? false,
+      ...(typeof body.maxAgeMs === "number" && Number.isFinite(body.maxAgeMs) ? { maxAgeMs: body.maxAgeMs } : {}),
+    });
+    return json({ snapshots });
   }
   if (path === "settings/provider/test" && request.method === "POST") {
     const body = await readJson<{ providerId: string; modelId?: string }>(request);
@@ -907,13 +1304,31 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     try {
       const result = await fetchProviderModels(providerItem);
       const selectedModel = firstProviderModel(providerItem, body.modelId, result.models);
+      const effectiveProvider = effectiveProviderForModel(
+        providerItem,
+        providerTestModel(providerItem, selectedModel, result.models),
+      );
+      const isStreamingOnly =
+        effectiveProvider.authMode === "oauth" &&
+        effectiveProvider.oauth != null &&
+        shapingFor(effectiveProvider.oauth.flow).streamingOnly === true;
       const checks = [];
       for (const mode of ["non_stream", "stream", "tools"] as const) {
+        if (isStreamingOnly && mode === "non_stream") {
+          checks.push({
+            mode,
+            ok: true,
+            status: 200,
+            endpoint: endpointFor(effectiveProvider),
+            preview: "该订阅通道仅开放 SSE 流式端点，非流式调用已自动转为流式收集。",
+          });
+          continue;
+        }
         checks.push(await runProviderCheck(providerItem, mode, selectedModel, result.models).catch((err) => ({
           mode,
           ok: false,
           status: 0,
-          endpoint: endpointFor(providerItem),
+          endpoint: endpointFor(effectiveProvider),
           preview: friendlyRequestError(err, state.settings.proxyConfig),
         })));
       }
@@ -921,7 +1336,7 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
       return json({
         status: "ok",
         endpoint: result.endpoint,
-        responseApiEndpoint: endpointFor(providerItem),
+        responseApiEndpoint: endpointFor(effectiveProvider),
         testModelId: selectedModel,
         modelCount: result.models.length,
         models: result.models.slice(0, 20),
@@ -939,14 +1354,20 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     if (!providerItem) return error("Provider not found", 404);
     const requestedModelId = String(body.modelId ?? "").trim();
     const modelItem = (providerItem.models ?? []).find((item) => item.modelId === requestedModelId)
-      ?? (providerItem.models ?? []).find((item) => (item.type as string) === "IMAGE")
+      ?? (providerItem.models ?? []).find((item) => isImageCapableModel(item, providerItem))
       ?? null;
     if (!modelItem) return error("No image model available for this provider", 400);
     // 4-4:显式 modelId 覆盖复用生图管线;此前临时改写全局 imageGenerationModelId
     // 再 finally 还原,测试期间的真实生图/并发的另一个测试会读到被测模型(多标签页下必现)。
     try {
       const prompt = String(body.prompt ?? "A red apple on a white background").trim() || "A red apple on a white background";
-      const images = await callImageGeneration({ prompt, numberOfImages: 1, aspectRatio: "square", overrideModelUuid: modelItem.id });
+      const images = await callImageGeneration({
+        prompt,
+        numberOfImages: 1,
+        aspectRatio: "square",
+        overrideModelUuid: modelItem.id,
+        ephemeralTest: true,
+      });
       const generated = images[0];
       if (!generated) return error("Image generation returned no images", 502);
       return json({
@@ -971,9 +1392,17 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
           send("progress", { message: "正在读取模型列表..." });
           const result = await fetchProviderModels(providerItem);
           const selectedModel = firstProviderModel(providerItem, body.modelId, result.models);
+          const effectiveProvider = effectiveProviderForModel(
+            providerItem,
+            providerTestModel(providerItem, selectedModel, result.models),
+          );
+          const isStreamingOnly =
+            effectiveProvider.authMode === "oauth" &&
+            effectiveProvider.oauth != null &&
+            shapingFor(effectiveProvider.oauth.flow).streamingOnly === true;
           send("models", {
             endpoint: result.endpoint,
-            responseApiEndpoint: endpointFor(providerItem),
+            responseApiEndpoint: endpointFor(effectiveProvider),
             testModelId: selectedModel,
             modelCount: result.models.length,
             models: result.models.slice(0, 20),
@@ -982,11 +1411,23 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
           const checks = [];
           for (const mode of ["non_stream", "stream", "tools"] as const) {
             send("progress", { message: `正在测试 ${mode}...` });
+            if (isStreamingOnly && mode === "non_stream") {
+              const skippedCheck = {
+                mode,
+                ok: true,
+                status: 200,
+                endpoint: endpointFor(effectiveProvider),
+                preview: "该订阅通道仅开放 SSE 流式端点，非流式调用已自动转为流式收集。",
+              };
+              checks.push(skippedCheck);
+              send("check", skippedCheck);
+              continue;
+            }
             const check = await runProviderCheck(providerItem, mode, selectedModel, result.models).catch((err) => ({
               mode,
               ok: false,
               status: 0,
-              endpoint: endpointFor(providerItem),
+              endpoint: endpointFor(effectiveProvider),
               preview: friendlyRequestError(err, state.settings.proxyConfig),
             }));
             checks.push(check);
@@ -996,7 +1437,7 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
           send("done", {
             status: "ok",
             endpoint: result.endpoint,
-            responseApiEndpoint: endpointFor(providerItem),
+            responseApiEndpoint: endpointFor(effectiveProvider),
             testModelId: selectedModel,
             modelCount: result.models.length,
             models: result.models.slice(0, 20),
@@ -1020,7 +1461,12 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     // 的 context 上限与官方显示名立即可用(不用等每日 TTL)。fire-and-forget 列表返回
     // 不被阻塞;刷新完成后回填未认领行,前端经 SSE 静默收到规整名(第一帧已由渲染层
     // 启发式兜底,此处是权威真值落地)。
-    runBackgroundTask(() => loadModelsDev(true).then(() => backfillModelDisplayNames(modelsDevCache)));
+    runBackgroundTask(() =>
+      loadModelsDev(true).then(() => {
+        backfillModelDisplayNames(modelsDevCache);
+        backfillModelCapabilities(modelsDevCache);
+      }),
+    );
     try {
       const result = await fetchProviderModels(providerItem);
       if (body.save) {
@@ -1055,6 +1501,7 @@ ${outcome.serverName ? `<p>${esc(outcome.serverName)}</p>` : ""}
     });
     updateSettings({ ...state.settings, proxyConfig });
     applyEffectiveProxy(state.settings.proxyConfig);
+    resetModelsDevRetryCooldown();
     return json({ status: "ok", config: proxyConfig, ...proxyStatusPayload(state.settings.proxyConfig) });
   }
   if (path === "web-auth/status" && request.method === "GET") {

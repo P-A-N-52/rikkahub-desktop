@@ -58,9 +58,19 @@ export function getSystemInfoSnapshot(): SystemInfo {
   }
 }
 
+/** 同步读取系统版本摘要,桌面壳与浏览器预览均可首帧返回。 */
+export function getCachedSystemSummary(): string {
+  return getSystemInfoSnapshot().summary;
+}
+
 /** 是否 Windows 平台(shell 路径等 Windows-only 设置的渲染开关)。 */
 export function isWindowsPlatform(): boolean {
   return getSystemInfoSnapshot().platform === "windows";
+}
+
+/** 是否 Linux 平台(无边框窗口 8 方向缩放边缘等 Linux 桌面特化的渲染开关)。 */
+export function isLinuxPlatform(): boolean {
+  return getSystemInfoSnapshot().platform === "linux";
 }
 
 /** macOS 由原生标题栏处理窗控和拖拽;浏览器不接管页面鼠标事件。 */

@@ -10,7 +10,7 @@ import { join, relative } from "node:path";
 
 import { applyModelOutlet } from "../pi-engine/model-bridge";
 import type { ModelRequestRecord } from "./contract";
-import { createModelOutlet } from "./model-outlet";
+import { clearModelOutletBearerCacheForTest, createModelOutlet } from "./model-outlet";
 
 const identity = { providerId: "p1", providerName: "出口测试" };
 
@@ -25,6 +25,21 @@ beforeAll(() => {
       received.push({ url: req.url, method: req.method, headers: req.headers, body: await req.text() });
       const path = new URL(req.url).pathname;
       if (path === "/fail") return new Response('{"error":{"message":"quota exceeded"}}', { status: 429 });
+      if (path === "/stalled-stream") {
+        const encoder = new TextEncoder();
+        const stalled = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode("data: partial\n\n"));
+          },
+        });
+        return new Response(stalled, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (path === "/bearer-only") {
+        if (!req.headers.get("authorization")?.startsWith("Bearer sk-relay-outlet") || req.headers.has("x-api-key")) {
+          return new Response('{"error":{"message":"未提供令牌"}}', { status: 401 });
+        }
+        return new Response("data: bearer-ok\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
       return new Response("data: hello\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
     },
   });
@@ -103,6 +118,46 @@ describe("A 行为:模型出口", () => {
     expect(records[0]!.error).toBeTruthy();
   });
 
+  test("第三方 Claude 中转站 Bearer-only：首包 401 自动改发纯 Bearer 并按 origin+keyHash 记忆，换 Key 重新协商", async () => {
+    clearModelOutletBearerCacheForTest();
+    try {
+      const { records, outlet } = outletWithLog();
+      const beforeCount = received.length;
+      const res1 = await outlet(`${server.url}bearer-only`, {
+        method: "POST",
+        headers: { "x-api-key": "sk-relay-outlet", "anthropic-version": "2023-06-01" },
+        body: "{}",
+      });
+      expect(res1.status).toBe(200);
+      expect(await res1.text()).toBe("data: bearer-ok\n\n");
+      await flushLogs();
+      // 首轮发了 2 次上游请求（x-api-key 401 → Bearer 200），但日志只记 1 条成功结果。
+      expect(received.length - beforeCount).toBe(2);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ ok: true, status: 200 });
+
+      // 同 origin + 同 key 命中记忆，直接 1 次纯 Bearer 请求成功。
+      const res2 = await outlet(`${server.url}bearer-only`, {
+        method: "POST",
+        headers: { "x-api-key": "sk-relay-outlet", "anthropic-version": "2023-06-01" },
+        body: "{}",
+      });
+      expect(res2.status).toBe(200);
+      expect(received.length - beforeCount).toBe(3);
+
+      // 同 origin 更换 API Key 时不误复用旧 key 缓存，须重新走 x-api-key 优先协商（再发 2 次上游请求）。
+      const res3 = await outlet(`${server.url}bearer-only`, {
+        method: "POST",
+        headers: { "x-api-key": "sk-relay-outlet-rotated", "anthropic-version": "2023-06-01" },
+        body: "{}",
+      });
+      expect(res3.status).toBe(200);
+      expect(received.length - beforeCount).toBe(5);
+    } finally {
+      clearModelOutletBearerCacheForTest();
+    }
+  });
+
   test("pi 运行时注入:google 两条轨不带 fetch(上游拒收),其余轨带出口", () => {
     const seen: Array<{ api: string; fetch: unknown }> = [];
     const runtime = {
@@ -145,6 +200,21 @@ describe("A 行为:模型出口", () => {
     await cacheWarm(`${server.url}warm`, { method: "POST", body: "{}" });
     await flushLogs();
     expect(records[0]).toMatchObject({ method: "POST", ok: true, purpose: "cache_warm" });
+  });
+
+  test("响应头到达后的流式断流黑洞由出口空闲看门狗兜底中断", async () => {
+    const records: ModelRequestRecord[] = [];
+    const outlet = createModelOutlet(identity, (record) => void records.push(record), undefined, {
+      streamIdleTimeoutMs: 35,
+    });
+    const response = await outlet(`${server.url}stalled-stream`, { method: "POST", body: "{}" });
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toBe("data: partial\n\n");
+    await expect(reader.read()).rejects.toThrow(/流空闲超时/);
+    await flushLogs();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ ok: true, status: 200 });
   });
 });
 
@@ -200,5 +270,23 @@ describe("B 完整性:全局 fetch 壳只有登记在册的两层", () => {
     expect(GLOBAL_FETCH_ASSIGNMENT.test("if (options.fetch === globalThis.fetch) {}")).toBe(false);
     expect(GLOBAL_FETCH_ASSIGNMENT.test("globalThis.fetch === inner")).toBe(false);
     expect(GLOBAL_FETCH_ASSIGNMENT.test(stripComments("// globalThis.fetch = x"))).toBe(false);
+  });
+
+  test("引擎目录生产代码不传数字 timeout(计时权归应用层看门狗,底层 net.ts 统一设 timeout:0)", () => {
+    const ENGINE_DIRS = ["engines", "inference-engine", "pi-engine"];
+    const NUMERIC_TIMEOUT = /\btimeout\s*:\s*\d+/;
+    const violations: string[] = [];
+    for (const sub of ENGINE_DIRS) {
+      for (const file of productionFiles(join(SERVER_ROOT, sub))) {
+        const code = stripComments(readFileSync(file, "utf8"));
+        if (NUMERIC_TIMEOUT.test(code)) {
+          violations.push(relative(SERVER_ROOT, file).replaceAll("\\", "/"));
+        }
+      }
+    }
+    expect(
+      violations,
+      "引擎代码不得自带数字 timeout(会与 net.ts 的 timeout:0 及应用层看门狗抢时钟),超时走 AbortSignal。",
+    ).toEqual([]);
   });
 });

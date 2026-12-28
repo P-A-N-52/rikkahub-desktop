@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { Assistant, JsonValue, MessagePart, StoredFile, ToolOutputEntry } from "../foundation/types";
 import type { ToolResult } from "../inference-engine/events";
 import { extensionFromMime, getStringArray, isRecord } from "../foundation/utils";
+import { ensureModelImageFileReady, warmImageCachesAsync } from "../files/image-cache";
 import { filesDir } from "../foundation/paths";
 import { saveState, state } from "../persistence/json-store";
 import { addLog } from "../api/logs";
@@ -17,6 +18,8 @@ import { callMcpTool, resolveMcpToolServer } from "./mcp";
 import { ensureFreshMcpToken } from "./mcp-oauth";
 import { mcpToolFailureError } from "./mcp-health";
 import { runAskUserTool, runClipboardTool, runGetTimeInfoTool, runTextToSpeechTool } from "./local";
+import { GENERATE_IMAGE_TOOL_NAME } from "./generate-image-contract";
+import { runGenerateImageTool } from "./image-tool";
 import { readSkillBody, safeSkillFile } from "./skills";
 
 /** save_memory 工具执行(1.3.2)。模型只提议 content,应用按 writeStrategy 决定落地方式:
@@ -106,6 +109,17 @@ export async function executeToolCall(
   if (name === "get_time_info") return runGetTimeInfoTool();
   if (name === "clipboard_tool") return runClipboardTool(args);
   if (name === "text_to_speech") return runTextToSpeechTool(args);
+  if (name === GENERATE_IMAGE_TOOL_NAME) {
+    if (state.settings.enableImageGeneration === false) {
+      throw new Error(
+        "Image generation is currently disabled. Stop calling generate_image and respond directly in text or code.",
+      );
+    }
+    return runGenerateImageTool(args, assistant, {
+      ...context,
+      toolCallId: typeof toolCall.id === "string" ? toolCall.id : undefined,
+    });
+  }
   if (name === "ask_user") return runAskUserTool(args);
   if (name === "use_skill") {
     const skillName = String(args.name ?? "").trim();
@@ -150,6 +164,10 @@ async function saveToolBinaryContent(data: string, mime: string, prefix: string)
   const fileEntry: StoredFile = { id: fileId, path: target, fileName, mime, size: statSync(target).size };
   state.files.push(fileEntry);
   saveState();
+  if (mime.toLowerCase().startsWith("image/")) {
+    warmImageCachesAsync(fileEntry);
+    await ensureModelImageFileReady(fileEntry.path, fileEntry.mime);
+  }
   return `/api/files/${fileId}/content`;
 }
 

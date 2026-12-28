@@ -10,5 +10,6 @@ fn main() {
         }
         return;
     }
+    rikkahub_lib::prepare_platform_environment();
     rikkahub_lib::run()
 }

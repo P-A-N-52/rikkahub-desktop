@@ -1,13 +1,13 @@
-// 设置 → 拓展 → 插件(D20,方案 §5.13 / P6.2):页内视图栈的宿主。按栈顶渲染视图,换视图时重放进入动画(前进从右、
-// 返回从左;只做进入、不做退出,点了立刻有反应);记住与恢复各视图的滚动位置;接住深链 `?plugin=<id>[&tab=]`(新开的
+// 设置 → 拓展 → 插件(D20,方案 §5.13 / P6.2):页内视图栈的宿主。按栈顶渲染视图并记住各视图的
+// 滚动位置;接住深链 `?plugin=<id>[&tab=]`(新开的
 // 页面没有内存里的栈)。列表与更新两份补充数据在这里取,首页与详情共用。
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 
 import type { SectionProps } from "~/components/settings/extensions/common";
 import { SETTINGS_PAGE_PANEL_ID } from "~/components/settings/settings-panel";
+import { ViewTransition } from "~/components/ui/motion";
 import { refreshPluginList, refreshPluginUpdates } from "~/lib/plugins-api";
-import { cn } from "~/lib/utils";
 import { getSettingsParam } from "~/stores/settings-dialog-store";
 import {
   parsePluginDetailTab,
@@ -46,19 +46,15 @@ export function PluginsSection({ settings }: SectionProps) {
   usePluginSupplements(settings);
 
   return (
-    // overflow-x-clip:滑入的 8px 不撑出横向滚动条(clip 不成为滚动容器,吸顶仍相对设置的内容面板)。
+    // overflow-x-clip:宽内容不撑出横向滚动条(clip 不成为滚动容器,吸顶仍相对设置的内容面板)。
     // 两侧各留 12px 再裁:列表行的悬停底色、返回键的底色向外伸出 8–10px,裁在内容边上会切掉圆角与左半截。
     <div ref={rootRef} className="@container -mx-3 overflow-x-clip px-3">
-      <div
-        key={viewKey}
-        className={cn(
-          "animate-in fade-in-0 duration-(--ds-duration-base) ease-(--ds-ease-soft) motion-reduce:animate-none",
-          direction === "forward" && "slide-in-from-right-2",
-          direction === "back" && "slide-in-from-left-2",
-        )}
+      <ViewTransition
+        viewKey={viewKey}
+        direction={direction === "forward" ? 1 : direction === "back" ? -1 : 0}
       >
         <PluginViewOutlet view={view} settings={settings} backLabel={backLabel} />
-      </div>
+      </ViewTransition>
     </div>
   );
 }
@@ -100,8 +96,9 @@ function usePluginViewTitle(view: PluginView | null, settings: Settings): string
 }
 
 /**
- * 滚动容器是设置的内容面板(插件页登记为停靠页,面板是普通的定高滚动块)。滚动时记下当前位置并标出「滚离了顶部」;
- * 换视图时把离开那一页的位置存进仓库,前进归零,返回恢复。用布局副作用:新视图首帧就在对的位置上。
+ * 滚动容器为设置页外层共享的 ScrollArea 视口([data-slot="scroll-area-viewport"],兜底回落内容面板)。
+ * 滚动时记下当前位置并标出「滚离了顶部」;换视图时把离开那一页的位置存进仓库,前进归零,返回恢复。
+ * 用布局副作用:新视图首帧就在对的位置上。
  */
 function usePluginViewScroll(
   rootRef: React.RefObject<HTMLDivElement | null>,
@@ -110,29 +107,32 @@ function usePluginViewScroll(
 ) {
   const lastTop = React.useRef(0);
   const shownKey = React.useRef(viewKey);
-  const panelOf = () => rootRef.current?.closest<HTMLElement>(`#${SETTINGS_PAGE_PANEL_ID}`) ?? null;
+  const scrollerOf = () => {
+    const panel = rootRef.current?.closest<HTMLElement>(`#${SETTINGS_PAGE_PANEL_ID}`);
+    return panel?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? panel ?? null;
+  };
 
   React.useEffect(() => {
-    const panel = panelOf();
-    if (!panel) return;
+    const scroller = scrollerOf();
+    if (!scroller) return;
     const onScroll = () => {
-      lastTop.current = panel.scrollTop;
-      setPluginsScrolled(panel.scrollTop > 0);
+      lastTop.current = scroller.scrollTop;
+      setPluginsScrolled(scroller.scrollTop > 0);
     };
     onScroll();
-    panel.addEventListener("scroll", onScroll, { passive: true });
-    return () => panel.removeEventListener("scroll", onScroll);
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
   }, []);
 
   React.useLayoutEffect(() => {
     if (shownKey.current === viewKey) return;
     rememberPluginScroll(shownKey.current, lastTop.current);
     shownKey.current = viewKey;
-    const panel = panelOf();
-    if (!panel) return;
-    panel.scrollTop = direction === "back" ? (usePluginsViewStore.getState().scrollByView[viewKey] ?? 0) : 0;
-    lastTop.current = panel.scrollTop;
-    setPluginsScrolled(panel.scrollTop > 0);
+    const scroller = scrollerOf();
+    if (!scroller) return;
+    scroller.scrollTop = direction === "back" ? (usePluginsViewStore.getState().scrollByView[viewKey] ?? 0) : 0;
+    lastTop.current = scroller.scrollTop;
+    setPluginsScrolled(scroller.scrollTop > 0);
   }, [viewKey]);
 }
 

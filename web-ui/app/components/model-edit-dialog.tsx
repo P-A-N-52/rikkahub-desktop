@@ -3,6 +3,9 @@ import { Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
+import { Collapse } from "~/components/ui/collapse";
+import { SegmentedTabs } from "~/components/ui/segmented-tabs";
+import { PasswordInput } from "~/components/settings/shared";
 import {
   Dialog,
   DialogContent,
@@ -12,8 +15,10 @@ import {
   DialogTitle,
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
+import api from "~/services/api";
 import { getModelDisplayName } from "~/lib/display";
 import { prettifyModelId } from "@server/model-providers/model-name-heuristic";
+import { canonicalizeModelIdForMatch } from "@server/model-providers/model-spec/normalize";
 import {
   Select,
   SelectContent,
@@ -26,6 +31,7 @@ import { Textarea } from "~/components/ui/textarea";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { cn } from "~/lib/utils";
 import { confirmDialog } from "~/stores/confirm-store";
+import { ORDERED_EFFORT_LEVELS } from "~/hooks/use-model-reasoning-spec";
 import type {
   BuiltInTool,
   BuiltInToolType,
@@ -33,9 +39,14 @@ import type {
   CustomHeader,
   ModelAbility,
   ModelModality,
+  ModelReasoningControlMode,
+  ModelReasoningOverride,
+  ModelReasoningSpecInfo,
+  ModelSpecResponse,
   ModelType,
   ProviderModel,
   ProviderOverwrite,
+  ReasoningEffortLevel,
 } from "~/types/settings";
 
 // Mirrors Android's ModelType segmented selector (CHAT/IMAGE/EMBEDDING). Server-side audit
@@ -71,11 +82,124 @@ const ABILITY_OPTIONS: { value: ModelAbility; labelKey: string; hintKey: string 
   { value: "REASONING", labelKey: "model_edit.ability_reasoning", hintKey: "model_edit.ability_reasoning_hint" },
 ];
 
-// `url_context` is declared in Android but the PC server has no code path that maps it
-// to a provider-specific tool — surfacing it would be a UI shell. Skipping for now.
+export const CONTEXT_LENGTH_PRESETS = [128_000, 200_000, 256_000, 1_000_000] as const;
+export type ContextLengthMode = "auto" | "128000" | "200000" | "256000" | "1000000" | "custom";
+
+export function contextLengthModeFor(value: number | null | undefined): ContextLengthMode {
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.round(value) <= 0) return "auto";
+  const rounded = Math.round(value);
+  if ((CONTEXT_LENGTH_PRESETS as readonly number[]).includes(rounded)) {
+    return String(rounded) as ContextLengthMode;
+  }
+  return "custom";
+}
+
+export function parseCustomContextLength(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function formatContextTokensShort(value: number): string {
+  const trim = (s: string) => s.replace(/\.?0+$/, "");
+  if (value >= 1_000_000) return `${trim((value / 1_000_000).toFixed(2))}M`;
+  if (value >= 1_000) return `${trim((value / 1_000).toFixed(1))}K`;
+  return String(value);
+}
+
+/** 手动新建模型时的即时本地能力预判(在 80ms /api/model-spec 权威目录响应到达前提供 0ms 瞬时预填,确保即输即存也生效)。 */
+export function inferLocalManualModelCapabilities(modelId: string): {
+  abilities: ModelAbility[];
+  inputModalities: ModelModality[];
+} {
+  const trimmed = modelId.trim();
+  if (!trimmed) return { abilities: [], inputModalities: ["TEXT"] };
+  const canonical = canonicalizeModelIdForMatch(trimmed) || trimmed.toLowerCase();
+  const abilities: ModelAbility[] = [];
+  if (
+    /(^|[/:_-])(gpt-[4-6]|o[134]|claude|gemini|deepseek|qwen|qwq|qvq|glm|kimi|moonshot|doubao|hunyuan|hy[3-9]|grok|llama|mistral|mixtral|command|sonar|perplexity|mimo|minimax|longcat|step|muse|ernie|mai-(?:code|\d)|k3)/i.test(
+      canonical,
+    )
+  ) {
+    abilities.push("TOOL");
+  }
+  const isExplicitNonReasoning =
+    /gpt-5(?:\.\d+)?-chat|qwen3-coder|(?<!thinking-)instruct$/i.test(canonical) && !/thinking/i.test(canonical);
+  if (
+    !isExplicitNonReasoning &&
+    (/(gpt-[56]|^o[134]|[/:_-]o[134]|reason|reasoning|thinking|deepseek-r1|deepseek-reasoner|deepseek-v4|deepseek.*v4|deepseek-v3[.-][12]|deepseek-flash|qwq|qvq|qwen3|glm-[45]|glm-z1|hunyuan-a13b|[/:_-]hy[3-9]|^hy[3-9]|mimo-v2|mimo-v3|minimax[-/_]?m[-._]?[234]|doubao-seed|longcat|step[-._]?3|muse|ernie-(?:5(?![0-9])|x1|light-dt)|claude-3[.-]7|claude-[45]|claude-(?:fable|mythos)|claude-(opus|sonnet|haiku)-(3[.-]7|[4-9]|\d{2,})|gemini-2[.-]5|gemini-[34]|grok-3-mini|grok-4|(?:kimi[-._/]?|^)k[-._]?(?:3|2[-._][567])(?![0-9])|kimi-for-coding)/i.test(
+      canonical,
+    ))
+  ) {
+    abilities.push("REASONING");
+  }
+  const hasVision =
+    /(vision|visual|vl|omni|gpt-4o|gpt-4\.1|gpt-5|gpt-6|gemini|claude-[345]|claude-(?:fable|mythos)|claude-(opus|sonnet|haiku)-\d|qwen.*vl|qwen3[.-]?[78](?!.*max)|glm-4v|glm-5[.-]3[.-]?flash|deepseek.*(flash|v[-._]?4)|step[-._]?3|minimax[-._/]?m[-._]?3|longcat|mimo[-_./:]?v?2[-_./:]?5|mimo[-_./:]?v?2[-_./:]?omni|mimo[-_./:]?v?3|muse|ernie-5|grok-vision|llava|pixtral|(?:kimi[-._/]?|^)k[-._]?3(?![0-9]))/i.test(
+      canonical,
+    );
+  return {
+    abilities,
+    inputModalities: hasVision ? ["TEXT", "IMAGE"] : ["TEXT"],
+  };
+}
+
+export type ReasoningControlUiMode = "auto" | ModelReasoningControlMode;
+
+export function reasoningControlModeFor(
+  override: ModelReasoningOverride | null | undefined,
+): ReasoningControlUiMode {
+  if (!override) return "auto";
+  if (
+    override.mode === "effort" ||
+    override.mode === "budget" ||
+    override.mode === "toggle" ||
+    override.mode === "none"
+  ) {
+    return override.mode;
+  }
+  return "auto";
+}
+
+export function toggleReasoningEffortInList(
+  current: readonly ReasoningEffortLevel[],
+  target: ReasoningEffortLevel,
+  enabled: boolean,
+): ReasoningEffortLevel[] {
+  const set = new Set(current);
+  if (enabled) set.add(target);
+  else if (set.size > 1) set.delete(target); // 至少保留 1 个显式挡位,防止保存出空挡位集
+  const ordered = ORDERED_EFFORT_LEVELS.filter((lvl) => set.has(lvl));
+  return ordered.length > 0 ? ordered : [target];
+}
+
+export function buildReasoningOverrideForSave(
+  uiMode: ReasoningControlUiMode,
+  levels: readonly ReasoningEffortLevel[],
+  canDisable: boolean,
+): ModelReasoningOverride | undefined {
+  if (uiMode === "auto") return undefined;
+  if (uiMode === "none") return { mode: "none" };
+  if (uiMode === "toggle") return { mode: "toggle", canDisable: true };
+  if (uiMode === "budget") {
+    return canDisable ? { mode: "budget" } : { mode: "budget", canDisable: false };
+  }
+  const ordered = ORDERED_EFFORT_LEVELS.filter((lvl) => levels.includes(lvl));
+  const finalLevels: ReasoningEffortLevel[] =
+    ordered.length > 0 ? ordered : [...ORDERED_EFFORT_LEVELS];
+  return {
+    mode: "effort",
+    levels: finalLevels,
+    canDisable,
+  };
+}
+
+// Android's `BuiltInTools` declares `search | url_context | image_generation`, and `normalizeBuiltInToolList`
+// keeps raw entries intact for Android backup round-trips. In the PC UI only `search` is surfaced:
+// `url_context` has no provider mapping, and in-chat image generation is uniformly served by the cross-provider
+// `generate_image` application tool rather than OpenAI Responses' legacy hosted `image_generation` entry.
 const BUILTIN_TOOL_OPTIONS: { value: BuiltInToolType; labelKey: string; hintKey: string }[] = [
   { value: "search", labelKey: "model_edit.tool_search", hintKey: "model_edit.tool_search_hint" },
-  { value: "image_generation", labelKey: "model_edit.tool_image_generation", hintKey: "model_edit.tool_image_generation_hint" },
 ];
 
 const TAB_BASIC = "basic";
@@ -93,6 +217,8 @@ export interface ModelEditDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   mode: "add" | "edit";
+  /** Parent provider UUID — enables instant auto-detected context window preview even for unsaved/new models. */
+  providerId?: string;
   initialModel: ProviderModel;
   /**
    * Locks the modelId input. True for models that came from 获取模型列表 — editing the ID
@@ -159,6 +285,7 @@ export function ModelEditDialog({
   open,
   onOpenChange,
   mode,
+  providerId,
   initialModel,
   modelIdLocked,
   onSave,
@@ -166,11 +293,42 @@ export function ModelEditDialog({
 }: ModelEditDialogProps) {
   const { t } = useTranslation("settings");
   const [draft, setDraft] = React.useState<ProviderModel>(initialModel);
+  const bodyRowSeqRef = React.useRef(0);
+  const nextBodyLocalKey = React.useCallback(() => `body-${++bodyRowSeqRef.current}`, []);
+  const [bodyRows, setBodyRows] = React.useState<CustomBodyDraftRow[]>(() =>
+    toCustomBodyDraftRows(initialModel.customBodies, () => `body-${++bodyRowSeqRef.current}`),
+  );
+  const [contextMode, setContextMode] = React.useState<ContextLengthMode>(() =>
+    contextLengthModeFor(initialModel.contextLength),
+  );
+  const [customContextText, setCustomContextText] = React.useState<string>(() =>
+    typeof initialModel.contextLength === "number" && initialModel.contextLength > 0
+      ? String(Math.round(initialModel.contextLength))
+      : "",
+  );
+  const [autoContextLimit, setAutoContextLimit] = React.useState<number | null | undefined>(undefined);
+  const [autoReasoningSpec, setAutoReasoningSpec] = React.useState<ModelReasoningSpecInfo | null | undefined>(
+    undefined,
+  );
+  const [reasoningMode, setReasoningMode] = React.useState<ReasoningControlUiMode>(() =>
+    reasoningControlModeFor(initialModel.reasoningOverride),
+  );
+  const [reasoningEfforts, setReasoningEfforts] = React.useState<ReasoningEffortLevel[]>(() =>
+    initialModel.reasoningOverride?.levels?.length
+      ? ORDERED_EFFORT_LEVELS.filter((l) => initialModel.reasoningOverride!.levels!.includes(l))
+      : [...ORDERED_EFFORT_LEVELS],
+  );
+  const [reasoningCanDisable, setReasoningCanDisable] = React.useState<boolean>(() =>
+    initialModel.reasoningOverride?.canDisable ?? true,
+  );
   const [tab, setTab] = React.useState<TabId>(TAB_BASIC);
   const [error, setError] = React.useState<string | null>(null);
-  // displayName 是否被用户手动编辑过(add 模式的预填跟随开关):一旦触碰永久停止跟随
-  // modelId 输入的预填,后续改 modelId 绝不覆盖用户输入的任何字符。
+  // displayName / 能力 / 输入模态是否被用户手动编辑过(add 模式的预填跟随开关):一旦用户手动触碰即停止自动覆盖。
   const [displayNameDirty, setDisplayNameDirty] = React.useState(false);
+  const [abilitiesDirty, setAbilitiesDirty] = React.useState(false);
+  const [inputModalitiesDirty, setInputModalitiesDirty] = React.useState(false);
+  const abilitiesDirtyRef = React.useRef(false);
+  const inputModalitiesDirtyRef = React.useRef(false);
 
   // Reset draft whenever the dialog opens with a new model — critical for the "click row → edit"
   // flow where the same dialog instance is reused across many different models.
@@ -185,19 +343,107 @@ export function ModelEditDialog({
         customHeaders: toArray<CustomHeader>(initialModel.customHeaders),
         customBodies: toArray<CustomBody>(initialModel.customBodies),
       });
+      setBodyRows(toCustomBodyDraftRows(initialModel.customBodies, nextBodyLocalKey));
+      setContextMode(contextLengthModeFor(initialModel.contextLength));
+      setCustomContextText(
+        typeof initialModel.contextLength === "number" && initialModel.contextLength > 0
+          ? String(Math.round(initialModel.contextLength))
+          : "",
+      );
+      setAutoContextLimit(undefined);
+      setAutoReasoningSpec(undefined);
+      setReasoningMode(reasoningControlModeFor(initialModel.reasoningOverride));
+      setReasoningEfforts(
+        initialModel.reasoningOverride?.levels?.length
+          ? ORDERED_EFFORT_LEVELS.filter((l) => initialModel.reasoningOverride!.levels!.includes(l))
+          : [...ORDERED_EFFORT_LEVELS],
+      );
+      setReasoningCanDisable(initialModel.reasoningOverride?.canDisable ?? true);
       setDisplayNameDirty((initialModel.displayName ?? "").trim().length > 0);
+      const initAbilitiesDirty = mode !== "add" || toArray(initialModel.abilities).length > 0;
+      const initInputDirty =
+        mode !== "add" || toArray(initialModel.inputModalities).some((m) => m !== "TEXT");
+      setAbilitiesDirty(initAbilitiesDirty);
+      setInputModalitiesDirty(initInputDirty);
+      abilitiesDirtyRef.current = initAbilitiesDirty;
+      inputModalitiesDirtyRef.current = initInputDirty;
       setTab(TAB_BASIC);
       setError(null);
     }
-  }, [open, initialModel]);
+  }, [open, initialModel, nextBodyLocalKey]);
+
+  const isChat = draft.type === "CHAT" || !draft.type;
+  const hasReasoningAbility = toArray(draft.abilities).includes("REASONING");
+  const trimmedModelId = (draft.modelId ?? "").trim();
+
+  // Query auto-detected context window & reasoning dialect (single /api/model-spec round-trip, 0ms when cache is warm).
+  React.useEffect(() => {
+    if (!open || !isChat || !trimmedModelId) {
+      setAutoContextLimit(null);
+      setAutoReasoningSpec(null);
+      return;
+    }
+    let cancelled = false;
+    const delayMs = mode === "add" ? 80 : 0;
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({
+        modelId: trimmedModelId,
+        assumeReasoning: "1",
+      });
+      if (providerId) params.set("providerId", providerId);
+      api
+        .get<ModelSpecResponse>(`model-spec?${params.toString()}`)
+        .then((res) => {
+          if (cancelled) return;
+          const detected = res.autoContextLimit !== undefined ? res.autoContextLimit : res.contextLimit;
+          setAutoContextLimit(typeof detected === "number" && detected > 0 ? detected : null);
+          setAutoReasoningSpec(res.reasoning ?? null);
+          if (mode === "add") {
+            setDraft((current) => {
+              if ((current.modelId ?? "").trim() !== trimmedModelId) return current;
+              const next = { ...current };
+              if (!abilitiesDirtyRef.current && Array.isArray(res.inferredAbilities)) {
+                next.abilities = ABILITY_OPTIONS.map((opt) => opt.value).filter((v) =>
+                  res.inferredAbilities!.includes(v),
+                );
+              }
+              if (!inputModalitiesDirtyRef.current && Array.isArray(res.inferredInputModalities)) {
+                next.inputModalities = MODALITY_OPTIONS.map((opt) => opt.value).filter((v) =>
+                  res.inferredInputModalities!.includes(v),
+                );
+              }
+              return next;
+            });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setAutoContextLimit(null);
+            setAutoReasoningSpec(null);
+          }
+        });
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, isChat, mode, providerId, trimmedModelId]);
 
   const update = <K extends keyof ProviderModel>(key: K, value: ProviderModel[K]) => {
     if (key === "displayName") setDisplayNameDirty(true);
-    // add 模式的预填跟随:用户没动过名字框时,modelId 每次输入都把启发式规整名同步进
-    // 名字框(所见即所得,保存的即规整名);用户一旦动手,跟随即永久关闭。
-    if (key === "modelId" && mode === "add" && !displayNameDirty) {
-      const suggested = prettifyModelId(String(value ?? ""));
-      setDraft((current) => ({ ...current, modelId: String(value), displayName: suggested }));
+    // add 模式的预填跟随:用户没动过名字框/能力开关时,modelId 每次输入都把规整名与识别能力即时同步;
+    // 用户一旦手动改动某项,该项跟随即永久关闭,绝不覆盖用户手动决定。
+    if (key === "modelId" && mode === "add") {
+      const rawModelId = String(value ?? "");
+      const suggested = prettifyModelId(rawModelId);
+      const localInferred = inferLocalManualModelCapabilities(rawModelId);
+      setDraft((current) => ({
+        ...current,
+        modelId: rawModelId,
+        ...(!displayNameDirty ? { displayName: suggested } : {}),
+        ...(!abilitiesDirty ? { abilities: localInferred.abilities } : {}),
+        ...(!inputModalitiesDirty ? { inputModalities: localInferred.inputModalities } : {}),
+      }));
       return;
     }
     setDraft((current) => ({ ...current, [key]: value }));
@@ -225,15 +471,49 @@ export function ModelEditDialog({
       setTab(TAB_ADVANCED);
       return;
     }
-    const bodies = toArray<CustomBody>(draft.customBodies);
-    if (bodies.some((body) => !(body.key ?? "").trim())) {
+    if (bodyRows.some((body) => !(body.key ?? "").trim())) {
       setError(t("model_edit.error_body_key_missing"));
       setTab(TAB_ADVANCED);
       return;
     }
 
+    let nextContextLength: number | undefined;
+    if (isChat) {
+      if (contextMode === "auto") {
+        nextContextLength = undefined;
+      } else if (contextMode === "custom") {
+        const parsed = parseCustomContextLength(customContextText);
+        if (parsed == null) {
+          setError(t("model_edit.error_context_length_invalid"));
+          setTab(TAB_BASIC);
+          return;
+        }
+        nextContextLength = parsed;
+      } else {
+        nextContextLength = Number(contextMode);
+      }
+    }
+
+    const nextReasoningOverride =
+      isChat && hasReasoningAbility
+        ? buildReasoningOverrideForSave(reasoningMode, reasoningEfforts, reasoningCanDisable)
+        : undefined;
+
+    const nextDisabledAbilities = ABILITY_OPTIONS.map((opt) => opt.value).filter((v) =>
+      toArray(draft.disabledAbilities).includes(v),
+    );
+
+    const {
+      contextLength: _prevCtx,
+      reasoningOverride: _prevReasoningOverride,
+      disabledAbilities: _prevDisabledAbilities,
+      ...draftRest
+    } = draft;
     onSave({
-      ...draft,
+      ...draftRest,
+      ...(nextContextLength != null ? { contextLength: nextContextLength } : {}),
+      ...(nextReasoningOverride != null ? { reasoningOverride: nextReasoningOverride } : {}),
+      ...(nextDisabledAbilities.length > 0 ? { disabledAbilities: nextDisabledAbilities } : {}),
       modelId,
       displayName,
       inputModalities: toArray(draft.inputModalities),
@@ -244,15 +524,50 @@ export function ModelEditDialog({
         name: (header.name ?? "").trim(),
         value: header.value ?? "",
       })),
-      customBodies: bodies.map((body) => ({
-        key: (body.key ?? "").trim(),
-        value: body.value,
-      })),
+      customBodies: serializeCustomBodyDraftRows(bodyRows),
     });
     onOpenChange(false);
   };
 
-  const isChat = draft.type === "CHAT" || !draft.type;
+  const handleContextModeChange = (nextMode: ContextLengthMode) => {
+    setContextMode(nextMode);
+    setError(null);
+    if (nextMode === "auto") {
+      setCustomContextText("");
+      return;
+    }
+    if (nextMode === "custom") {
+      if (!customContextText.trim()) {
+        const seed =
+          typeof draft.contextLength === "number" && draft.contextLength > 0
+            ? Math.round(draft.contextLength)
+            : typeof autoContextLimit === "number" && autoContextLimit > 0
+              ? autoContextLimit
+              : null;
+        if (seed != null) setCustomContextText(String(seed));
+      }
+      return;
+    }
+    setCustomContextText(nextMode);
+  };
+
+  const handleReasoningModeChange = (nextMode: ReasoningControlUiMode) => {
+    if (nextMode === "effort" && reasoningMode === "auto") {
+      if (autoReasoningSpec?.autoEffortLevels?.length) {
+        setReasoningEfforts(
+          ORDERED_EFFORT_LEVELS.filter((lvl) => autoReasoningSpec.autoEffortLevels.includes(lvl)),
+        );
+      }
+      if (typeof autoReasoningSpec?.autoCanDisable === "boolean") {
+        setReasoningCanDisable(autoReasoningSpec.autoCanDisable);
+      }
+    } else if (nextMode === "budget" && reasoningMode === "auto") {
+      if (typeof autoReasoningSpec?.autoCanDisable === "boolean") {
+        setReasoningCanDisable(autoReasoningSpec.autoCanDisable);
+      }
+    }
+    setReasoningMode(nextMode);
+  };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -269,48 +584,82 @@ export function ModelEditDialog({
         </DialogHeader>
 
         {/* Tab bar */}
-        <div className="flex border-b">
-          {TABS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setTab(item.id)}
-              className={cn(
-                "border-b-2 px-4 py-2 text-sm transition",
-                tab === item.id
-                  ? "border-primary font-medium text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {t(item.labelKey)}
-            </button>
-          ))}
+        <div className="pb-1">
+          <SegmentedTabs
+            items={TABS.map((item) => ({ value: item.id, label: t(item.labelKey) }))}
+            value={tab}
+            onChange={setTab}
+          />
         </div>
 
         <ScrollArea className="max-h-[60vh]">
-          <div className="pr-3">
+          <div key={tab} className="rk-content-enter pr-3">
             {tab === TAB_BASIC && (
               <BasicTab
                 draft={draft}
                 modelIdLocked={modelIdLocked}
                 isChat={isChat}
+                contextMode={contextMode}
+                customContextText={customContextText}
+                autoContextLimit={autoContextLimit}
+                onContextModeChange={handleContextModeChange}
+                onCustomContextTextChange={(value) => {
+                  setCustomContextText(value);
+                  setError(null);
+                }}
                 onUpdate={update}
                 onSetModalities={(direction, modality, enabled) => {
+                  if (direction === "input") {
+                    setInputModalitiesDirty(true);
+                    inputModalitiesDirtyRef.current = true;
+                  }
                   const key = direction === "input" ? "inputModalities" : "outputModalities";
                   update(key, modalityToggle(toArray(draft[key]), modality, enabled));
                 }}
                 onSetAbility={(ability, enabled) => {
-                  update("abilities", abilityToggle(toArray(draft.abilities), ability, enabled));
+                  setAbilitiesDirty(true);
+                  abilitiesDirtyRef.current = true;
+                  setDraft((current) => {
+                    const nextAbilities = abilityToggle(toArray(current.abilities), ability, enabled);
+                    const prevDisabled = toArray(current.disabledAbilities);
+                    const nextDisabled = enabled
+                      ? prevDisabled.filter((item) => item !== ability)
+                      : ABILITY_OPTIONS.map((opt) => opt.value).filter(
+                          (val) => prevDisabled.includes(val) || val === ability,
+                        );
+                    return {
+                      ...current,
+                      abilities: nextAbilities,
+                      disabledAbilities: nextDisabled,
+                    };
+                  });
                 }}
               />
             )}
             {tab === TAB_ADVANCED && (
               <AdvancedTab
+                isChat={isChat}
+                hasReasoningAbility={hasReasoningAbility}
+                reasoningMode={reasoningMode}
+                reasoningEfforts={reasoningEfforts}
+                reasoningCanDisable={reasoningCanDisable}
+                autoReasoningSpec={autoReasoningSpec}
+                onReasoningModeChange={handleReasoningModeChange}
+                onReasoningEffortToggle={(target, enabled) =>
+                  setReasoningEfforts((curr) => toggleReasoningEffortInList(curr, target, enabled))
+                }
+                onReasoningCanDisableChange={setReasoningCanDisable}
                 headers={toArray<CustomHeader>(draft.customHeaders)}
-                bodies={toArray<CustomBody>(draft.customBodies)}
+                bodyRows={bodyRows}
                 providerOverwrite={draft.providerOverwrite ?? null}
                 onHeadersChange={(headers) => update("customHeaders", headers)}
-                onBodiesChange={(bodies) => update("customBodies", bodies)}
+                onBodyRowsChange={setBodyRows}
+                onAddBodyRow={() =>
+                  setBodyRows((current) => [
+                    ...current,
+                    { localKey: nextBodyLocalKey(), key: "", rawValue: "" },
+                  ])
+                }
                 onProviderOverwriteChange={(overwrite) => update("providerOverwrite", overwrite)}
               />
             )}
@@ -330,7 +679,7 @@ export function ModelEditDialog({
         </ScrollArea>
 
         {error ? (
-          <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <div className="rikkahub-animate-fade-in rounded-[var(--ds-radius-md)] bg-[var(--ds-danger-bg)] px-3 py-2 text-xs text-[var(--ds-danger)]">
             {error}
           </div>
         ) : null}
@@ -339,10 +688,9 @@ export function ModelEditDialog({
           {mode === "edit" && onDelete ? (
             <Button
               type="button"
-              variant="outline"
-              className="text-destructive hover:bg-destructive/10"
+              variant="danger"
               onClick={async () => {
-                if (await confirmDialog({ title: t("model_edit.delete_confirm", { name: getModelDisplayName(draft.displayName, draft.modelId) }), danger: true })) {
+                if (await confirmDialog({ title: t("model_edit.delete_confirm", { name: getModelDisplayName(draft.displayName, draft.modelId) }), danger: true, action: "delete" })) {
                   onDelete();
                   onOpenChange(false);
                 }
@@ -355,7 +703,7 @@ export function ModelEditDialog({
             <span />
           )}
           <div className="flex gap-2">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="secondary" onClick={() => onOpenChange(false)}>
               {t("model_edit.cancel")}
             </Button>
             <Button type="button" onClick={handleSave}>
@@ -372,6 +720,11 @@ interface BasicTabProps {
   draft: ProviderModel;
   modelIdLocked: boolean;
   isChat: boolean;
+  contextMode: ContextLengthMode;
+  customContextText: string;
+  autoContextLimit: number | null | undefined;
+  onContextModeChange: (mode: ContextLengthMode) => void;
+  onCustomContextTextChange: (value: string) => void;
   onUpdate: <K extends keyof ProviderModel>(key: K, value: ProviderModel[K]) => void;
   onSetModalities: (
     direction: "input" | "output",
@@ -385,6 +738,11 @@ function BasicTab({
   draft,
   modelIdLocked,
   isChat,
+  contextMode,
+  customContextText,
+  autoContextLimit,
+  onContextModeChange,
+  onCustomContextTextChange,
   onUpdate,
   onSetModalities,
   onSetAbility,
@@ -393,6 +751,27 @@ function BasicTab({
   const inputModalities = toArray(draft.inputModalities);
   const outputModalities = toArray(draft.outputModalities);
   const abilities = toArray(draft.abilities);
+
+  const contextHint =
+    contextMode !== "auto"
+      ? t("model_edit.context_length_hint_manual")
+      : typeof autoContextLimit === "number" && autoContextLimit > 0
+        ? t("model_edit.context_length_hint_auto_detected", {
+            short: formatContextTokensShort(autoContextLimit),
+            exact: new Intl.NumberFormat().format(autoContextLimit),
+          })
+        : autoContextLimit === null
+          ? t("model_edit.context_length_hint_auto_unknown")
+          : t("model_edit.context_length_hint_auto_loading");
+
+  const contextOptions: { value: ContextLengthMode; label: string }[] = [
+    { value: "auto", label: t("model_edit.context_length_auto") },
+    { value: "128000", label: "128K" },
+    { value: "200000", label: "200K" },
+    { value: "256000", label: "256K" },
+    { value: "1000000", label: "1M" },
+    { value: "custom", label: t("model_edit.context_length_custom") },
+  ];
 
   return (
     <div className="space-y-4 py-3">
@@ -458,11 +837,11 @@ function BasicTab({
               {ABILITY_OPTIONS.map((option) => (
                 <div
                   key={option.value}
-                  className="flex items-start justify-between gap-3 rounded-md border px-3 py-2"
+                  className="flex items-start justify-between gap-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] px-3 py-2.5"
                 >
                   <div className="min-w-0">
-                    <div className="text-sm font-medium">{t(option.labelKey)}</div>
-                    <div className="text-xs text-muted-foreground">{t(option.hintKey)}</div>
+                    <div className="text-sm font-medium text-[var(--ds-text-primary)]">{t(option.labelKey)}</div>
+                    <div className="text-xs text-[var(--ds-text-secondary)]">{t(option.hintKey)}</div>
                   </div>
                   <Switch
                     checked={abilities.includes(option.value)}
@@ -472,9 +851,36 @@ function BasicTab({
               ))}
             </div>
           </Field>
+
+          <Field label={t("model_edit.context_length")} hint={contextHint}>
+            <div className="space-y-2">
+              <SegmentedRow
+                options={contextOptions}
+                value={[contextMode]}
+                onToggle={(value) => onContextModeChange(value)}
+                singleSelect
+              />
+              <Collapse open={contextMode === "custom"}>
+                <div className="relative max-w-xs pt-1">
+                  <Input
+                    inputMode="numeric"
+                    value={customContextText}
+                    onChange={(event) =>
+                      onCustomContextTextChange(event.target.value.replace(/\D+/g, ""))
+                    }
+                    placeholder={t("model_edit.context_length_placeholder")}
+                    className="pr-16 font-mono text-xs"
+                  />
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">
+                    tokens
+                  </span>
+                </div>
+              </Collapse>
+            </div>
+          </Field>
         </>
       ) : (
-        <div className="rounded-md border border-dashed p-3 text-xs text-muted-foreground">
+        <div className="rounded-[var(--ds-radius-md)] border border-dashed border-[var(--ds-divider)] p-3 text-xs text-[var(--ds-text-secondary)]">
           {draft.type === "IMAGE"
             ? t("model_edit.not_chat_image")
             : t("model_edit.not_chat_embedding")}
@@ -485,23 +891,43 @@ function BasicTab({
 }
 
 interface AdvancedTabProps {
+  isChat: boolean;
+  hasReasoningAbility: boolean;
+  reasoningMode: ReasoningControlUiMode;
+  reasoningEfforts: ReasoningEffortLevel[];
+  reasoningCanDisable: boolean;
+  autoReasoningSpec: ModelReasoningSpecInfo | null | undefined;
+  onReasoningModeChange: (mode: ReasoningControlUiMode) => void;
+  onReasoningEffortToggle: (target: ReasoningEffortLevel, enabled: boolean) => void;
+  onReasoningCanDisableChange: (canDisable: boolean) => void;
   headers: CustomHeader[];
-  bodies: CustomBody[];
+  bodyRows: CustomBodyDraftRow[];
   providerOverwrite: ProviderOverwrite | null | undefined;
   onHeadersChange: (headers: CustomHeader[]) => void;
-  onBodiesChange: (bodies: CustomBody[]) => void;
+  onBodyRowsChange: (rows: CustomBodyDraftRow[]) => void;
+  onAddBodyRow: () => void;
   onProviderOverwriteChange: (overwrite: ProviderOverwrite | null) => void;
 }
 
 function AdvancedTab({
+  isChat,
+  hasReasoningAbility,
+  reasoningMode,
+  reasoningEfforts,
+  reasoningCanDisable,
+  autoReasoningSpec,
+  onReasoningModeChange,
+  onReasoningEffortToggle,
+  onReasoningCanDisableChange,
   headers,
-  bodies,
+  bodyRows,
   providerOverwrite,
   onHeadersChange,
-  onBodiesChange,
+  onBodyRowsChange,
+  onAddBodyRow,
   onProviderOverwriteChange,
 }: AdvancedTabProps) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "input"]);
   const updateHeader = (index: number, patch: Partial<CustomHeader>) => {
     onHeadersChange(headers.map((header, i) => (i === index ? { ...header, ...patch } : header)));
   };
@@ -512,18 +938,106 @@ function AdvancedTab({
     onHeadersChange([...headers, { name: "", value: "" }]);
   };
 
-  const updateBody = (index: number, patch: Partial<CustomBody>) => {
-    onBodiesChange(bodies.map((body, i) => (i === index ? { ...body, ...patch } : body)));
+  const updateBodyRow = (localKey: string, patch: Partial<Pick<CustomBodyDraftRow, "key" | "rawValue">>) => {
+    onBodyRowsChange(bodyRows.map((row) => (row.localKey === localKey ? { ...row, ...patch } : row)));
   };
-  const removeBody = (index: number) => {
-    onBodiesChange(bodies.filter((_, i) => i !== index));
+  const removeBodyRow = (localKey: string) => {
+    onBodyRowsChange(bodyRows.filter((row) => row.localKey !== localKey));
   };
-  const addBody = () => {
-    onBodiesChange([...bodies, { key: "", value: "" }]);
-  };
+
+  const reasoningControlOptions: { value: ReasoningControlUiMode; label: string }[] = [
+    { value: "auto", label: t("settings:model_edit.reasoning_control_auto") },
+    { value: "effort", label: t("settings:model_edit.reasoning_control_effort") },
+    { value: "budget", label: t("settings:model_edit.reasoning_control_budget") },
+    { value: "toggle", label: t("settings:model_edit.reasoning_control_toggle") },
+    { value: "none", label: t("settings:model_edit.reasoning_control_none") },
+  ];
+
+  const effortLevelOptions: { value: ReasoningEffortLevel; label: string }[] = ORDERED_EFFORT_LEVELS.map(
+    (lvl) => ({
+      value: lvl,
+      label: t(`input:reasoning.presets.${lvl}.label`),
+    }),
+  );
+
+  const autoReasoningHint = React.useMemo(() => {
+    if (reasoningMode !== "auto") {
+      return t("settings:model_edit.reasoning_control_hint_manual");
+    }
+    if (autoReasoningSpec === undefined) {
+      return t("settings:model_edit.reasoning_control_hint_loading");
+    }
+    if (!autoReasoningSpec) {
+      return t("settings:model_edit.reasoning_control_hint_fallback");
+    }
+    const mode = autoReasoningSpec.autoMode;
+    if (mode === "effort") {
+      const levelsText = (autoReasoningSpec.autoEffortLevels.length
+        ? autoReasoningSpec.autoEffortLevels
+        : ORDERED_EFFORT_LEVELS
+      )
+        .map((lvl) => t(`input:reasoning.presets.${lvl}.label`))
+        .join(" / ");
+      return t("settings:model_edit.reasoning_control_hint_auto_effort", { levels: levelsText });
+    }
+    if (mode === "budget") {
+      return t("settings:model_edit.reasoning_control_hint_auto_budget");
+    }
+    if (mode === "toggle") {
+      return t("settings:model_edit.reasoning_control_hint_auto_toggle");
+    }
+    return t("settings:model_edit.reasoning_control_hint_auto_none");
+  }, [autoReasoningSpec, reasoningMode, t]);
 
   return (
     <div className="space-y-5 py-3">
+      {isChat && hasReasoningAbility ? (
+        <Field label={t("settings:model_edit.reasoning_control")} hint={autoReasoningHint}>
+          <div className="space-y-2.5">
+            <SegmentedRow
+              options={reasoningControlOptions}
+              value={[reasoningMode]}
+              onToggle={(val) => onReasoningModeChange(val)}
+              singleSelect
+            />
+            <Collapse open={reasoningMode === "effort"}>
+              <div className="space-y-2 rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] p-3">
+                <div className="space-y-1">
+                  <div className="text-xs font-medium text-[var(--ds-text-primary)]">
+                    {t("settings:model_edit.reasoning_effort_levels")}
+                  </div>
+                  <SegmentedRow
+                    options={effortLevelOptions}
+                    value={reasoningEfforts}
+                    onToggle={(lvl, enabled) => onReasoningEffortToggle(lvl, enabled)}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <div className="text-xs text-[var(--ds-text-secondary)]">
+                    {t("settings:model_edit.reasoning_can_disable")}
+                  </div>
+                  <Switch
+                    checked={reasoningCanDisable}
+                    onCheckedChange={(checked) => onReasoningCanDisableChange(checked === true)}
+                  />
+                </div>
+              </div>
+            </Collapse>
+            <Collapse open={reasoningMode === "budget"}>
+              <div className="flex items-center justify-between gap-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] px-3 py-2.5">
+                <div className="text-xs text-[var(--ds-text-secondary)]">
+                  {t("settings:model_edit.reasoning_can_disable")}
+                </div>
+                <Switch
+                  checked={reasoningCanDisable}
+                  onCheckedChange={(checked) => onReasoningCanDisableChange(checked === true)}
+                />
+              </div>
+            </Collapse>
+          </div>
+        </Field>
+      ) : null}
+
       <ProviderOverwriteSection
         overwrite={providerOverwrite ?? null}
         onChange={onProviderOverwriteChange}
@@ -536,13 +1050,13 @@ function AdvancedTab({
               {t("model_edit.custom_headers_hint")}
             </div>
           </div>
-          <Button type="button" variant="outline" size="sm" onClick={addHeader}>
-            <Plus className="size-4" />
+          <Button type="button" variant="tertiary" size="compact" onClick={addHeader}>
+            <Plus className="size-3.5" />
             {t("model_edit.add")}
           </Button>
         </div>
         {headers.length === 0 ? (
-          <div className="rounded-md border border-dashed p-3 text-center text-xs text-muted-foreground">
+          <div className="rounded-[var(--ds-radius-md)] border border-dashed border-[var(--ds-divider)] p-3 text-center text-xs text-[var(--ds-text-secondary)]">
             {t("model_edit.no_custom_headers")}
           </div>
         ) : (
@@ -584,23 +1098,23 @@ function AdvancedTab({
               {t("model_edit.custom_bodies_hint")}
             </div>
           </div>
-          <Button type="button" variant="outline" size="sm" onClick={addBody}>
-            <Plus className="size-4" />
+          <Button type="button" variant="tertiary" size="compact" onClick={onAddBodyRow}>
+            <Plus className="size-3.5" />
             {t("model_edit.add")}
           </Button>
         </div>
-        {bodies.length === 0 ? (
-          <div className="rounded-md border border-dashed p-3 text-center text-xs text-muted-foreground">
+        {bodyRows.length === 0 ? (
+          <div className="rounded-[var(--ds-radius-md)] border border-dashed border-[var(--ds-divider)] p-3 text-center text-xs text-[var(--ds-text-secondary)]">
             {t("model_edit.no_custom_bodies")}
           </div>
         ) : (
           <div className="space-y-2">
-            {bodies.map((body, index) => (
+            {bodyRows.map((row) => (
               <CustomBodyRow
-                key={index}
-                body={body}
-                onChange={(patch) => updateBody(index, patch)}
-                onRemove={() => removeBody(index)}
+                key={row.localKey}
+                row={row}
+                onChange={(patch) => updateBodyRow(row.localKey, patch)}
+                onRemove={() => removeBodyRow(row.localKey)}
               />
             ))}
           </div>
@@ -665,19 +1179,19 @@ function ProviderOverwriteSection({
           </div>
         </div>
         {overwrite ? (
-          <Button type="button" variant="outline" size="sm" onClick={clear}>
-            <Trash2 className="size-4" />
+          <Button type="button" variant="danger" size="compact" onClick={clear}>
+            <Trash2 className="size-3.5" />
             {t("model_edit.clear_overwrite")}
           </Button>
         ) : (
-          <Button type="button" variant="outline" size="sm" onClick={enable}>
-            <Plus className="size-4" />
+          <Button type="button" variant="tertiary" size="compact" onClick={enable}>
+            <Plus className="size-3.5" />
             {t("model_edit.configure_overwrite")}
           </Button>
         )}
       </div>
       {overwrite ? (
-        <div className="space-y-3 rounded-md border p-3">
+        <div className="space-y-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] p-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1">
               <div className="text-xs font-medium">{t("model_edit.protocol_type")}</div>
@@ -727,12 +1241,10 @@ function ProviderOverwriteSection({
           </div>
           <div className="space-y-1">
             <div className="text-xs font-medium">API Key</div>
-            <Input
-              type="password"
+            <PasswordInput
               value={overwrite.apiKey}
-              onChange={(event) => update({ apiKey: event.target.value })}
+              onChange={(value) => update({ apiKey: value })}
               placeholder="sk-..."
-              autoComplete="off"
             />
           </div>
         </div>
@@ -741,53 +1253,76 @@ function ProviderOverwriteSection({
   );
 }
 
+export interface CustomBodyDraftRow {
+  localKey: string;
+  key: string;
+  rawValue: string;
+}
+
+export function stringifyBodyValue(value: unknown): string {
+  // undefined 与空串直接显示为空框（不强塞成 `""` 两个关不掉的引号）；
+  // 显式 JSON null 回显为 "null"，避免再次保存时被悄悄改写为空串。
+  // 非空字符串回显成带引号 JSON（如 `"max"`），与占位符 `"hello"` 及 JSON 语法提示自洽；
+  // 对象/数组按 2 空格缩进回显，便于在多行 Textarea 中阅读和编辑。
+  if (value === undefined || value === "") return "";
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  try {
+    return typeof value === "object" ? JSON.stringify(value, null, 2) : JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function parseCustomBodyRawValue(raw: string): { value: unknown; invalidJson: boolean } {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { value: "", invalidJson: false };
+  try {
+    return { value: JSON.parse(trimmed), invalidJson: false };
+  } catch {
+    return { value: raw, invalidJson: true };
+  }
+}
+
+export function toCustomBodyDraftRows(
+  bodies: CustomBody[] | undefined,
+  nextKey: () => string,
+): CustomBodyDraftRow[] {
+  return toArray<CustomBody>(bodies).map((body) => ({
+    localKey: nextKey(),
+    key: body.key ?? "",
+    rawValue: stringifyBodyValue(body.value),
+  }));
+}
+
+export function serializeCustomBodyDraftRows(rows: readonly CustomBodyDraftRow[]): CustomBody[] {
+  return rows.map((row) => ({
+    key: (row.key ?? "").trim(),
+    value: parseCustomBodyRawValue(row.rawValue).value,
+  }));
+}
+
 function CustomBodyRow({
-  body,
+  row,
   onChange,
   onRemove,
 }: {
-  body: CustomBody;
-  onChange: (patch: Partial<CustomBody>) => void;
+  row: CustomBodyDraftRow;
+  onChange: (patch: Partial<Pick<CustomBodyDraftRow, "key" | "rawValue">>) => void;
   onRemove: () => void;
 }) {
   const { t } = useTranslation("settings");
-  // The user types JSON; we store the parsed value so the merge code can deep-merge objects.
-  // If parsing fails we keep the raw string and surface a hint — better than silently dropping.
-  const [rawValue, setRawValue] = React.useState<string>(() => stringifyBodyValue(body.value));
-  const [parseError, setParseError] = React.useState<string | null>(null);
-
-  // Keep rawValue in sync if the upstream value resets (e.g. dialog reopened with new model).
-  React.useEffect(() => {
-    setRawValue(stringifyBodyValue(body.value));
-    setParseError(null);
-  }, [body.value]);
-
-  const commit = (next: string) => {
-    setRawValue(next);
-    const trimmed = next.trim();
-    if (trimmed === "") {
-      setParseError(null);
-      onChange({ value: "" });
-      return;
-    }
-    try {
-      const parsed = JSON.parse(trimmed);
-      setParseError(null);
-      onChange({ value: parsed });
-    } catch {
-      // Keep raw string — at least the user's typing isn't lost. Surface error.
-      setParseError(t("model_edit.json_parse_error"));
-      onChange({ value: next });
-    }
-  };
+  // 编辑态直接单向受控于 row.rawValue，彻底避免「输入/删除非法中间态 → 回写字符串 →
+  // useEffect 二次 JSON.stringify 转义冒出更多反斜杠与引号」的反身回环。
+  const { invalidJson } = parseCustomBodyRawValue(row.rawValue);
 
   return (
-    <div className="space-y-1 rounded-md border p-2">
+    <div className="space-y-1.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] p-2.5">
       <div className="flex items-start gap-2">
         <Input
           placeholder={t("model_edit.body_key_placeholder")}
           className="flex-1"
-          value={body.key}
+          value={row.key}
           onChange={(event) => onChange({ key: event.target.value })}
         />
         <Button type="button" variant="ghost" size="icon" onClick={onRemove} aria-label={t("model_edit.remove")}>
@@ -795,30 +1330,18 @@ function CustomBodyRow({
         </Button>
       </div>
       <Textarea
+        autoSize
         placeholder={t("model_edit.body_value_placeholder")}
-        className="font-mono text-xs"
+        className="max-h-64 font-mono text-xs"
         rows={2}
-        value={rawValue}
-        onChange={(event) => commit(event.target.value)}
+        value={row.rawValue}
+        onChange={(event) => onChange({ rawValue: event.target.value })}
       />
-      {parseError ? (
-        <div className="text-xs text-warning">{parseError}</div>
+      {invalidJson ? (
+        <div className="text-xs text-warning">{t("model_edit.json_parse_error")}</div>
       ) : null}
     </div>
   );
-}
-
-function stringifyBodyValue(value: unknown): string {
-  // 字符串要 JSON.stringify 回显成带引号的形式("max"),与占位符 "hello" 的语法提示自洽——
-  // 否则用户输入带引号的字符串后被解析存成裸串,这里原样回显会把引号"吞掉",让人误以为没输进去。
-  // 后端 decodeCustomBodyValue 对带/不带引号都解析成同一字符串,功能不变;回显带引号也仍能被 JSON.parse 回来。
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === undefined || value === null) return "";
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
 }
 
 interface ToolsTabProps {
@@ -831,7 +1354,7 @@ function ToolsTab({ tools, isChat, onToolToggle }: ToolsTabProps) {
   const { t } = useTranslation("settings");
   if (!isChat) {
     return (
-      <div className="rounded-md border border-dashed p-3 text-xs text-muted-foreground my-3">
+      <div className="my-3 rounded-[var(--ds-radius-md)] border border-dashed border-[var(--ds-divider)] p-3 text-xs text-[var(--ds-text-secondary)]">
         {t("model_edit.tools_chat_only")}
       </div>
     );
@@ -841,11 +1364,11 @@ function ToolsTab({ tools, isChat, onToolToggle }: ToolsTabProps) {
       {BUILTIN_TOOL_OPTIONS.map((option) => (
         <div
           key={option.value}
-          className="flex items-start justify-between gap-3 rounded-md border px-3 py-2"
+          className="flex items-start justify-between gap-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] px-3 py-2.5"
         >
           <div className="min-w-0">
-            <div className="text-sm font-medium">{t(option.labelKey)}</div>
-            <div className="text-xs text-muted-foreground">{t(option.hintKey)}</div>
+            <div className="text-sm font-medium text-[var(--ds-text-primary)]">{t(option.labelKey)}</div>
+            <div className="text-xs text-[var(--ds-text-secondary)]">{t(option.hintKey)}</div>
           </div>
           <Switch
             checked={isToolActive(tools, option.value)}
@@ -889,7 +1412,7 @@ function SegmentedRow<T extends string>({
   singleSelect,
 }: SegmentedRowProps<T>) {
   return (
-    <div className="inline-flex flex-wrap gap-1 rounded-md border p-0.5">
+    <div className="inline-flex flex-wrap gap-1 rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] p-0.5">
       {options.map((option) => {
         const active = value.includes(option.value);
         const disabled = option.disabled === true;
@@ -904,12 +1427,12 @@ function SegmentedRow<T extends string>({
               else onToggle(option.value, !active);
             }}
             className={cn(
-              "rounded px-3 py-1 text-xs transition",
+              "rounded-[calc(var(--ds-radius-md)-2px)] px-3 py-1 text-xs font-medium transition-colors",
               disabled
-                ? "cursor-not-allowed text-muted-foreground/40"
+                ? "cursor-not-allowed text-[var(--ds-text-tertiary)]/45"
                 : active
-                  ? "bg-primary text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted",
+                  ? "bg-[var(--ds-surface-elevated)] text-[var(--ds-text-primary)] shadow-[var(--ds-elevation-100)]"
+                  : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]",
             )}
           >
             {option.label}

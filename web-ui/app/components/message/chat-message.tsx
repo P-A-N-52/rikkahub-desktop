@@ -2,7 +2,7 @@ import * as React from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
-import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, Clock3, Copy, Ellipsis, Gauge, GitFork, Languages, Pencil, RefreshCw, Share2, Volume2, VolumeX, Trash2, Zap } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, Copy, Ellipsis, GitFork, Languages, Pencil, RefreshCw, Share2, Volume2, VolumeX, Trash2, Zap } from "lucide-react";
 import { useSettingsStore } from "~/stores";
 import { isNoticeOnly, type AssistantProfile, type MessageDto, type MessageNodeDto, type NoticePart, type ProviderProfile, type ProviderModel, type TokenUsage, type UIMessageAnnotation, type UIMessagePart } from "~/types";
 
@@ -13,21 +13,27 @@ import { cn } from "~/lib/utils";
 import { getAudioPlaybackKey, stopAudio, useAudioPlaybackKey } from "~/lib/global-audio";
 import { ttsController, useIsTtsActiveForKey } from "~/lib/tts/tts-controller";
 import { prepareSpeechText } from "~/lib/tts/text-filter";
+import { COPY_FEEDBACK_MS } from "~/components/ui/copy-button";
+import { IconSwap } from "~/components/ui/motion";
 import { Button } from "~/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip";
-import api from "~/services/api";
-import { useCurrentModel } from "~/hooks/use-current-model";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "~/components/ui/dropdown-menu";
+import { Collapse } from "~/components/ui/collapse";
+import { useSmoothStreamText } from "~/hooks/use-smooth-stream-text";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "~/components/ui/dropdown-menu";
 import { ChatMessageAnnotationsRow } from "./chat-message-annotations";
 import { ChatMessageAvatarRow } from "./chat-message-avatar-row";
 import { MessageParts } from "./message-part";
+import { AudioPart } from "./parts/audio-part";
 import { NoticeCard } from "./parts/notice-part";
+import { VideoPart } from "./parts/video-part";
 import { ModelCallErrorCard } from "./model-call-error-card";
+import { OcrFallbackCard } from "./ocr-fallback-card";
+import { partitionUserMessageParts, UserMessageAttachments } from "./user-message-attachments";
 import Markdown from "~/components/markdown/markdown";
 import { toast } from "sonner";
 import { confirmDialog } from "~/stores/confirm-store";
 
 interface ChatMessageProps {
+  conversationId?: string;
   node: MessageNodeDto;
   message: MessageDto;
   loading?: boolean;
@@ -56,18 +62,20 @@ interface ChatMessageProps {
   onToggleSelect?: (messageId: string) => void;
 }
 
+const NON_WHITESPACE_RE = /\S/;
+
 function hasRenderablePart(part: UIMessagePart): boolean {
   switch (part.type) {
     case "text":
-      return part.text.trim().length > 0;
+      return NON_WHITESPACE_RE.test(part.text);
     case "image":
     case "video":
     case "audio":
-      return part.url.trim().length > 0;
+      return NON_WHITESPACE_RE.test(part.url);
     case "document":
-      return part.url.trim().length > 0 || part.fileName.trim().length > 0;
+      return NON_WHITESPACE_RE.test(part.url) || NON_WHITESPACE_RE.test(part.fileName);
     case "reasoning":
-      return part.reasoning.trim().length > 0;
+      return NON_WHITESPACE_RE.test(part.reasoning);
     case "tool":
       return true;
     case "notice":
@@ -82,6 +90,13 @@ function hasRenderablePart(part: UIMessagePart): boolean {
 function messageHasModelCallError(message: MessageDto): boolean {
   if (message.role !== "ASSISTANT") return false;
   return (message.annotations ?? []).some((annotation) => annotation.type === "model_call_error");
+}
+
+function messageHasOcrFallbackError(message: MessageDto): boolean {
+  if (message.role !== "ASSISTANT") return false;
+  return (message.annotations ?? []).some(
+    (annotation) => annotation.type === "ocr_fallback_error",
+  );
 }
 
 function providerIdForMessageModel(
@@ -192,67 +207,6 @@ function formatNumber(value: number): string {
   return new Intl.NumberFormat().format(value);
 }
 
-// 当前选中模型的 context limit。提升为 module 级共享状态(useSyncExternalStore):
-// 原实现每条消息各自 useState + useEffect,切模型时 N 条消息 = N 个 effect 重跑 + 2N 次
-// setState(undefined→v)抖动。改为单一 module 状态 + 订阅:切模型只在第一个消费者触发时
-// 算一次,结果广播给所有 NerdLineRow,避免 N 条消息各自抖动。
-// 传的是模型的**本地 UUID**(不是上游 modelId):后端按 findModel 解析出生效 provider,
-// 再按其 baseUrl 主机查目录 —— 同一个上游模型名在不同服务商下窗口不同,必须能区分,
-// 且 providerOverwrite(按模型改服务商)也只有走 findModel 才展开得到。
-const contextLimitCache = new Map<string, Promise<number | null>>();
-type ContextLimitState = {
-  modelKey: string;
-  limit: number | null | undefined;
-};
-let sharedContextLimit: ContextLimitState = { modelKey: "", limit: undefined };
-const contextLimitListeners = new Set<() => void>();
-function notifyContextLimit() {
-  for (const listener of contextLimitListeners) listener();
-}
-function ensureContextLimit(modelKey: string) {
-  if (sharedContextLimit.modelKey === modelKey) {
-    return;
-  }
-  // 切到新模型:分母先回退到 undefined(getNerdStats 回退到 usage.contextLimit 快照),避免
-  // 短暂显示上一个模型的 live 值。然后异步取新模型的 limit。
-  sharedContextLimit = { modelKey, limit: undefined };
-  notifyContextLimit();
-  if (!modelKey) return;
-  // 首次查才发请求,后续(含同 tick 其他消息)复用同一 Promise。后端 context-limit 路由
-  // 会 await models.dev 加载完,所以 null 的语义是确定的"models.dev 里查不到"——可安全缓存。
-  let p = contextLimitCache.get(modelKey);
-  if (!p) {
-    p = api
-      .get<{ contextLimit: number | null }>(`context-limit?modelId=${encodeURIComponent(modelKey)}`)
-      .then((res) => res.contextLimit ?? null)
-      .catch(() => null);
-    contextLimitCache.set(modelKey, p);
-  }
-  void p.then((v) => {
-    // 结果到达时仍要确认没再切模型,否则会覆盖更新的查询。
-    if (sharedContextLimit.modelKey === modelKey) {
-      sharedContextLimit = { ...sharedContextLimit, limit: v };
-      notifyContextLimit();
-    }
-  });
-}
-function useCurrentContextLimit(): number | null | undefined {
-  const { currentModelId } = useCurrentModel();
-  const modelKey = currentModelId ?? "";
-  React.useEffect(() => {
-    ensureContextLimit(modelKey);
-  }, [modelKey]);
-  return React.useSyncExternalStore(
-    (onStoreChange) => {
-      contextLimitListeners.add(onStoreChange);
-      return () => {
-        contextLimitListeners.delete(onStoreChange);
-      };
-    },
-    () => sharedContextLimit.limit,
-  );
-}
-
 // finishedAt 缺失时只有 live(消息正在生成)才允许以"现在"为终点;孤儿消息(进程被杀
 // 遗留的 finishedAt=null)时长未知,返回 null——时长/速度项随之不显示,不对墙钟走表。
 function getDurationMs(createdAt: string, finishedAt?: string | null, live = true): number | null {
@@ -271,21 +225,13 @@ interface NerdStatItem {
   label: string;
 }
 
-// Context window 占用单独返回(渲染时推到行尾右对齐),与 token / 速度 / 时长那组左对齐分开。
-// H6:改为结构化数据,由 ContextGauge 渲染成进度环 + 悬停详情卡(参考项目对位)。
-interface NerdStats {
-  items: NerdStatItem[];
-  context: { usedTokens: number; limitTokens: number | null } | null;
-}
-
 function getNerdStats(
   usage: TokenUsage,
   createdAt: string,
   finishedAt: string | null | undefined,
   t: TFunction,
-  liveContextLimit?: number | null,
   live = true,
-): NerdStats {
+): NerdStatItem[] {
   const items: NerdStatItem[] = [];
 
   items.push({
@@ -336,77 +282,7 @@ function getNerdStats(
     });
   }
 
-  // Context window 占用:分子 = 累积上下文 = promptTokens(本轮输入,含全部历史 + 系统提示)
-  // + completionTokens(本轮输出)。这是"这条消息之后,对话窗口里一共有多少 token"——下一轮
-  // 发送时 prompt 会包含的总量。单看 promptTokens 会漏掉刚生成的回复,显得偏小(例如 17 而非
-  // 771)。分母 = 模型最大上下文(来自 models.dev 目录,后端按 modelId 匹配);匹配不到则只显示
-  // 分子。分母优先用当前选中模型的 contextLimit(切模型即更新),loading / 查不到时回退到该消息
-  // 生成时的快照(usage.contextLimit),避免切换瞬间分母闪烁/消失。
-  const contextTokens = usage.promptTokens + usage.completionTokens;
-  let context: NerdStats["context"] = null;
-  if (contextTokens > 0) {
-    const liveValue = liveContextLimit != null && liveContextLimit > 0 ? liveContextLimit : null;
-    const snapValue = usage.contextLimit && usage.contextLimit > 0 ? usage.contextLimit : null;
-    context = { usedTokens: contextTokens, limitTokens: liveValue ?? snapValue };
-  }
-
-  return { items, context };
-}
-
-/** token 数简写:36k / 1M(参考项目悬停卡口径,整数位去掉 .0)。 */
-function formatTokenCount(value: number): string {
-  const trim = (s: string) => s.replace(/\.0$/, "");
-  if (value >= 1_000_000) return `${trim((value / 1_000_000).toFixed(1))}M`;
-  if (value >= 1000) return `${trim((value / 1000).toFixed(1))}k`;
-  return String(value);
-}
-
-/** 上下文占用进度环(H6,参考项目对位):环体填充 used/limit,悬停出详情卡;
-    模型上限未知时无法算百分比,退回 Gauge 图标 + 数字文本。 */
-function ContextGauge({ usedTokens, limitTokens }: { usedTokens: number; limitTokens: number | null }) {
-  const { t } = useTranslation("message");
-  if (limitTokens == null) {
-    return (
-      <div className="inline-flex items-center gap-1">
-        <Gauge className="size-3" />
-        <span>{formatTokenCount(usedTokens)}</span>
-      </div>
-    );
-  }
-  const percent = Math.min(100, (usedTokens / limitTokens) * 100);
-  const usedPct = Math.min(100, Math.max(percent > 0 ? 1 : 0, Math.round(percent)));
-  const radius = 5;
-  const circumference = 2 * Math.PI * radius;
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className="inline-flex cursor-default items-center">
-          <svg className="size-3.5 shrink-0 -rotate-90" viewBox="0 0 14 14">
-            <circle cx="7" cy="7" r={radius} fill="none" stroke="currentColor" strokeOpacity="0.25" strokeWidth="2" />
-            <circle
-              cx="7"
-              cy="7"
-              r={radius}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeDasharray={`${(circumference * percent) / 100} ${circumference}`}
-              strokeLinecap="round"
-            />
-          </svg>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent side="top" align="end" className="text-center">
-        <div>{t("chat_message.context_window_title")}</div>
-        <div className="mt-0.5">
-          {t("chat_message.context_window_usage", { used: usedPct, left: 100 - usedPct })}
-        </div>
-        <div className="mt-0.5 font-normal text-[var(--ds-text-secondary)]">
-          {formatTokenCount(usedTokens)} / {formatTokenCount(limitTokens)} tokens
-        </div>
-      </TooltipContent>
-    </Tooltip>
-  );
+  return items;
 }
 
 function parseToolOutputJson(text: string): unknown {
@@ -446,21 +322,18 @@ function addCitationUrlAlias(map: Map<string, string>, id: string, url: string) 
   });
 }
 
-function buildCitationUrlMap(
-  parts: UIMessagePart[],
-  annotations?: UIMessageAnnotation[],
-): Map<string, string> {
-  const map = new Map<string, string>();
+interface ParsedCitationSource {
+  readonly id: string;
+  readonly url: string;
+  readonly title: string;
+  readonly hostname: string;
+}
 
-  annotations
-    ?.filter((annotation) => annotation.type === "url_citation")
-    .forEach((annotation, index) => {
-      addCitationUrlAlias(map, `${index + 1}`, annotation.url);
-      if (annotation.title) addCitationUrlAlias(map, annotation.title, annotation.url);
-    });
-
-  parts.forEach((part) => {
-    if (part.type !== "tool" || part.toolName !== "search_web") return;
+function extractSearchWebSources(parts: UIMessagePart[]): ParsedCitationSource[] {
+  const sources: ParsedCitationSource[] = [];
+  for (let p = 0; p < parts.length; p += 1) {
+    const part = parts[p]!;
+    if (part.type !== "tool" || part.toolName !== "search_web") continue;
     const outputText = part.output
       .filter(
         (outputPart): outputPart is { type: "text"; text: string } => outputPart.type === "text",
@@ -468,88 +341,128 @@ function buildCitationUrlMap(
       .map((outputPart) => outputPart.text)
       .join("\n");
     const parsed = parseToolOutputJson(outputText);
-    if (!parsed || typeof parsed !== "object") return;
+    if (!parsed || typeof parsed !== "object") continue;
     const items = (parsed as { items?: unknown }).items;
-    if (!Array.isArray(items)) return;
+    if (!Array.isArray(items)) continue;
 
-    items.forEach((item, index) => {
-      if (!item || typeof item !== "object") return;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || typeof item !== "object") continue;
       const id = String((item as { id?: unknown }).id ?? "").trim();
       const url = String((item as { url?: unknown }).url ?? "").trim();
-      if (!url) return;
-      if (id) addCitationUrlAlias(map, id, url);
-      addCitationUrlAlias(map, `${index + 1}`, url);
-      const title = String((item as { title?: unknown }).title ?? "").trim();
-      if (title) addCitationUrlAlias(map, title, url);
-    });
-  });
-
-  return map;
+      const title = String((item as { title?: unknown }).title ?? "").replace(/\s+/g, " ").trim();
+      const hostname = url ? extractHostname(url) : "";
+      sources.push({ id, url, title, hostname });
+    }
+  }
+  return sources;
 }
 
-/**
- * Maps citation identifiers (the value inside `[citation,domain](id)` Markdown links) to a
- * 1-based display ordinal. Both Android's search tool and PC's `search_web` tool tag each
- * source with an opaque id (Android uses a 6-char hex prefix; PC uses index-or-id). The
- * raw id is meaningless to users — they expect "[1] [2] [3]" — so the Markdown renderer
- * uses this map to substitute the badge label.
- *
- * Built in two passes (annotations first, then tool outputs) so an explicit
- * `url_citation` annotation takes precedence over the same source appearing inside a tool
- * result. A single ordinal is reused if the same id shows up multiple times.
- */
-function buildCitationOrdinalMap(
+function buildAllCitationMaps(
   parts: UIMessagePart[],
   annotations?: UIMessageAnnotation[],
-): Map<string, number> {
-  const map = new Map<string, number>();
+): {
+  urlMap: Map<string, string>;
+  ordinalMap: Map<string, number>;
+  infoMap: Map<string, string>;
+} {
+  const urlMap = new Map<string, string>();
+  const ordinalMap = new Map<string, number>();
+  const infoMap = new Map<string, string>();
   let nextOrdinal = 1;
-  const assign = (key: string) => {
+  const assignOrdinal = (key: string) => {
     const trimmed = key.trim();
-    if (!trimmed || map.has(trimmed)) return;
-    map.set(trimmed, nextOrdinal++);
+    if (!trimmed || ordinalMap.has(trimmed)) return;
+    ordinalMap.set(trimmed, nextOrdinal++);
   };
 
   annotations
     ?.filter((annotation) => annotation.type === "url_citation")
-    .forEach((annotation) => {
-      // Annotations themselves don't carry an id on either platform — they're addressed by
-      // position. We still register the numeric ordinal so `[citation,domain](1)` markers
-      // (the format PC's preProcess emits) resolve to themselves.
+    .forEach((annotation, index) => {
+      addCitationUrlAlias(urlMap, `${index + 1}`, annotation.url);
+      if (annotation.title) addCitationUrlAlias(urlMap, annotation.title, annotation.url);
+
+      const hostname = extractHostname(annotation.url);
+      const title = (annotation.title ?? "").replace(/\s+/g, " ").trim();
+      if (hostname || title) {
+        const encoded = `${hostname}\t${title}`;
+        addCitationUrlAlias(infoMap, `${index + 1}`, encoded);
+        if (title) addCitationUrlAlias(infoMap, title, encoded);
+      }
+
       const idx = nextOrdinal;
-      assign(`${idx}`);
-      if (annotation.title) assign(annotation.title);
+      assignOrdinal(`${idx}`);
+      if (annotation.title) assignOrdinal(annotation.title);
     });
 
-  parts.forEach((part) => {
-    if (part.type !== "tool" || part.toolName !== "search_web") return;
-    const outputText = part.output
-      .filter(
-        (outputPart): outputPart is { type: "text"; text: string } => outputPart.type === "text",
-      )
-      .map((outputPart) => outputPart.text)
-      .join("\n");
-    const parsed = parseToolOutputJson(outputText);
-    if (!parsed || typeof parsed !== "object") return;
-    const items = (parsed as { items?: unknown }).items;
-    if (!Array.isArray(items)) return;
-
-    items.forEach((item) => {
-      if (!item || typeof item !== "object") return;
-      const id = String((item as { id?: unknown }).id ?? "").trim();
-      const title = String((item as { title?: unknown }).title ?? "").trim();
-      // The ordinal is assigned by registration order: each new item bumps the counter
-      // once via the first `assign` call; subsequent assigns for the same item's aliases
-      // (numeric position, title) hit the same ordinal because map.has gates the bump.
+  // 单次解析 search_web 工具 JSON 输出，避免每帧重复 3 次 JSON.parse
+  let toolItemIndex = 0;
+  for (let p = 0; p < parts.length; p += 1) {
+    const part = parts[p]!;
+    if (part.type !== "tool" || part.toolName !== "search_web") continue;
+    const sources = extractSearchWebSources([part]);
+    for (let index = 0; index < sources.length; index += 1) {
+      const src = sources[index]!;
+      if (src.url) {
+        if (src.id) addCitationUrlAlias(urlMap, src.id, src.url);
+        addCitationUrlAlias(urlMap, `${index + 1}`, src.url);
+        if (src.title) addCitationUrlAlias(urlMap, src.title, src.url);
+      }
+      if (src.hostname || src.title) {
+        const encoded = `${src.hostname}\t${src.title}`;
+        if (src.id) addCitationUrlAlias(infoMap, src.id, encoded);
+        addCitationUrlAlias(infoMap, `${index + 1}`, encoded);
+        if (src.title) addCitationUrlAlias(infoMap, src.title, encoded);
+      }
       const ordinalForThisItem = nextOrdinal;
-      if (id) assign(id);
-      // Numeric alias so `[citation,domain](2)` (PC's preProcess format) still resolves.
-      assign(`${ordinalForThisItem}`);
-      if (title) assign(title);
-    });
-  });
+      if (src.id) assignOrdinal(src.id);
+      assignOrdinal(`${ordinalForThisItem}`);
+      if (src.title) assignOrdinal(src.title);
+      toolItemIndex += 1;
+    }
+  }
+  void toolItemIndex;
 
-  return map;
+  return { urlMap, ordinalMap, infoMap };
+}
+
+function useStableSearchWebParts(parts: UIMessagePart[]): UIMessagePart[] {
+  const prevRef = React.useRef<UIMessagePart[]>([]);
+  const filtered: UIMessagePart[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    if (part.type === "tool" && part.toolName === "search_web") {
+      filtered.push(part);
+    }
+  }
+  const prev = prevRef.current;
+  if (filtered.length === prev.length && filtered.every((item, idx) => item === prev[idx])) {
+    return prev;
+  }
+  prevRef.current = filtered;
+  return filtered;
+}
+
+function extractHostname(url: string): string {
+  try {
+    const hostname = new URL(url).hostname.replace(/^www\./, "");
+    if (hostname.length > 0) return hostname;
+  } catch {
+    /* ignore malformed URL */
+  }
+  return "";
+}
+
+/**
+ * Maps citation identifiers to a compact primitive preview payload `${hostname}\t${title}`
+ * so `useStableMap<string, string>` can preserve referential stability across streaming text
+ * deltas while `Markdown` renders a rich hover preview card on citation pills.
+ */
+export function buildCitationInfoMap(
+  parts: UIMessagePart[],
+  annotations?: UIMessageAnnotation[],
+): Map<string, string> {
+  return buildAllCitationMaps(parts, annotations).infoMap;
 }
 
 const ChatMessageActionsRow = React.memo(
@@ -565,11 +478,14 @@ const ChatMessageActionsRow = React.memo(
     onFork,
     onTranslate,
     onShare,
+    hasLaterMessages = false,
   }: {
     node: MessageNodeDto;
     message: MessageDto;
     loading: boolean;
     alignRight: boolean;
+    /** 下方还有消息:重新生成会把它们清掉,需要先说清楚。 */
+    hasLaterMessages?: boolean;
     onEdit?: (message: MessageDto) => void | Promise<void>;
     onRegenerate?: (messageId: string) => void | Promise<void>;
     onSelectBranch?: (nodeId: string, selectIndex: number) => void | Promise<void>;
@@ -603,9 +519,9 @@ const ChatMessageActionsRow = React.memo(
         await copyTextToClipboard(text);
         setCopied(true);
         if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = window.setTimeout(() => setCopied(false), 1400);
+        copyTimerRef.current = window.setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
       } catch {
-        // Ignore copy failures to keep action row interaction uninterrupted.
+        toast.error(t("chat_message.copy_failed"));
       }
     }, [message.parts, t]);
 
@@ -619,8 +535,16 @@ const ChatMessageActionsRow = React.memo(
     const handleRegenerate = React.useCallback(async () => {
       if (!onRegenerate) return;
 
+      // 服务端重新生成会截掉这条之后的所有轮次(不可撤回):USER 一律确认;ASSISTANT 只有不是
+      // 最后一条时才确认——最后一条的重新生成是高频操作,而且旧回复作为分支保留。
       if (message.role === "USER") {
-        const confirmed = await confirmDialog({ title: t("chat_message.regenerate_from_user_confirm") });
+        const confirmed = await confirmDialog({ title: t("chat_message.regenerate_from_user_confirm"), danger: true });
+        if (!confirmed) return;
+      } else if (hasLaterMessages) {
+        const confirmed = await confirmDialog({
+          title: t("chat_message.regenerate_truncate_confirm"),
+          danger: true,
+        });
         if (!confirmed) return;
       }
 
@@ -633,7 +557,7 @@ const ChatMessageActionsRow = React.memo(
       } finally {
         setRegenerating(false);
       }
-    }, [message.id, message.role, onRegenerate, t]);
+    }, [hasLaterMessages, message.id, message.role, onRegenerate, t]);
 
     const handleSwitchBranch = React.useCallback(
       async (selectIndex: number) => {
@@ -656,7 +580,7 @@ const ChatMessageActionsRow = React.memo(
     const handleDelete = React.useCallback(async () => {
       if (!onDelete) return;
 
-      const confirmed = await confirmDialog({ title: t("chat_message.delete_confirm"), danger: true });
+      const confirmed = await confirmDialog({ title: t("chat_message.delete_confirm"), danger: true, action: "delete" });
       if (!confirmed) return;
 
       setDeleting(true);
@@ -753,8 +677,6 @@ const ChatMessageActionsRow = React.memo(
       (message.role === "USER" || message.role === "ASSISTANT") &&
       hasEditableContent(message.parts);
     const actionDisabled = loading || switchingBranch || regenerating || deleting || forking;
-    const actionButtonClass =
-      "transition-[color,background-color,border-color,box-shadow,transform] hover:shadow-sm active:shadow-inner";
 
     return (
       <div
@@ -766,7 +688,6 @@ const ChatMessageActionsRow = React.memo(
         <Button
           aria-label={t("chat_message.copy_message")}
           disabled={actionDisabled}
-          className={actionButtonClass}
           onClick={() => {
             void handleCopy();
           }}
@@ -775,14 +696,19 @@ const ChatMessageActionsRow = React.memo(
           type="button"
           variant="ghost"
         >
-          {copied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
+          <IconSwap activeKey={copied ? "done" : "idle"}>
+            {copied ? (
+              <Check className="size-3.5 text-success" />
+            ) : (
+              <Copy className="size-3.5" />
+            )}
+          </IconSwap>
         </Button>
 
         {canEdit && (
           <Button
             aria-label={t("chat_message.edit_message")}
             disabled={actionDisabled}
-            className={actionButtonClass}
             onClick={() => {
               void onEdit?.(message);
             }}
@@ -799,7 +725,6 @@ const ChatMessageActionsRow = React.memo(
           <Button
             aria-label={t("chat_message.regenerate")}
             disabled={actionDisabled}
-            className={actionButtonClass}
             onClick={() => {
               void handleRegenerate();
             }}
@@ -817,19 +742,19 @@ const ChatMessageActionsRow = React.memo(
             <Button
               aria-label={speaking ? t("chat_message.stop_reading") : t("chat_message.read_aloud")}
               disabled={actionDisabled}
-              className={actionButtonClass}
               onClick={handleSpeak}
               size="icon-xs"
               title={speaking ? t("chat_message.stop_reading") : t("chat_message.read_aloud")}
               type="button"
               variant="ghost"
             >
-              {speaking ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
+              <IconSwap activeKey={speaking ? "stop" : "speak"}>
+                {speaking ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
+              </IconSwap>
             </Button>
             <Button
               aria-label={t("chat_message.translate")}
               disabled={actionDisabled || translating}
-              className={actionButtonClass}
               onClick={() => {
                 void handleTranslate();
               }}
@@ -848,7 +773,6 @@ const ChatMessageActionsRow = React.memo(
             <Button
               aria-label={t("chat_message.previous_branch")}
               disabled={actionDisabled || node.selectIndex <= 0}
-              className={actionButtonClass}
               onClick={() => {
                 void handleSwitchBranch(node.selectIndex - 1);
               }}
@@ -859,13 +783,12 @@ const ChatMessageActionsRow = React.memo(
             >
               <ChevronLeft className="size-3.5" />
             </Button>
-            <span className="text-mini text-muted-foreground">
+            <span className="text-mini tabular-nums text-muted-foreground">
               {node.selectIndex + 1}/{node.messages.length}
             </span>
             <Button
               aria-label={t("chat_message.next_branch")}
               disabled={actionDisabled || node.selectIndex >= node.messages.length - 1}
-              className={actionButtonClass}
               onClick={() => {
                 void handleSwitchBranch(node.selectIndex + 1);
               }}
@@ -884,7 +807,6 @@ const ChatMessageActionsRow = React.memo(
             <Button
               aria-label={t("chat_message.more_actions")}
               disabled={actionDisabled}
-              className={actionButtonClass}
               size="icon-xs"
               type="button"
               variant="ghost"
@@ -911,16 +833,19 @@ const ChatMessageActionsRow = React.memo(
               </DropdownMenuItem>
             )}
             {onDelete && (
-              <DropdownMenuItem
-                variant="destructive"
-                disabled={actionDisabled}
-                onSelect={() => {
-                  void handleDelete();
-                }}
-              >
-                <Trash2 className="size-3.5" />
-                {t("chat_message.delete")}
-              </DropdownMenuItem>
+              <>
+                {(onShare || onFork) ? <DropdownMenuSeparator /> : null}
+                <DropdownMenuItem
+                  variant="destructive"
+                  disabled={actionDisabled}
+                  onSelect={() => {
+                    void handleDelete();
+                  }}
+                >
+                  <Trash2 className="size-3.5" />
+                  {t("chat_message.delete")}
+                </DropdownMenuItem>
+              </>
             )}
           </DropdownMenuContent>
         </DropdownMenu>
@@ -933,52 +858,33 @@ const ChatMessageNerdLineRow = React.memo(
   ({ message, alignRight, live = true }: { message: MessageDto; alignRight: boolean; live?: boolean }) => {
     const { t } = useTranslation("message");
     const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
-    // 分母跟随当前选中模型:切模型时这条统计行的分母立即更新(产品意图是"当下决策依据",
-    // 而非"生成时的历史快照")。loading/查不到时 getNerdStats 内部回退到 usage.contextLimit。
-    const liveContextLimit = useCurrentContextLimit();
 
     if (!displaySetting?.showTokenUsage || !message.usage) {
       return null;
     }
 
-    const { items, context } = getNerdStats(
+    const items = getNerdStats(
       message.usage,
       message.createdAt,
       message.finishedAt,
       t,
-      liveContextLimit,
       live,
     );
-    if (items.length === 0 && !context) return null;
-
-    const renderStat = (item: { key: string; icon: React.ReactNode; label: string }) => (
-      <div key={item.key} className="inline-flex items-center gap-1">
-        {item.icon}
-        <span>{item.label}</span>
-      </div>
-    );
-
-    // 上下文占用单独推到行尾右对齐,与 token / 速度 / 时长那组左对齐分开 —— 更易扫读"还剩多少额度"。
-    // 无上下文项时(items 有但 context 为空)退化为单组,保持 alignRight 的左右贴边行为。
-    if (!context) {
-      return (
-        <div
-          className={cn(
-            "flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-1 text-mini text-muted-foreground/50",
-            alignRight ? "justify-end" : "justify-start",
-          )}
-        >
-          {items.map(renderStat)}
-        </div>
-      );
-    }
+    if (items.length === 0) return null;
 
     return (
-      <div className="flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1 text-mini text-muted-foreground/50">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-          {items.map(renderStat)}
-        </div>
-        <ContextGauge usedTokens={context.usedTokens} limitTokens={context.limitTokens} />
+      <div
+        className={cn(
+          "flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-1 text-mini tabular-nums text-muted-foreground/50",
+          alignRight ? "justify-end" : "justify-start",
+        )}
+      >
+        {items.map((item) => (
+          <div key={item.key} className="inline-flex items-center gap-1">
+            {item.icon}
+            <span>{item.label}</span>
+          </div>
+        ))}
       </div>
     );
   },
@@ -1006,7 +912,7 @@ function NoticeMessage({
   };
   const handleDelete = onDelete
     ? async () => {
-        const confirmed = await confirmDialog({ title: t("chat_message.delete_confirm"), danger: true });
+        const confirmed = await confirmDialog({ title: t("chat_message.delete_confirm"), danger: true, action: "delete" });
         if (confirmed) await onDelete(message.id);
       }
     : undefined;
@@ -1023,6 +929,7 @@ function NoticeMessage({
 
 export const ChatMessage = React.memo(
   ({
+    conversationId,
     node,
     message,
     loading = false,
@@ -1046,9 +953,22 @@ export const ChatMessage = React.memo(
     const providers = useSettingsStore((state) => state.settings?.providers);
     const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
     const hasMessageContent = message.parts.some(hasRenderablePart);
+    const userPartition = React.useMemo(
+      () => (isUser ? partitionUserMessageParts(message.parts) : null),
+      [isUser, message.parts],
+    );
+    const shouldRenderBubble = isUser
+      ? Boolean(userPartition?.bubbleParts.some(hasRenderablePart))
+      : true;
     const hasModelCallError = messageHasModelCallError(message);
-    const modelProviderId = providerIdForMessageModel(message.modelId, providers);
-    const providerModelId = providerModelIdForMessageModel(message.modelId, providers);
+    const hasOcrFallbackError = messageHasOcrFallbackError(message);
+    const [modelProviderId, providerModelId] = React.useMemo(
+      () => [
+        providerIdForMessageModel(message.modelId, providers),
+        providerModelIdForMessageModel(message.modelId, providers),
+      ],
+      [message.modelId, providers],
+    );
     const modelSettingsSearch = modelProviderId
       ? `?section=models&sub=providers&providerId=${encodeURIComponent(modelProviderId)}${providerModelId ? `&modelId=${encodeURIComponent(providerModelId)}` : ""}`
       : "?section=models&sub=providers";
@@ -1059,18 +979,14 @@ export const ChatMessage = React.memo(
     // 变成新函数身份 → React 每帧整棵重挂载代码块(实测 45ms/次:高亮闪烁、滚动清零、
     // 完成后观察不到 isAnimating 转换)。Map 内容只随 annotations/工具输出变,按内容
     // 比较复用旧引用,引用链在纯文本流式期间保持稳定。
-    const citationUrlMap = useStableMap(
-      React.useMemo(
-        () => buildCitationUrlMap(message.parts, message.annotations),
-        [message.annotations, message.parts],
-      ),
+    const searchWebParts = useStableSearchWebParts(message.parts);
+    const citationMaps = React.useMemo(
+      () => buildAllCitationMaps(searchWebParts, message.annotations),
+      [message.annotations, searchWebParts],
     );
-    const citationOrdinalMap = useStableMap(
-      React.useMemo(
-        () => buildCitationOrdinalMap(message.parts, message.annotations),
-        [message.annotations, message.parts],
-      ),
-    );
+    const citationUrlMap = useStableMap(citationMaps.urlMap);
+    const citationOrdinalMap = useStableMap(citationMaps.ordinalMap);
+    const citationInfoMap = useStableMap(citationMaps.infoMap);
     const handleClickCitation = React.useCallback(
       (citationId: string) => {
         const normalized = citationId.trim();
@@ -1097,7 +1013,7 @@ export const ChatMessage = React.memo(
     return (
       <div
         className={cn(
-          "group/message relative flex flex-col gap-4",
+          "group/message relative flex min-w-0 w-full flex-col gap-4",
           isUser ? "items-end" : "items-start",
           selecting && "cursor-pointer rounded-2xl transition-colors",
           selecting && selected && "ring-2 ring-primary/50",
@@ -1112,57 +1028,85 @@ export const ChatMessage = React.memo(
           <div
             data-export-ignore="true"
             className={cn(
-              "absolute -left-9 top-0 flex size-6 items-center justify-center rounded-full border-2 transition-colors",
+              "absolute -left-9 top-0 flex size-6 items-center justify-center rounded-full border-2 transition-[background-color,border-color,opacity,scale] duration-(--ds-duration-fast) ease-(--ds-ease-soft) starting:scale-75 starting:opacity-0",
               selected
                 ? "border-primary bg-primary text-primary-foreground"
                 : "border-border bg-background",
             )}
           >
-            {selected ? <Check className="size-4" /> : null}
+            {selected ? <Check className="rikkahub-icon-in size-4" /> : null}
           </div>
         ) : null}
-        <div className="flex w-full flex-col gap-2">
-          <ChatMessageAvatarRow
-            message={message}
-            hasMessageContent={hasMessageContent}
-            loading={loading}
-            assistant={assistant}
-            model={model}
-          />
-
-          <div className={cn("flex w-full", isUser ? "justify-end" : "justify-start")}>
-            <div
-              data-message-bubble
-              className={cn(
-                "flex flex-col gap-2 text-sm leading-6 transition-[background-color,box-shadow,transform] duration-200",
-                isUser
-                  ? "max-w-[85%] rounded-2xl rounded-tr-md border border-border/30 bg-muted px-4 py-3 text-foreground shadow-card hover:-translate-y-px hover:shadow-elevated"
-                  : showAssistantBubble
-                    ? "w-fit max-w-[92%] rounded-2xl border border-border/40 bg-muted/40 px-3 py-2 shadow-sm"
-                    : "w-full",
-              )}
-            >
-              <MessageParts
-                parts={message.parts}
-                messageId={message.id}
-                messageCreatedAt={message.createdAt}
-                messageFinishedAt={message.finishedAt}
-                awaitingApproval={awaitingApproval}
-                loading={loading}
-                assistant={assistant}
-                role={message.role as "USER" | "ASSISTANT" | "SYSTEM" | "TOOL"}
-                onToolApproval={onToolApproval}
-                onClickCitation={handleClickCitation}
-                citationOrdinalMap={citationOrdinalMap}
-              />
-            </div>
+        <div className="flex min-w-0 w-full flex-col gap-2">
+          <div className="[text-shadow:var(--ds-wallpaper-bare-text-shadow)]">
+            <ChatMessageAvatarRow
+              message={message}
+              hasMessageContent={hasMessageContent}
+              loading={loading}
+              assistant={assistant}
+              model={model}
+            />
           </div>
+
+          {userPartition && userPartition.chipAttachments.length > 0 ? (
+            <UserMessageAttachments
+              parts={userPartition.chipAttachments}
+              selecting={selecting}
+            />
+          ) : null}
+
+          {userPartition && userPartition.standaloneMedia.length > 0 ? (
+            <div className="flex min-w-0 w-full justify-end">
+              <div className="flex max-w-[85%] flex-col items-end gap-2">
+                {userPartition.standaloneMedia.map((mediaPart, mediaIndex) =>
+                  mediaPart.type === "video" ? (
+                    <VideoPart key={`user-video-${mediaIndex}-${mediaPart.url}`} url={mediaPart.url} />
+                  ) : (
+                    <AudioPart key={`user-audio-${mediaIndex}-${mediaPart.url}`} url={mediaPart.url} />
+                  ),
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {shouldRenderBubble ? (
+            <div className={cn("flex min-w-0 w-full", isUser ? "justify-end" : "justify-start")}>
+              <div
+                data-message-bubble
+                className={cn(
+                  "flex min-w-0 flex-col gap-2 text-sm leading-[1.72]",
+                  isUser
+                    ? "max-w-[85%] rounded-[var(--ds-radius-lg)] bg-[var(--ds-user-bubble-surface)] px-4 py-2.5 text-[var(--ds-text-primary)] shadow-[var(--ds-user-bubble-shadow)]"
+                    : showAssistantBubble
+                      ? "w-fit max-w-[92%] rounded-[var(--ds-radius-lg)] bg-[var(--ds-assistant-bubble-surface)] px-3.5 py-2.5 shadow-[var(--ds-assistant-bubble-shadow)]"
+                      : "w-full",
+                )}
+              >
+                <MessageParts
+                  parts={userPartition ? userPartition.bubbleParts : message.parts}
+                  conversationId={conversationId}
+                  activeChatModelId={message.modelId ?? model?.id ?? null}
+                  messageId={message.id}
+                  messageCreatedAt={message.createdAt}
+                  messageFinishedAt={message.finishedAt}
+                  awaitingApproval={awaitingApproval}
+                  loading={loading}
+                  assistant={assistant}
+                  role={message.role as "USER" | "ASSISTANT" | "SYSTEM" | "TOOL"}
+                  onToolApproval={onToolApproval}
+                  onClickCitation={handleClickCitation}
+                  citationOrdinalMap={citationOrdinalMap}
+                  citationInfoMap={citationInfoMap}
+                />
+              </div>
+            </div>
+          ) : null}
         </div>
 
         {showActions && (
           <div
             data-message-actions
-            className="opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover/message:opacity-100"
+            className="rk-message-actions-reveal"
           >
             <ChatMessageActionsRow
               node={node}
@@ -1176,12 +1120,26 @@ export const ChatMessage = React.memo(
               onFork={onFork}
               onTranslate={onTranslate}
               onShare={onShare}
+              hasLaterMessages={!isLastMessage}
             />
           </div>
         )}
 
         {hasModelCallError ? (
-          <ModelCallErrorCard annotations={message.annotations} settingsSearch={modelSettingsSearch} />
+          <div onClick={(e) => e.stopPropagation()}>
+            <ModelCallErrorCard
+              annotations={message.annotations}
+              settingsSearch={modelSettingsSearch}
+              onRetry={isLastMessage && !loading && onRegenerate ? () => void onRegenerate(message.id) : undefined}
+            />
+          </div>
+        ) : hasOcrFallbackError ? (
+          <OcrFallbackCard
+            annotations={message.annotations}
+            loading={loading}
+            hasLaterMessages={!isLastMessage}
+            onRetry={!loading && onRegenerate ? () => onRegenerate(message.id) : undefined}
+          />
         ) : null}
 
         <ChatMessageAnnotationsRow annotations={message.annotations} alignRight={isUser} />
@@ -1218,7 +1176,38 @@ const TranslationBlock = React.memo(
   }) => {
     const { t } = useTranslation("message");
     const [collapsed, setCollapsed] = React.useState(false);
-    const isLoading = content.trim() === "" || content.trim() === TRANSLATING_SENTINEL;
+    const isLoading =
+      !NON_WHITESPACE_RE.test(content) ||
+      (content.length <= 32 && content.trim() === TRANSLATING_SENTINEL);
+    const realContent = isLoading ? "" : content;
+
+    // 只有经历过“正在翻译...”哨兵态的新翻译流才启用缓释；历史已有翻译首帧 0ms 静态直出。
+    const sawSentinelRef = React.useRef(isLoading);
+    if (isLoading) sawSentinelRef.current = true;
+    const [isLiveTranslating, setIsLiveTranslating] = React.useState(isLoading);
+    const prevContentRef = React.useRef(realContent);
+
+    React.useEffect(() => {
+      if (isLoading) {
+        setIsLiveTranslating(true);
+        prevContentRef.current = "";
+        return;
+      }
+      if (!sawSentinelRef.current) return;
+      if (realContent !== prevContentRef.current) {
+        prevContentRef.current = realContent;
+        setIsLiveTranslating(true);
+      }
+      const timer = window.setTimeout(() => {
+        setIsLiveTranslating(false);
+      }, 600);
+      return () => window.clearTimeout(timer);
+    }, [isLoading, realContent]);
+
+    const smooth = useSmoothStreamText(realContent, {
+      streaming: isLiveTranslating,
+      enabled: sawSentinelRef.current,
+    });
 
     return (
       <div className={cn("w-full px-1", alignRight ? "text-right" : "text-left")}>
@@ -1232,7 +1221,7 @@ const TranslationBlock = React.memo(
           <Languages className="size-4 text-primary" />
           <button
             type="button"
-            className="text-sm font-semibold text-primary"
+            className="text-sm font-medium text-primary"
             onClick={() => setCollapsed((current) => !current)}
           >
             {t("chat_message.translation")}
@@ -1245,10 +1234,15 @@ const TranslationBlock = React.memo(
             aria-label={collapsed ? t("chat_message.expand_translation") : t("chat_message.collapse_translation")}
             title={collapsed ? t("chat_message.expand_translation") : t("chat_message.collapse_translation")}
           >
-            {collapsed ? <ArrowDown className="size-3.5" /> : <ArrowUp className="size-3.5" />}
+            <ChevronDown
+              className={cn(
+                "size-3.5 transition-transform duration-(--ds-duration-base) ease-(--ds-ease-soft)",
+                !collapsed && "rotate-180",
+              )}
+            />
           </Button>
         </div>
-        {!collapsed && (
+        <Collapse open={!collapsed}>
           <div
             data-message-bubble
             className="rounded-md border bg-muted/40 px-3 py-2 text-left text-sm"
@@ -1256,19 +1250,22 @@ const TranslationBlock = React.memo(
             {isLoading ? (
               <div className="flex items-center gap-2 text-muted-foreground">
                 <span className="size-3.5 animate-spin rounded-full border-2 border-primary/30 border-t-primary" />
-                {t("chat_message.translating")}...
+                {t("chat_message.translating")}
               </div>
             ) : null}
-            {content.trim() && content.trim() !== TRANSLATING_SENTINEL ? (
+            {NON_WHITESPACE_RE.test(smooth.text) ? (
               <Markdown
-                content={content}
+                content={smooth.text}
                 className="message-markdown"
+                isAnimating={smooth.isAnimating}
+                streamSpeedCpsRef={smooth.speedCpsRef}
+                followSignal={smooth.followSignal}
                 onClickCitation={onClickCitation}
                 citationOrdinalMap={citationOrdinalMap}
               />
             ) : null}
           </div>
-        )}
+        </Collapse>
       </div>
     );
   },

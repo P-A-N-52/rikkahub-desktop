@@ -17,9 +17,10 @@ import { isDesktopViewport } from "~/hooks/use-mobile";
 import { areHotkeysPaused, emitHotkeyAction, type HotkeyBusAction } from "~/lib/hotkey-events";
 import { defaultKeybindings, KEYBINDING_ORDER, eventToTokens, hasModifier, isTextInputFocused, tokensEqual, wheelZoomDirection } from "~/lib/hotkeys";
 import { isComposingKeyEvent } from "~/lib/input-keyboard";
+import { persistDisplayPatchSilent } from "~/lib/settings-patch";
 import { getSystemInfoSnapshot } from "~/lib/system-info";
-import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
+import { useImageStudioStore } from "~/stores/image-studio-store";
 import {
   closeSettingsDialog,
   toggleSettingsDialog,
@@ -70,9 +71,7 @@ export function useHotkeys(): void {
     next = Math.min(FONT_MAX, Math.max(FONT_MIN, next));
     next = Math.round(next * 100) / 100;
     const normalized = Math.abs(next - 1) < 0.001 ? null : next;
-    void api.post("settings/display", { uiFontSize: normalized }).catch(() => {
-      // 静默:SSE 会把失败的状态纠正回来。
-    });
+    void persistDisplayPatchSilent({ uiFontSize: normalized });
   }, []);
 
   React.useEffect(() => {
@@ -109,12 +108,39 @@ export function useHotkeys(): void {
         else navigateRef.current("/settings");
       } else if (matched === "openImageGeneration") {
         closeSettingsDialog();
-        navigateRef.current("/images");
+        const atImages = typeof window !== "undefined" && window.location.pathname === "/images";
+        if (atImages) {
+          navigateRef.current(useImageStudioStore.getState().lastChatPath || "/");
+        } else {
+          useImageStudioStore.getState().rememberChatPath();
+          navigateRef.current("/images");
+        }
       }
       // zoomInOut 无 keys,keydown 永远匹配不到;缩放在 onWheel 里处理。
     };
 
+    let wheelAttached = false;
+    const attachWheel = () => {
+      if (wheelAttached) return;
+      wheelAttached = true;
+      window.addEventListener("wheel", onWheel, { passive: false });
+    };
+    const detachWheel = () => {
+      if (!wheelAttached) return;
+      wheelAttached = false;
+      window.removeEventListener("wheel", onWheel);
+    };
+
+    const hasZoomKey = (event: { ctrlKey: boolean; metaKey: boolean }) =>
+      getSystemInfoSnapshot().platform === "macos" ? event.metaKey : event.ctrlKey;
+    const isZoomModifierKey = (key: string) =>
+      getSystemInfoSnapshot().platform === "macos" ? key === "Meta" : key === "Control";
+
     const onWheel = (event: WheelEvent) => {
+      if (!hasZoomKey(event)) {
+        detachWheel();
+        return;
+      }
       if (areHotkeysPaused()) return;
       const direction = wheelZoomDirection(event, getSystemInfoSnapshot().platform);
       if (direction === null) return;
@@ -124,11 +150,41 @@ export function useHotkeys(): void {
       adjustFontScale(direction);
     };
 
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("wheel", onWheel, { passive: false });
+    const onCaptureKeyDown = (event: KeyboardEvent) => {
+      if (isZoomModifierKey(event.key) || hasZoomKey(event)) {
+        attachWheel();
+      }
+      onKeyDown(event);
+    };
+
+    const onCaptureKeyUp = (event: KeyboardEvent) => {
+      if (!hasZoomKey(event)) {
+        detachWheel();
+      }
+    };
+
+    const onMouseEnter = (event: MouseEvent) => {
+      if (hasZoomKey(event)) attachWheel();
+      else detachWheel();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") detachWheel();
+    };
+
+    const rootEl = document.documentElement;
+    window.addEventListener("keydown", onCaptureKeyDown, true);
+    window.addEventListener("keyup", onCaptureKeyUp, true);
+    window.addEventListener("blur", detachWheel);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    rootEl.addEventListener("mouseenter", onMouseEnter);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onCaptureKeyDown, true);
+      window.removeEventListener("keyup", onCaptureKeyUp, true);
+      window.removeEventListener("blur", detachWheel);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      rootEl.removeEventListener("mouseenter", onMouseEnter);
+      detachWheel();
     };
   }, [resolveBindings, adjustFontScale]);
 }

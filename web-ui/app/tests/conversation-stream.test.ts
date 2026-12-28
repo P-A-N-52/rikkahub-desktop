@@ -15,8 +15,9 @@ import {
   loadOlderConversationNodes,
   onConversationSummaryChange,
   resetConversationStreamForTest,
-  setConversationStreamAttention,
+  retainConversationStreamAttention,
   shouldBroadcastConversationSummary,
+  warmConversationStream,
   type ConversationStreamEvent,
   type ConversationSummaryUpdate,
 } from "~/stores/conversation-stream";
@@ -154,7 +155,7 @@ describe("快照协商(专题2 I-1)", () => {
 
   test("增量帧推进 updateAt 后令牌作废(不再回传陈旧令牌)", async () => {
     const release = acquireConversationStream("a");
-    setConversationStreamAttention("a"); // 贴底观看:增量逐帧落地
+    const releaseAttention = retainConversationStreamAttention("a"); // 贴底观看:增量逐帧落地
     streams[0]!.emit("snapshot", snapshotFrame(100, "100:abc"));
     streams[0]!.emit("text_delta", {
       type: "text_delta",
@@ -167,6 +168,7 @@ describe("快照协商(专题2 I-1)", () => {
       isGenerating: true,
       serverTime: Date.now(),
     });
+    releaseAttention();
     release();
     await wait(80);
 
@@ -176,7 +178,7 @@ describe("快照协商(专题2 I-1)", () => {
 
   test("resync 重启不带令牌(分叉后必须拿全量)", async () => {
     acquireConversationStream("a");
-    setConversationStreamAttention("a");
+    retainConversationStreamAttention("a");
     streams[0]!.emit("snapshot", snapshotFrame(100, "100:abc"));
     streams[0]!.emit("text_delta", {
       type: "text_delta",
@@ -326,7 +328,7 @@ describe("流事件语义", () => {
     const updates: ConversationSummaryUpdate[] = [];
     const off = onConversationSummaryChange((update) => updates.push(update));
     acquireConversationStream("a");
-    setConversationStreamAttention("a");
+    retainConversationStreamAttention("a");
     streams[0]!.emit("snapshot", {
       type: "snapshot",
       seq: 1,
@@ -355,7 +357,7 @@ describe("流事件语义", () => {
 
   test("text_delta 分叉(baseLen 失配)→ 重启流拿全量快照", async () => {
     acquireConversationStream("a");
-    setConversationStreamAttention("a");
+    retainConversationStreamAttention("a");
     streams[0]!.emit("snapshot", {
       type: "snapshot",
       seq: 1,
@@ -383,7 +385,7 @@ describe("流事件语义", () => {
 
   test("快照前收到 text_delta(no_detail)→ 重启流", async () => {
     acquireConversationStream("a");
-    setConversationStreamAttention("a");
+    retainConversationStreamAttention("a");
     streams[0]!.emit("text_delta", {
       type: "text_delta",
       seq: 1,
@@ -476,7 +478,7 @@ describe("流式增量的注意力节奏(滚离底部/后台会话攒批)", () =
     openWithSnapshot();
     streams[0]!.emit("text_delta", delta(2, 2, "AA"));
     expect(text()).toBe("内容");
-    setConversationStreamAttention("a");
+    retainConversationStreamAttention("a");
     expect(text()).toBe("内容AA"); // 上报注意力即补齐
     streams[0]!.emit("text_delta", delta(3, 4, "BB"));
     expect(text()).toBe("内容AABB"); // 逐帧
@@ -656,5 +658,89 @@ describe("窗口化翻页与全量确保(专题2 I-2)", () => {
     } as ConversationStreamEvent);
 
     expect(await ensureFullConversationDetail("a")).toBeNull();
+  });
+
+  test("warmConversationStream:单槽预热互斥且可无缝交接给正式订阅", async () => {
+    installConversationStreamTestSeam({ transport: fakeTransport });
+    warmConversationStream("a");
+    expect(streams.length).toBe(1);
+    expect(streams[0]!.signal?.aborted).toBe(false);
+
+    // 紧接着预热 b:旧预热 a 立即释放(经微延迟关流),不会堆积连接
+    warmConversationStream("b");
+    expect(streams.length).toBe(2);
+    await wait(70);
+    expect(streams[0]!.signal?.aborted).toBe(true);
+    expect(streams[1]!.signal?.aborted).toBe(false);
+
+    // 正式订阅接管 b:复用同一条已预热的连接,零重连
+    const releaseB = acquireConversationStream("b");
+    expect(streams.length).toBe(2);
+    expect(streams[1]!.signal?.aborted).toBe(false);
+    releaseB();
+  });
+
+  test("retainConversationStreamAttention:多栏独立持有注意力，副栏离底不误清主栏逐帧增量", () => {
+    installConversationStreamTestSeam({ transport: fakeTransport });
+    const releaseStreamA = acquireConversationStream("a");
+    const releaseStreamB = acquireConversationStream("b");
+    streams[0]!.emit("snapshot", {
+      type: "snapshot",
+      seq: 1,
+      conversation: conversation("a", {
+        messages: [node("a-n1", "甲")],
+        updateAt: 100,
+        isGenerating: true,
+      }),
+      serverTime: Date.now(),
+    });
+    streams[1]!.emit("snapshot", {
+      type: "snapshot",
+      seq: 1,
+      conversation: conversation("b", {
+        messages: [node("b-n1", "乙")],
+        updateAt: 100,
+        isGenerating: true,
+      }),
+      serverTime: Date.now(),
+    });
+
+    const releaseAttnA = retainConversationStreamAttention("a");
+    const releaseAttnB = retainConversationStreamAttention("b");
+    // 副栏 b 滚离底部并释放注意力，不得影响主栏 a 的即时逐帧落地
+    releaseAttnB();
+
+    streams[0]!.emit("text_delta", {
+      type: "text_delta",
+      seq: 2,
+      conversationId: "a",
+      nodeId: "a-n1",
+      messageId: "a-n1-m",
+      deltas: [{ partIndex: 0, baseLen: 1, text: "续写" }],
+      updateAt: 150,
+      isGenerating: true,
+      serverTime: Date.now(),
+    });
+    const partA = entries()["a"]?.detail?.messages[0]?.messages[0]?.parts[0];
+    expect(partA?.type === "text" ? partA.text : "").toBe("甲续写");
+
+    // 副栏 b 已释放注意力，其增量进入 250ms 攒批不立即落地
+    streams[1]!.emit("text_delta", {
+      type: "text_delta",
+      seq: 2,
+      conversationId: "b",
+      nodeId: "b-n1",
+      messageId: "b-n1-m",
+      deltas: [{ partIndex: 0, baseLen: 1, text: "攒批" }],
+      updateAt: 150,
+      isGenerating: true,
+      serverTime: Date.now(),
+    });
+    const partB = entries()["b"]?.detail?.messages[0]?.messages[0]?.parts[0];
+    expect(partB?.type === "text" ? partB.text : "").toBe("乙");
+
+    releaseAttnA();
+    releaseStreamA();
+    releaseStreamB();
   });
 });

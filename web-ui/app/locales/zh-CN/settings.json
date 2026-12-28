@@ -35,7 +35,7 @@
       "plugins": "插件,plugin,扩展,extension,市场",
       "injection": "提示词,prompt,上下文注入",
       "quick": "常用语,快捷回复,模板",
-      "appearance": "主题,字体,配色,theme",
+      "appearance": "主题,字体,配色,theme,背景,壁纸,wallpaper,background",
       "shortcuts": "热键,按键,hotkey,keyboard",
       "tts": "朗读,语音合成,发音,配音",
       "asr": "语音输入,听写,转文字,麦克风",
@@ -45,6 +45,7 @@
       "logs": "请求记录,调试,错误",
       "donate": "支持,赞赏,捐助",
       "nickname": "用户名,名字,称呼",
+      "language": "语言,中文,英文,简体中文,English,locale,i18n",
       "shell": "bash,git,终端,命令行",
       "tray": "托盘,后台,关闭窗口",
       "assistant_extensions": "MCP,技能,提示词注入,快捷消息,默认拓展,绑定",
@@ -54,13 +55,17 @@
       "base_url": "接口地址,API 地址,域名,中转",
       "api_key": "密钥,令牌,key,token",
       "balance": "额度,余额,账户",
+      "usage": "用量,套餐,限额,订阅",
       "fast_model": "标题生成,建议",
       "bypass": "直连,白名单,不走代理",
       "port": "端口,监听",
       "user_agent": "UA,浏览器标识",
       "lorebook": "知识库,设定集,world info",
       "font_size": "缩放,放大,缩小,字体大小,zoom",
-      "send_on_enter": "回车发送,换行",
+      "send_on_enter": "回车发送,发送快捷键,换行,Ctrl+Enter,Shift+Enter,Enter 发送",
+      "wide_layout": "宽屏,全宽,页面宽度,对话宽度,左右边距,舒适阅读,wide,margin",
+      "task_notify": "桌面通知,消息提醒,后台完成,弹窗通知,notification,toast",
+      "link_icon": "favicon,url,网址,外链,超链接,域名",
       "tts_test": "试听",
       "import_backup": "恢复,迁移,APP端备份,手机备份",
       "webdav": "坚果云,网盘,云备份,同步",
@@ -148,7 +153,14 @@
     "global_agents_create_hint": "将创建全局指引文件，对所有工作区会话生效。",
     "global_agents_edit_hint": "编辑全局指引。下一轮工作区会话生成即读取新内容。",
     "global_agents_saved": "全局指引已保存",
-    "global_agents_failed": "保存失败，请重试"
+    "global_agents_failed": "保存失败，请重试",
+    "edit": "编辑记忆",
+    "delete": "删除记忆",
+    "save_hint": "保存（Ctrl+Enter）",
+    "cancel_hint": "取消（Esc）",
+    "save_failed": "保存失败",
+    "deleted": "记忆已删除",
+    "delete_failed": "删除记忆失败"
   },
   "donate": {
     "subtitle": "如果这个应用对你有帮助，欢迎支持一下，让项目持续发展。",
@@ -168,6 +180,8 @@
     "website": "官网",
     "check_update": "检查更新",
     "check_failed": "检查更新失败",
+    "star": "Star",
+    "starred": "已 Star",
     "license": "许可证"
   },
   "common": {
@@ -191,11 +205,14 @@
     "show_key": "显示 API Key",
     "advanced": "高级设置",
     "advanced_attention": "高级设置中有需要注意的配置",
-    "none_dash": "—"
+    "none_dash": "—",
+    "item_deleted": "已删除"
   },
   "general": {
     "nickname": "昵称",
     "nickname_unset": "未设置",
+    "language": "界面语言",
+    "language_desc": "切换应用界面的显示语言。",
     "ui_font": "界面字体",
     "chat_font": "对话字体",
     "ui_font_size": "界面字号",
@@ -205,6 +222,7 @@
     "tray_desc": "关闭主窗口时的行为。",
     "minimize_to_tray": "关闭时最小化到托盘",
     "minimize_to_tray_hint": "关闭窗口时隐藏到系统托盘，后台任务继续运行；点击托盘图标恢复窗口。可从托盘菜单完全退出。",
+    "tray_unavailable_hint": "当前 Linux 桌面环境未检测到系统托盘支持（缺少 libayatana-appindicator），关闭窗口将直接退出应用。",
     "shell_title": "终端（Bash）",
     "shell_path": "自定义 bash 路径",
     "shell_path_placeholder": "留空则自动探测(系统 Git Bash 或内置终端)",
@@ -213,20 +231,51 @@
     "shell_recheck": "重新检测",
     "shell_recheck_ok": "检测成功,bash 已可用",
     "opt": {
+      "wide_layout": "宽布局模式",
       "show_user_avatar": "显示用户头像",
       "show_assistant_bubble": "显示助手气泡",
       "show_model_icon": "显示模型图标",
       "show_model_name": "显示模型名称",
       "show_token_usage": "显示 Token 用量",
-      "send_on_enter": "Enter 发送",
-      "auto_scroll": "自动滚动"
+      "show_message_link_icons": "在消息链接中显示图标",
+      "link_icon_preview_prefix": "查看 ",
+      "link_icon_preview_middle": " 和 ",
+      "link_icon_preview_suffix": " 了解更多。",
+      "send_on_enter": "发送消息",
+      "auto_scroll": "自动滚动",
+      "notify_on_task_complete": "任务完成后弹窗提醒"
     },
     "font_title": "字体字号",
+    "theme_title": "主题与配色",
+    "theme_mode": "颜色模式",
+    "theme_color": "主题配色",
+    "wallpaper_label": "背景壁纸",
+    "wallpaper_dialog_title": "背景壁纸与材质",
+    "wallpaper_dialog_desc": "上传时一次性离线烘焙预模糊底图，对话流式输出零实时滤镜开销。",
+    "wallpaper_upload": "上传背景图",
+    "wallpaper_uploading": "正在烘焙材质…",
+    "wallpaper_replace": "更换图片",
+    "wallpaper_clear": "移除壁纸",
+    "wallpaper_reset_params": "恢复默认参数",
+    "wallpaper_empty_title": "上传自定义应用背景",
+    "wallpaper_empty_hint": "支持 PNG、JPG、WebP（拖入或点击选择），自动提取 OKLCH 同源色相并锁定文字阅读对比度",
+    "wallpaper_mode": "呈现范式",
+    "wallpaper_mode_pane": "通透画境",
+    "wallpaper_mode_glass": "全景琉璃",
+    "wallpaper_tint_strength": "色相浸染度",
+    "wallpaper_card_opacity": "琉璃浓度",
+    "wallpaper_reading_scrim": "轻纱浓度",
+    "wallpaper_auto_theme": "智能同调",
+    "wallpaper_auto_theme_desc": "按壁纸明度自动匹配深浅玻璃基调与文字对比度",
+    "wallpaper_uploaded": "背景壁纸已应用",
+    "wallpaper_upload_failed": "解析或上传背景图失败",
+    "wallpaper_cleared": "已移除自定义背景壁纸",
+    "wallpaper_invalid_file": "请选择 PNG、JPG 或 WebP 格式的图片（不超过 25 MB）",
     "display_title": "对话显示",
     "avatar": "头像"
   },
   "providers": {
-    "add": "添加供应商",
+    "add": "添加供应商 / 订阅",
     "name": "供应商名称",
     "type": "API 格式",
     "enabled_label": "启用",
@@ -284,12 +333,61 @@
     "test_model": "测试模型",
     "test_model_ph": "先获取模型列表或选择已启用模型",
     "test": "测试",
-    "balance_title": "余额查询",
-    "balance_desc": "按下方接口路径 GET 余额，并按指定 JSON 字段读取数值。",
-    "query": "查询",
+    "quota_title": "额度查询",
+    "quota_desc": "按当前请求地址自动识别官方额度或常见中转站接口；也可切换为自定义 JSON 路径或关闭。",
+    "quota_mode_auto": "自动识别",
+    "quota_mode_custom": "自定义接口",
+    "quota_mode_off": "关闭",
+    "quota_refresh": "刷新额度",
+    "quota_refresh_failed": "额度查询失败",
+    "quota_unlimited_token_hint": "已识别为无限额度令牌；在站点开启「允许查询用户额度」或在高级设置填写系统访问令牌后可显示账户余额",
+    "quota_volcengine_title": "套餐额度凭据（可选）",
+    "quota_volcengine_desc": "填写火山引擎 IAM AccessKey 后，将在连接区自动显示方舟套餐额度；留空不影响模型对话。",
+    "quota_zhipu_team_title": "团队版套餐凭据（可选）",
+    "quota_zhipu_team_desc": "个人套餐与账户余额已自动识别；仅在使用智谱团队版套餐时填写组织 ID 与项目 ID。",
+    "quota_openrouter_key_desc": "留空默认使用 API Key 查询限额与已用消费；填写 OpenRouter Management Key 可查询账户总余额。",
+    "quota_newapi_creds_hint": "已识别为 NewAPI 系站点：若当前为无限额度令牌，可填写站点系统访问令牌与 User ID 直查账户钱包余额（可选）。",
+    "query": "测试查询",
     "balance_api_path": "余额 API Path",
     "balance_result_path": "余额结果路径",
     "balance_result_path_invalid": "表达式无效。支持路径（如 data.total_credits、list[0]）与 + - * / ++ 运算。",
+    "balance_api_key": "余额查询密钥（可选）",
+    "balance_api_key_hint": "供应商的余额接口要求与对话不同的凭据时填这里（如 OpenRouter 的 Management Key），仅用于余额查询，留空使用 API Key。",
+    "balance_api_key_placeholder": "留空使用 API Key",
+    "usage_stale_notice": "暂用上次缓存读数（{{message}}）",
+    "usage_plan": "套餐：{{plan}}",
+    "usage_window_session": "5 小时",
+    "usage_window_weekly": "周限额",
+    "usage_window_monthly": "月限额",
+    "usage_window_scoped": "专属",
+    "usage_window_pool": "池",
+    "usage_window_label": {
+      "monthly_code": "月编程额度",
+      "token_plan": "Token Plan"
+    },
+    "usage_amount_label": {
+      "overage": "超额用量",
+      "wallet": "账户余额",
+      "token_quota": "令牌额度",
+      "key_usage": "已用消费"
+    },
+    "usage_remaining_pct": "剩余 {{percent}}%",
+    "usage_reset_in": "{{time}}后重置",
+    "usage_duration_d": "{{days}} 天",
+    "usage_duration_dh": "{{days}} 天 {{hours}} 小时",
+    "usage_duration_h": "{{hours}} 小时",
+    "usage_duration_hm": "{{hours}} 小时 {{minutes}} 分",
+    "usage_duration_m": "{{minutes}} 分",
+    "usage_amount_credits": "点数余额：{{balance}}",
+    "usage_partial_failure": "部分查询失败：{{message}}",
+    "usage_field": {
+      "zhipu_organization_id": "组织 ID",
+      "zhipu_project_id": "项目 ID",
+      "volcengine_access_key_id": "火山 AccessKey ID",
+      "volcengine_secret_access_key": "火山 Secret AccessKey",
+      "newapi_access_token": "系统访问令牌（可选）",
+      "newapi_user_id": "User ID（可选）"
+    },
     "test_summary": "测试摘要",
     "test_summary_model": "模型：{{model}}",
     "testing": "正在测试...",
@@ -332,10 +430,6 @@
     "no_models_enable": "未获取到任何模型，无法启用，请检查供应商配置",
     "enabled_models": "已获取 {{count}} 个模型并启用",
     "enable_fetch_failed": "获取模型失败，未能启用",
-    "balance_querying": "正在查询余额...",
-    "balance_done": "余额：{{value}}\n端点：{{endpoint}}\n\n{{preview}}",
-    "balance_ok": "余额：{{value}}",
-    "balance_failed": "余额查询失败",
     "model_id_exists": "已存在 modelId 为「{{id}}」的模型，请换一个 ID",
     "model_added": "模型已添加",
     "model_saved": "模型已保存",
@@ -393,13 +487,27 @@
       "responses": "OpenAI Response API"
     },
     "path_reset_on_kind": "已同时恢复默认请求端点尾缀。",
-    "clear_search": "清除搜索"
+    "clear_search": "清除搜索",
+    "test_checks_partial": "{{ok}}/{{total}} 项测试通过",
+    "test_checks_failed": "连接测试未通过",
+    "models_disabled_undo": "已取消启用 {{count}} 个模型",
+    "catalog": {
+      "search_placeholder": "搜索供应商名称或域名…",
+      "no_match": "没有匹配的供应商",
+      "tier_custom": "自定义配置",
+      "custom_title": "自定义配置",
+      "tier_oauth": "账号订阅",
+      "badge_workspace_only": "⚠️仅工作区可用",
+      "badge_legacy": "旧版通道",
+      "tier_official": "更多预置供应商",
+      "tier_cloud": "云厂商"
+    }
   },
   "assistants": {
     "add": "添加助手",
     "delete": "删除",
     "new_assistant_name": "新助手",
-    "default_name": "默认助手",
+    "default_name": "Rikka",
     "name": "助手名称",
     "system_prompt": "系统提示词",
     "system_prompt_cache_hint": "提示：cur_time / cur_datetime / time 变量精确到秒，每次请求都会变化，会导致提示词缓存无法命中。如无必要，建议改用天级的 cur_date。",
@@ -582,6 +690,7 @@
     "day_count": "{{date}}: {{count}} 条消息",
     "heatmap_empty": "暂无聊天统计，开始对话后这里会自动出现热力图。",
     "model_usage": "模型使用",
+    "deleted_model": "已删除模型 (…{{shortId}})",
     "no_models": "暂无模型使用记录",
     "request_groups": "请求分类",
     "ok_failed": "成功 {{ok}} / 失败 {{failed}}",
@@ -678,7 +787,8 @@
       "depth_standard": "标准",
       "depth_advanced": "深入",
       "depth_deep": "深入"
-    }
+    },
+    "needs_test_hint": "测试通过后才会出现在对话的搜索选择里；改了 Key 或地址需要重新测试。"
   },
   "models": {
     "note": "这里列出已启用供应商中的可用模型。为各场景分别指定模型；带 Prompt 的场景可点右侧按钮查看和恢复默认值。",
@@ -705,7 +815,11 @@
       "suggestion": "聊天建议",
       "ocr": "OCR Prompt",
       "compress": "上下文压缩 Prompt",
-      "optimize": "提示词优化 Prompt"
+      "optimize": "提示词优化 Prompt",
+      "image": "图像生成 Prompt"
+    },
+    "prompt_note": {
+      "image": "作为对话与工作区生图工具（generate_image）的调用说明注入主模型，指导何时调用生图、何时改用代码或图表。"
     },
     "vars": {
       "title": "{locale}, {content}",
@@ -742,9 +856,10 @@
       },
       "image": {
         "title": "图像生成",
-        "desc": "用于支持具备图像生成能力的模型入口。未设置时无法生成图像。"
+        "desc": "对话生图工具与专业画室默认使用的模型；未设置时，若当前会话主模型自身支持生图将自动跟随。"
       }
-    }
+    },
+    "reset_default_done": "已恢复默认提示词"
   },
   "mcp": {
     "connection_title": "连接",
@@ -901,7 +1016,8 @@
     "param_required": "（必填）",
     "from_plugin": "来自插件 {{name}}",
     "from_plugin_disabled": "来自插件 {{name}} · 插件已停用",
-    "from_plugin_open": "打开插件详情"
+    "from_plugin_open": "打开插件详情",
+    "skill_name_taken": "已有同名技能「{{name}}」，换一个名字再保存"
   },
   "speech": {
     "tts_delete_confirm": "删除语音合成服务「{{name}}」？",
@@ -1096,7 +1212,7 @@
     "backup_now": "立即备份",
     "restore": "恢复",
     "no_remote_backups": "暂无远端备份。点击“刷新备份”读取 WebDAV 目录。",
-    "no_remote_backups_s3": "暂无远端备份。点击\"刷新备份\"读取 S3 目录。",
+    "no_remote_backups_s3": "暂无远端备份。点击“刷新备份”读取 S3 目录。",
     "s3_title": "S3 备份",
     "s3_desc": "支持标准 AWS S3 与兼容 endpoint（MinIO/R2/腾讯云 COS/阿里云 OSS 等）。备份内容与 WebDAV 一致。",
     "endpoint_label": "Endpoint（留空使用 AWS 官方）",
@@ -1125,7 +1241,8 @@
     },
     "progress_mb": "{{loaded}} / {{total}} MB · {{percent}}%",
     "progress_percent": "{{percent}}%",
-    "delete_backup": "删除此备份"
+    "delete_backup": "删除此备份",
+    "remote_not_loaded": "还没有读取远端目录。"
   },
   "hotkeys": {
     "reset_all": "全部恢复默认",
@@ -1144,9 +1261,9 @@
       "openImageGeneration": "图像生成",
       "zoomInOut": "放大 / 缩小界面"
     },
-    "send_on_enter_desc": "开启：Enter 发送、Shift+Enter 换行；关闭则相反。",
+    "send_on_enter_desc": "{{mod}} 在所有模式下均可直接发送；选为 {{mod}} 时 Enter 与 Shift + Enter 均用于换行。",
     "reset_all_confirm_title": "恢复全部快捷键默认设置？",
-    "reset_all_confirm_desc": "所有快捷键与 Enter 发送将恢复为默认值。"
+    "reset_all_confirm_desc": "所有快捷键都将恢复为默认值。"
   },
   "app_errors": {
     "severity_error": "错误",
@@ -1231,8 +1348,6 @@
     "ability_reasoning_hint": "启用后请求才会带 thinking/reasoning 字段",
     "tool_search": "联网搜索",
     "tool_search_hint": "Google: googleSearch；OpenAI Responses: web_search",
-    "tool_image_generation": "图像生成",
-    "tool_image_generation_hint": "OpenAI Responses 注入 image_generation 工具",
     "tab_basic": "基础",
     "tab_advanced": "高级",
     "tab_tools": "内置工具",
@@ -1263,6 +1378,15 @@
     "output_modalities": "输出模态",
     "output_modalities_hint": "勾选 IMAGE 后，OpenRouter 路径会在请求体里加 modalities=['image','text']。",
     "abilities": "能力",
+    "context_length": "上下文窗口",
+    "context_length_auto": "自动",
+    "context_length_custom": "自定义",
+    "context_length_placeholder": "例如：512000",
+    "context_length_hint_auto_loading": "正在识别该模型的上下文窗口…",
+    "context_length_hint_auto_detected": "自动识别：{{short}} tokens（{{exact}}），将随模型目录自动更新。",
+    "context_length_hint_auto_unknown": "暂未自动识别到上限，工作区将按 256K 兜底；如需更准确可手动指定。",
+    "context_length_hint_manual": "已手动指定，将优先于自动识别用于对话统计与工作区自动压缩。",
+    "error_context_length_invalid": "上下文窗口必须是大于 0 的整数。",
     "not_chat_image": "图像生成模型不使用模态/能力字段。",
     "not_chat_embedding": "嵌入模型不使用模态/能力字段。",
     "custom_headers": "自定义请求头",
@@ -1287,7 +1411,22 @@
     "json_parse_error": "无法解析为 JSON，保留为字符串。如需对象/数组，请检查格式。",
     "body_key_placeholder": "key（支持 a.b.c 嵌套）",
     "body_value_placeholder": "JSON 值。例如：true、42、\"hello\"、{\"foo\":1}",
-    "tools_chat_only": "内置工具只对 CHAT 模型生效。"
+    "tools_chat_only": "内置工具只对 CHAT 模型生效。",
+    "reasoning_control": "思考控制",
+    "reasoning_control_auto": "自动",
+    "reasoning_control_effort": "挡位枚举",
+    "reasoning_control_budget": "Token 预算",
+    "reasoning_control_toggle": "仅开关",
+    "reasoning_control_none": "不发送参数",
+    "reasoning_control_hint_loading": "正在识别该模型的思考控制协议与挡位…",
+    "reasoning_control_hint_fallback": "自动识别：按协议与模型目录自动适配思考参数。",
+    "reasoning_control_hint_auto_effort": "自动识别：挡位枚举（{{levels}}），将随模型目录自动更新。",
+    "reasoning_control_hint_auto_budget": "自动识别：Token 预算模式，将随模型目录自动更新。",
+    "reasoning_control_hint_auto_toggle": "自动识别：仅开关（自动 / 关闭），将随模型目录自动更新。",
+    "reasoning_control_hint_auto_none": "自动识别：固定思考或不发送思考控制参数。",
+    "reasoning_control_hint_manual": "已手动指定，将优先覆盖自动识别的思考挡位与参数发送策略。",
+    "reasoning_effort_levels": "可用强度挡位",
+    "reasoning_can_disable": "允许关闭思考（提供「关闭」选项）"
   },
   "font_picker": {
     "follow_system": "跟随系统",

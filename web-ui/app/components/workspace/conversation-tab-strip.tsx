@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Pencil, Plus, X } from "lucide-react";
 import { toast } from "sonner";
 
+import { RenameConversationDialog } from "~/components/rename-conversation-dialog";
 import { Button } from "~/components/ui/button";
 import {
   ContextMenu,
@@ -12,18 +13,12 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "~/components/ui/context-menu";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
-import { Input } from "~/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip";
-import { cn } from "~/lib/utils";
+import { cn, scrollBehavior } from "~/lib/utils";
+import { conversationTitleOrEmpty } from "~/lib/display";
 import { useContainerTabsStore, type ContainerKey } from "~/stores/container-tabs-store";
 import { useConversationStore } from "~/stores/conversation-store";
+import { warmConversationStream } from "~/stores/conversation-stream";
 import { useTabDragStore } from "~/stores/tab-drag-store";
 import type { ConversationListDto } from "~/types";
 
@@ -117,12 +112,10 @@ export function ConversationTabStrip({
   );
 
   const [renameTarget, setRenameTarget] = React.useState<string | null>(null);
-  const [renameValue, setRenameValue] = React.useState("");
-  const [renameSaving, setRenameSaving] = React.useState(false);
 
   const titleById = React.useMemo(() => {
     const map = new Map<string, string>();
-    for (const item of conversations) map.set(item.id, item.title);
+    for (const item of conversations) map.set(item.id, conversationTitleOrEmpty(item.title));
     return map;
   }, [conversations]);
 
@@ -138,29 +131,26 @@ export function ConversationTabStrip({
     if (next !== undefined) navigate(next ? `/c/${next}` : "/");
   };
 
-  const submitRename = async () => {
+  const handleConfirmRename = async (title: string) => {
     if (!renameTarget || !onRename) return;
-    const title = renameValue.trim();
-    if (!title) {
-      setRenameTarget(null);
-      return;
-    }
-    setRenameSaving(true);
     try {
       await onRename(renameTarget, title);
-      setRenameTarget(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("workspace.tabs.rename_failed"));
-    } finally {
-      setRenameSaving(false);
     }
   };
+
+  const activeTabRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest", behavior: scrollBehavior() });
+  }, [activeConversation]);
 
   // 无标签 = 本列的"新对话"态:整行不渲染,首屏保持干净。
   if (tabs.length === 0) return null;
 
   return (
     <div
+      data-conversation-tab-strip=""
       className="flex h-9 shrink-0 items-center gap-1 px-2"
       onDragOver={(event) => {
         // 只接同容器的会话标签:跨容器拖动等于改会话归属,不是布局操作。
@@ -190,20 +180,23 @@ export function ConversationTabStrip({
               <TooltipTrigger asChild>
                 <ContextMenuTrigger asChild>
                   <div
-                    ref={(node) => {
-                      // I3:激活标签滚入视野(inline nearest 幂等,可见时零开销)
-                      if (node && active) node.scrollIntoView({ inline: "nearest", block: "nearest" });
-                    }}
+                    ref={active ? activeTabRef : undefined}
                     // 本元素自带"换焦点 + 改路由"语义,父级的"点非聚焦列即聚焦"捕获处理器
                     // 要让开它:否则 mousedown 先切到本列旧会话、click 再切到目标会话,
                     // 中间闪一帧别的内容。
                     data-tab-nav="1"
+                    data-active={active ? "true" : undefined}
                     className={cn(
-                      "group relative flex h-[26px] min-w-14 shrink basis-44 cursor-pointer select-none items-center gap-1 rounded-lg px-2.5 text-compact transition-colors duration-150",
+                      "group relative flex h-[26px] min-w-14 shrink basis-44 cursor-pointer select-none items-center gap-1 rounded-lg px-2.5 text-compact transition-[color,background-color,opacity] active:opacity-80 active:duration-0",
                       active
                         ? "bg-[var(--ds-on-surface)] font-medium text-[var(--ds-text-primary)] shadow-[inset_0_0_0_0.5px_var(--ds-divider)]"
                         : "text-[var(--ds-text-secondary)] hover:bg-[var(--ds-on-surface)]",
                     )}
+                    onPointerDown={(event) => {
+                      if (event.button === 0 && !active) {
+                        warmConversationStream(conversationId);
+                      }
+                    }}
                     onClick={() => {
                       if (active && focused) return; // 已经在看它:不重复压历史栈
                       // 先夺焦(幂等):点标签 = "我要看这一栏的这个会话"。只靠 navigate
@@ -236,8 +229,10 @@ export function ConversationTabStrip({
                         handleClose(conversationId);
                       }}
                       className={cn(
-                        "flex size-4 shrink-0 items-center justify-center rounded-sm transition-opacity duration-150 hover:bg-[var(--ds-on-surface-active)]",
-                        active ? "opacity-60 hover:opacity-100" : "opacity-0 group-hover:opacity-60",
+                        "flex size-4 shrink-0 items-center justify-center rounded-sm transition-[opacity,background-color] hover:bg-[var(--ds-on-surface-active)] active:opacity-70 active:duration-0",
+                        active
+                          ? "opacity-60 hover:opacity-100"
+                          : "opacity-0 group-hover:opacity-60 [@media(hover:none)]:opacity-60",
                       )}
                     >
                       <X className="size-3" strokeWidth={1.75} />
@@ -254,7 +249,6 @@ export function ConversationTabStrip({
                 <>
                   <ContextMenuItem
                     onSelect={() => {
-                      setRenameValue(titleById.get(conversationId) ?? "");
                       setRenameTarget(conversationId);
                     }}
                   >
@@ -297,46 +291,22 @@ export function ConversationTabStrip({
           useContainerTabsStore.getState().clearActiveConversation(container);
           navigate("/");
         }}
-        className="flex size-6 shrink-0 items-center justify-center rounded-full text-[var(--ds-icon)] transition-colors duration-150 hover:bg-[var(--ds-on-surface)] hover:text-foreground"
+        className="flex size-6 shrink-0 items-center justify-center rounded-full text-[var(--ds-icon)] transition-colors hover:bg-[var(--ds-on-surface)] hover:text-foreground"
       >
         <Plus className="size-3.5" strokeWidth={1.75} />
       </button>
       </div>
       {trailing ? <div className="flex shrink-0 items-center">{trailing}</div> : null}
 
-      {/* G4 重命名会话 */}
-      <Dialog
+      {/* G4 重命名会话:复用全局 RenameConversationDialog,全选/判重/IME/提示处处一致。 */}
+      <RenameConversationDialog
         open={renameTarget !== null}
         onOpenChange={(open) => {
           if (!open) setRenameTarget(null);
         }}
-      >
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t("workspace.tabs.rename_title")}</DialogTitle>
-          </DialogHeader>
-          <Input
-            value={renameValue}
-            autoFocus
-            placeholder={t("workspace.tabs.rename_placeholder")}
-            onChange={(event) => setRenameValue(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") void submitRename();
-            }}
-          />
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRenameTarget(null)}>
-              {t("workspace.create.cancel")}
-            </Button>
-            <Button
-              onClick={() => void submitRename()}
-              disabled={renameSaving || !renameValue.trim()}
-            >
-              {t("workspace.menu.rename_confirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        currentTitle={renameTarget ? (titleById.get(renameTarget) ?? "") : ""}
+        onConfirm={(nextTitle) => void handleConfirmRename(nextTitle)}
+      />
     </div>
   );
 }

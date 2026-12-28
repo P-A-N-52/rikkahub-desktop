@@ -20,7 +20,7 @@ import { useAutosaveDraft } from "~/hooks/use-autosave-draft";
 import { AutosaveStatusRow } from "~/components/settings/autosave-status";
 import { copySkillDirName } from "~/lib/copy-name";
 import { cn } from "~/lib/utils";
-import api, { appendWebAuthQuery } from "~/services/api";
+import api, { ApiError, appendWebAuthQuery } from "~/services/api";
 import { confirmDialog } from "~/stores/confirm-store";
 import {
   copyRowAction,
@@ -33,6 +33,7 @@ import {
   SettingsGroup,
   SettingsStack,
   textValue,
+  useListReveal,
 } from "~/components/settings/shared";
 import { EditorShell, pullSettings, type SectionProps } from "~/components/settings/extensions/common";
 
@@ -54,13 +55,109 @@ interface SkillProfile {
   issues?: Array<{ level: "error" | "warning"; message: string }>;
 }
 
+// 会话内缓存(stale-while-revalidate):像 proxy.tsx 的 lastProxyStatus 一样,来回切二级标签时首帧
+// 直接按已知列表与选中项原位画出,后台静默刷新;彻底消除切进技能页时先闪 1 帧「暂无技能」虚线框再跳出编辑器的抖动。
+let cachedSkillsList: SkillProfile[] | null = null;
+let cachedSelectedSkill = "";
+const cachedSkillContent = new Map<string, string>();
+const cachedSkillFiles = new Map<string, SkillFileInfo[]>();
+
+function resolveInitialSelectedSkill(list: SkillProfile[] | null): string {
+  if (!list || list.length === 0) return "";
+  if (cachedSelectedSkill && list.some((item) => item.name === cachedSelectedSkill)) {
+    return cachedSelectedSkill;
+  }
+  return list[0].name;
+}
+
+export async function prefetchSkills(): Promise<void> {
+  try {
+    const list = await api.get<SkillProfile[]>("skills");
+    cachedSkillsList = list;
+    const target = resolveInitialSelectedSkill(list);
+    cachedSelectedSkill = target;
+    if (target && !cachedSkillContent.has(target)) {
+      const [detail, fileList] = await Promise.all([
+        api.get<SkillProfile>(`skills/${encodeURIComponent(target)}`).catch(() => null),
+        api.get<{ files: SkillFileInfo[] }>(`skills/${encodeURIComponent(target)}/files`).catch(() => null),
+      ]);
+      if (detail) cachedSkillContent.set(target, detail.content ?? "");
+      if (fileList) cachedSkillFiles.set(target, fileList.files);
+    }
+  } catch {
+    // 预热失败静默忽略,进入技能页时由页面自身重试并报错
+  }
+}
+
+interface SkillContentSeed {
+  seq: number;
+  value: string;
+}
+
+const SkillMarkdownField = React.memo(function SkillMarkdownField({
+  seed,
+  contentRef,
+  onMarkDirty,
+  description,
+}: {
+  seed: SkillContentSeed;
+  contentRef: React.MutableRefObject<string>;
+  onMarkDirty: () => void;
+  description: string;
+}) {
+  const [draftText, setDraftText] = React.useState(seed.value);
+  // 外部回填(切换技能/导入/服务端内容)按 seq 重置草稿:渲染期比对上一次 seq 派生 state。
+  const [seedSeq, setSeedSeq] = React.useState(seed.seq);
+  if (seedSeq !== seed.seq) {
+    setSeedSeq(seed.seq);
+    setDraftText(seed.value);
+  }
+  return (
+    <SettingsGroup fields>
+      <SettingsField label="SKILL.md" description={description}>
+        <Textarea
+          value={draftText}
+          onChange={(event) => {
+            const next = event.target.value;
+            contentRef.current = next;
+            onMarkDirty();
+            setDraftText(next);
+          }}
+          className="h-96 max-h-[32rem] font-mono text-xs leading-relaxed"
+        />
+      </SettingsField>
+    </SettingsGroup>
+  );
+});
+
 /** 拓展 › 技能。 */
 export function SkillsSection({ onSettings }: SectionProps) {
   const { t } = useTranslation();
-  const [skills, setSkills] = React.useState<SkillProfile[]>([]);
-  const [selected, setSelected] = React.useState("");
-  const [content, setContent] = React.useState("");
-  const [files, setFiles] = React.useState<SkillFileInfo[]>([]);
+  const initialSelected = resolveInitialSelectedSkill(cachedSkillsList);
+  const initialContent = initialSelected ? (cachedSkillContent.get(initialSelected) ?? "") : "";
+  const [skillsLoaded, setSkillsLoaded] = React.useState(cachedSkillsList !== null);
+  const [skills, setSkills] = React.useState<SkillProfile[]>(() => cachedSkillsList ?? []);
+  const [selected, setSelectedState] = React.useState(initialSelected);
+  const setSelected = React.useCallback((next: string) => {
+    cachedSelectedSkill = next;
+    setSelectedState(next);
+  }, []);
+  const { flashId, reveal, clearFlash } = useListReveal();
+  // 将逐字变化的 SKILL.md 草稿状态隔离在叶组件 SkillMarkdownField 内部，避免每次敲键重渲染整棵
+  // EditorShell 双栏与左栏全部技能行的 Radix DropdownMenu。
+  const contentRef = React.useRef(initialContent);
+  const [contentSeed, setContentSeed] = React.useState<SkillContentSeed>(() => ({
+    seq: 0,
+    value: initialContent,
+  }));
+  const applyExternalContent = React.useCallback((nextText: string) => {
+    if (nextText === contentRef.current) return;
+    contentRef.current = nextText;
+    setContentSeed((prev) => ({ seq: prev.seq + 1, value: nextText }));
+  }, []);
+  const [files, setFiles] = React.useState<SkillFileInfo[]>(() =>
+    initialSelected ? (cachedSkillFiles.get(initialSelected) ?? []) : [],
+  );
   const [githubUrl, setGithubUrl] = React.useState("");
   const [importing, setImporting] = React.useState(false);
   const [importingFile, setImportingFile] = React.useState(false);
@@ -70,60 +167,115 @@ export function SkillsSection({ onSettings }: SectionProps) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   // R8-2:防抖自动保存统一走共享三件套 hook(保存窗口内键击不丢,语义见 hook 文件头)。
   // 域7-1(3A):保存进行中 indicator 由 hook status 机驱动,不再手维护 saving state。
+  // 刚点了「新建」、还没落盘:第一次保存不得覆盖已有同名技能。
+  const creatingRef = React.useRef(false);
+  // 编辑器里这份内容在磁盘上的目录名。保存时 frontmatter 的 name 与它不同 = 改名。
+  const loadedNameRef = React.useRef<string | null>(initialSelected || null);
+  const selectedRef = React.useRef(selected);
+  selectedRef.current = selected;
   const autosave = useAutosaveDraft(
     async () => {
-      const name = textValue(parseSkillName(content) || selected || "new-skill");
-      await api.post("skills/detail", { name, content });
+      const currentContent = contentRef.current;
+      const name = textValue(parseSkillName(currentContent) || selected || "new-skill");
+      const creating = creatingRef.current;
+      // 改了 frontmatter 的 name = 改名(目录随之搬走),不是另建一个技能。
+      const loaded = loadedNameRef.current;
+      const previousName = !creating && loaded && loaded !== name ? loaded : undefined;
+      try {
+        await api.post("skills/detail", { name, content: currentContent, previousName, createOnly: creating || undefined });
+      } catch (error) {
+        if (error instanceof ApiError && error.errorCode === "skill_name_taken") {
+          throw new Error(t("settings:mcp.skill_name_taken", { name }));
+        }
+        throw error;
+      }
+      creatingRef.current = false;
+      // 落盘成功后再同步会话缓存:随后 load() 换新 selectedSkill 触发的回填 effect 读到的就是刚保存的内容,
+      // 不会用旧缓存冲掉编辑器;改名时旧名条目一并移除。
+      cachedSkillContent.set(name, currentContent);
+      if (previousName) cachedSkillContent.delete(previousName);
+      // selected 是发起这次保存时的选中项;保存途中用户切走了就不把选中项拽回来。
+      const stillHere = selectedRef.current === selected;
       await load();
-      setSelected(name);
+      // 保存途中用户已切到别的技能:不把选中项拽回来。
+      if (stillHere) {
+        loadedNameRef.current = name;
+        setSelected(name);
+      }
     },
     { delayMs: 900, errorLabel: t("settings:subnav.extensions.skills") },
   );
 
   const load = React.useCallback(async () => {
     const list = await api.get<SkillProfile[]>("skills");
+    cachedSkillsList = list;
     setSkills(list);
+    setSkillsLoaded(true);
     if (!selected && list[0]) setSelected(list[0].name);
-  }, [selected]);
+  }, [selected, setSelected]);
 
   React.useEffect(() => {
     void load();
   }, [load]);
 
   const selectedSkill = skills.find((skill) => skill.name === selected);
+  const hasSelectedSkill = Boolean(selectedSkill);
 
   React.useEffect(() => {
     if (!selected) return;
-    if (!selectedSkill) {
+    if (!hasSelectedSkill) {
       setFiles([]);
       return;
+    }
+    const cachedText = cachedSkillContent.get(selected);
+    if (cachedText !== undefined && !autosave.isDirty()) {
+      loadedNameRef.current = selected;
+      applyExternalContent(cachedText);
+    }
+    const cachedFiles = cachedSkillFiles.get(selected);
+    if (cachedFiles !== undefined) {
+      setFiles(cachedFiles);
     }
     api
       .get<SkillProfile>(`skills/${encodeURIComponent(selected)}`)
       .then((skill) => {
+        const nextText = skill.content ?? "";
+        cachedSkillContent.set(selected, nextText);
         // 编辑中(含保存窗口内的键击)不回填服务端内容:每次 autosave → load() 都会换新
         // selectedSkill 触发本 effect,无守卫会把在飞键击冲掉(R8-2 病根)。
         if (autosave.isDirty()) return;
-        setContent(skill.content ?? "");
+        loadedNameRef.current = selected;
+        creatingRef.current = false;
+        applyExternalContent(nextText);
       })
-      .catch(() => setContent(""));
+      .catch(() => {
+        if (!cachedSkillContent.has(selected)) applyExternalContent("");
+      });
     api
       .get<{ files: SkillFileInfo[] }>(`skills/${encodeURIComponent(selected)}/files`)
-      .then((result) => setFiles(result.files))
-      .catch(() => setFiles([]));
-  }, [selected, selectedSkill]);
+      .then((result) => {
+        cachedSkillFiles.set(selected, result.files);
+        setFiles(result.files);
+      })
+      .catch(() => {
+        if (!cachedSkillFiles.has(selected)) setFiles([]);
+      });
+  }, [hasSelectedSkill, selected]);
 
   // 删除收口到列表行(右键/悬停「⋯」):按目标行技能名删,不再依赖右侧选中项。
   const removeSkill = async (skillName: string) => {
     if (!skillName) return;
-    if (!(await confirmDialog({ title: t("settings:mcp.delete_skill_confirm"), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:mcp.delete_skill_confirm"), danger: true, action: "delete" }))) return;
     // 防复活:仅当删的是正在编辑的那条才 discard(丢脏编辑+等在飞保存,DELETE 不与迟到 POST 乱序,复审 F1)
     const removingActive = selected === skillName;
     if (removingActive) await autosave.discard();
     await api.delete(`skills/${encodeURIComponent(skillName)}`);
+    cachedSkillContent.delete(skillName);
+    cachedSkillFiles.delete(skillName);
     if (removingActive) {
       setSelected("");
-      setContent("");
+      loadedNameRef.current = null;
+      applyExternalContent("");
     }
     await load();
     await pullSettings(onSettings);
@@ -140,6 +292,7 @@ export function SkillsSection({ onSettings }: SectionProps) {
       await api.post("skills/copy", { name: skillName, targetName });
       await load();
       setSelected(targetName);
+      reveal(targetName);
       toast.success(t("settings:mcp.skill_copied", { name: targetName }));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("settings:mcp.skill_copy_failed"));
@@ -157,8 +310,13 @@ export function SkillsSection({ onSettings }: SectionProps) {
       );
       await load();
       setSelected(result.skill.name);
-      setContent(result.skill.content ?? "");
+      loadedNameRef.current = result.skill.name;
+      creatingRef.current = false;
+      const importedText = result.skill.content ?? "";
+      cachedSkillContent.set(result.skill.name, importedText);
+      applyExternalContent(importedText);
       autosave.reset();
+      reveal(result.skill.name);
       setGithubUrl("");
       setGithubOpen(false);
       toast.success(t("settings:mcp.skill_imported", { name: result.skill.name }));
@@ -190,8 +348,13 @@ export function SkillsSection({ onSettings }: SectionProps) {
       const first = data.skills?.[0];
       if (first) {
         setSelected(first.name);
-        setContent(first.content ?? "");
+        loadedNameRef.current = first.name;
+        creatingRef.current = false;
+        const importedText = first.content ?? "";
+        cachedSkillContent.set(first.name, importedText);
+        applyExternalContent(importedText);
         autosave.reset();
+        reveal(first.name);
       }
       const names = (data.imported ?? []).join("、");
       toast.success(t("settings:mcp.skill_imported", { name: names || file.name }));
@@ -207,22 +370,50 @@ export function SkillsSection({ onSettings }: SectionProps) {
     if (!file) return;
     void importFromFile(file);
   };
-  const createBlank = () => {
-    const name = "new-skill";
-    setSelected(name);
-    setContent(
-      `---\nname: ${name}\ndescription: ${t("settings:mcp.skill_desc_default")}\n---\n\n${t("settings:mcp.skill_body_default")}\n`,
-    );
-    setFiles([]);
-    autosave.markDirty();
+  const createBlank = async () => {
+    // 立即落盘（对齐其余全部设置页的 eager save 语义）：新建完立刻出现在左栏并高亮定位。
+    const existing = new Set(skills.map((skill) => skill.name));
+    const name = existing.has("new-skill") ? copySkillDirName("new-skill", existing) : "new-skill";
+    const initialContent = `---\nname: ${name}\ndescription: ${t("settings:mcp.skill_desc_default")}\n---\n\n${t("settings:mcp.skill_body_default")}\n`;
+    try {
+      await api.post("skills/detail", { name, content: initialContent, createOnly: true });
+      await load();
+      creatingRef.current = false;
+      loadedNameRef.current = name;
+      cachedSkillContent.set(name, initialContent);
+      setSelected(name);
+      applyExternalContent(initialContent);
+      setFiles([]);
+      autosave.reset();
+      reveal(name);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t("settings:mcp.import_failed"));
+    }
   };
 
   return (
     <EditorShell
       items={skills as unknown as Array<Record<string, unknown>>}
+      loading={!skillsLoaded}
       selectedId={selected}
+      flashId={flashId}
+      onFlashEnd={() => clearFlash()}
       emptyLabel={t("settings:mcp.empty_skill")}
-      onSelect={setSelected}
+      onSelect={(next) => {
+        void (async () => {
+          // 切走前把手上的改动落盘;落盘失败(如重名)就留在原地,不让编辑器和列表对不上。
+          if (autosave.isDirty()) {
+            try {
+              await autosave.saveNow();
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : t("settings:mcp.import_failed"));
+              return;
+            }
+          }
+          creatingRef.current = false;
+          setSelected(next);
+        })();
+      }}
       titleOf={(item) => textValue(item.name)}
       rowMenuOf={(item) => {
         const name = textValue(item.name);
@@ -289,18 +480,12 @@ export function SkillsSection({ onSettings }: SectionProps) {
               </Notice>
             ) : null}
 
-            <SettingsGroup fields>
-              <SettingsField label="SKILL.md" description={t("settings:mcp.skill_md_desc")}>
-                <Textarea
-                  value={content}
-                  onChange={(event) => {
-                    autosave.markDirty();
-                    setContent(event.target.value);
-                  }}
-                  className="h-96 max-h-[32rem] font-mono text-xs leading-relaxed"
-                />
-              </SettingsField>
-            </SettingsGroup>
+            <SkillMarkdownField
+              seed={contentSeed}
+              contentRef={contentRef}
+              onMarkDirty={autosave.markDirty}
+              description={t("settings:mcp.skill_md_desc")}
+            />
 
             <SettingsAdvancedSection open={advancedOpen} onOpenChange={setAdvancedOpen}>
               <div className="space-y-5 pt-2">
@@ -335,11 +520,11 @@ export function SkillsSection({ onSettings }: SectionProps) {
             />
           </SettingsStack>
         </div>
-      ) : (
+      ) : skillsLoaded ? (
         <SettingsEmpty size="md">
           {t("settings:mcp.skill_empty_detail")}
         </SettingsEmpty>
-      )}
+      ) : null}
 
       <Dialog open={githubOpen} onOpenChange={(open) => !importing && setGithubOpen(open)}>
         <DialogContent className="max-w-lg">

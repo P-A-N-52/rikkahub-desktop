@@ -1,6 +1,6 @@
 // input/slash-command-menu.tsx — 斜杠指令:推荐列表浮层 + 输入框指令染色镜像层
 //
-// 方案 tmp_doc/指令体系方案-2026-09-05.md §4.2/§4.3:
+// 交互与展示约定:
 // - 列表锚定输入卡片上方(bottom-full),视觉与现有 Popover 同 token,不新造动效语言;
 //   键盘导航由 use-slash-command 状态机负责,本组件纯展示 + 鼠标交互。
 // - 按来源分组(方案 §5.9 / D17):通用 / 引擎 / 各插件,不止一组时才出组标题;重名的插件指令写成
@@ -57,7 +57,10 @@ function CommandName({ command, query }: { command: SlashCommandDto; query: stri
         return (
           <span
             key={from}
-            className={cn(hit && "font-semibold text-[var(--command)]", !hit && from >= base && "font-normal text-muted-foreground")}
+            className={cn(
+              hit && "font-medium text-[var(--command)]",
+              !hit && from >= base && "font-normal text-muted-foreground",
+            )}
           >
             {text.slice(from, to)}
           </span>
@@ -80,7 +83,7 @@ function PluginGroupLabel({ pluginId }: { pluginId: string }) {
 function GroupLabel({ id, source }: { id: string; source: SlashCommandDto["source"] }) {
   const { t } = useTranslation("input");
   return (
-    <div id={id} className="flex items-center gap-1 px-2 pt-1.5 pb-1 text-mini font-medium text-muted-foreground">
+    <div id={id} className="ds-menu-label flex items-center gap-1.5">
       {source === "app" ? (
         t("commands.group_app")
       ) : source === "engine" ? (
@@ -109,16 +112,16 @@ export function SlashCommandMenu({ id, commands, selectedIndex, query, onHover, 
       id={id}
       role="listbox"
       aria-label={t("commands.menu_label")}
-      className="absolute bottom-full left-0 z-20 mb-2 w-full max-w-[420px] overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md animate-in fade-in-0 zoom-in-95"
+      className="ds-menu w-full overflow-hidden text-[var(--ds-text-primary)]"
     >
-      <div ref={listRef} className="max-h-[280px] overflow-y-auto p-1">
+      <div ref={listRef} className="max-h-[280px] overflow-y-auto">
         {groups.map((group, groupIndex) => (
           <div
             key={group.source}
             role="group"
             aria-labelledby={groups.length > 1 ? `${id}-group-${groupIndex}` : undefined}
-            className={cn(groupIndex > 0 && "mt-1 border-t border-border/60 pt-1")}
           >
+            {groupIndex > 0 ? <div className="ds-menu-divider" /> : null}
             {groups.length > 1 ? <GroupLabel id={`${id}-group-${groupIndex}`} source={group.source} /> : null}
             {group.commands.map((command) => {
               index += 1;
@@ -134,10 +137,9 @@ export function SlashCommandMenu({ id, commands, selectedIndex, query, onHover, 
                   role="option"
                   aria-selected={active}
                   type="button"
-                  title={description || undefined}
                   className={cn(
-                    "flex w-full items-baseline gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none",
-                    active && "bg-accent text-accent-foreground",
+                    "ds-menu-item items-baseline gap-2 outline-none",
+                    active && "bg-[var(--ds-on-surface)]",
                   )}
                   onMouseEnter={() => onHover(itemIndex)}
                   // onMouseDown 抢在 textarea blur 之前完成补全,避免焦点抖动。
@@ -147,8 +149,12 @@ export function SlashCommandMenu({ id, commands, selectedIndex, query, onHover, 
                   }}
                 >
                   <CommandName command={command} query={query} />
-                  {hint ? <span className="shrink-0 text-xs text-muted-foreground">{hint}</span> : null}
-                  {description ? <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{description}</span> : null}
+                  {hint ? <span className="shrink-0 text-xs text-[var(--ds-text-tertiary)]">{hint}</span> : null}
+                  {description ? (
+                    <span className="min-w-0 flex-1 truncate text-xs text-[var(--ds-text-secondary)]">
+                      {description}
+                    </span>
+                  ) : null}
                 </button>
               );
             })}

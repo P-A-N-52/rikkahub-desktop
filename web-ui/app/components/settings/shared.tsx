@@ -8,8 +8,10 @@
 
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, Copy, Eye, EyeOff, GripVertical, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronDown, Copy, Eye, EyeOff, GripVertical, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { Button } from "~/components/ui/button";
+import { Collapse } from "~/components/ui/collapse";
+import { IconSwap } from "~/components/ui/motion";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -19,7 +21,7 @@ import {
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { startRowDrag } from "~/components/settings/drag-reorder";
-import { cn } from "~/lib/utils";
+import { cn, scrollBehavior } from "~/lib/utils";
 
 export function textValue(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -40,6 +42,54 @@ export function moveItem<T>(items: T[], fromIndex: number, toIndex: number): T[]
 
 export function numberText(value: unknown): string {
   return typeof value === "number" || typeof value === "string" ? String(value) : "";
+}
+
+/** 数字输入:打字过程中可以是空串或半截数字(清空再输 5,不会被立刻弹回默认值),
+ *  失焦或回车时才校验;不合法(空、非数、低于 min)就回到上一个有效值。 */
+export function NumberDraftInput({
+  value,
+  onCommit,
+  min,
+  ...props
+}: Omit<React.ComponentProps<typeof Input>, "value" | "onChange" | "min"> & {
+  value: number;
+  onCommit: (value: number) => void;
+  min?: number;
+}) {
+  const [text, setText] = React.useState(String(value));
+  React.useEffect(() => setText(String(value)), [value]);
+  const commit = () => {
+    const parsed = Number(text);
+    if (text.trim() === "" || !Number.isFinite(parsed) || (min !== undefined && parsed < min)) {
+      setText(String(value));
+      return;
+    }
+    if (parsed !== value) onCommit(parsed);
+  };
+  return (
+    <Input
+      {...props}
+      inputMode="numeric"
+      min={min}
+      value={text}
+      onChange={(event) => {
+        setText(event.target.value);
+        // 合法值立刻提交(Esc 关设置时不一定有 blur);空串/半截数字只留在框里。
+        const parsed = Number(event.target.value);
+        if (event.target.value.trim() !== "" && Number.isFinite(parsed) && (min === undefined || parsed >= min) && parsed !== value) {
+          onCommit(parsed);
+        }
+      }}
+      onBlur={(event) => {
+        commit();
+        props.onBlur?.(event);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") commit();
+        props.onKeyDown?.(event);
+      }}
+    />
+  );
 }
 
 export function PasswordInput({
@@ -80,7 +130,9 @@ export function PasswordInput({
         aria-label={visible ? t("settings:common.hide_key") : t("settings:common.show_key")}
         title={visible ? t("settings:common.hide_key") : t("settings:common.show_key")}
       >
-        {visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+        <IconSwap activeKey={visible ? "hide" : "show"}>
+          {visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+        </IconSwap>
       </Button>
     </div>
   );
@@ -116,7 +168,7 @@ export function SettingsAdvancedToggle({
       title={showDot ? t("settings:common.advanced_attention") : undefined}
       className={cn(
         // ghost 胶囊 + 品牌色字:可点击的信号,但不是实底按钮,不抢眼;与分组小标题(secondary 色)区分开。
-        "inline-flex h-7 items-center gap-1 rounded-[var(--ds-radius-pill)] px-2.5 text-xs font-medium text-[var(--ds-brand-primary)] outline-none transition-colors duration-(--ds-duration-fast) ease-(--ds-ease-swift) hover:bg-[var(--ds-on-surface)] focus-visible:ring-2 focus-visible:ring-ring/50",
+        "inline-flex h-7 items-center gap-1 rounded-[var(--ds-radius-pill)] px-2.5 text-xs font-medium text-[var(--ds-brand-primary)] outline-none transition-[color,background-color,opacity] duration-(--ds-duration-fast) ease-(--ds-ease-swift) hover:bg-[var(--ds-on-surface)] active:opacity-70 active:duration-0 focus-visible:ring-2 focus-visible:ring-ring/50",
         className,
       )}
       onClick={() => onOpenChange(!open)}
@@ -126,8 +178,8 @@ export function SettingsAdvancedToggle({
       <ChevronDown
         aria-hidden
         className={cn(
-          "size-3.5 transition-transform duration-(--ds-duration-fast) ease-(--ds-ease-swift) motion-reduce:transition-none",
-          open && "rotate-180",
+          "size-3.5 transition-transform ease-(--ds-ease-soft) motion-reduce:transition-none",
+          open ? "rotate-180 duration-(--ds-duration-base)" : "duration-(--ds-duration-fast)",
         )}
       />
     </button>
@@ -149,17 +201,12 @@ export function SettingsAdvancedRegion({
   children: React.ReactNode;
   className?: string;
 }) {
-  if (!open) return null;
   return (
-    <div
-      id={id}
-      className={cn(
-        "animate-in fade-in-0 duration-(--ds-duration-fast) ease-(--ds-ease-swift) motion-reduce:animate-none",
-        className,
-      )}
-    >
-      {children}
-    </div>
+    <Collapse open={open}>
+      <div id={id} className={className}>
+        {children}
+      </div>
+    </Collapse>
   );
 }
 
@@ -183,7 +230,7 @@ export function InlineEditText({
   placeholder?: string;
   ariaLabel: string;
   allowEmpty?: boolean;
-  /** 文字的字号/字重(详情标题 text-base font-semibold,行内值 text-sm)。 */
+  /** 文字的字号/字重(详情标题 text-base font-medium,行内值 text-sm)。 */
   className?: string;
   /** 输入框宽度(默认 w-60)。 */
   inputClassName?: string;
@@ -211,6 +258,7 @@ export function InlineEditText({
     return (
       <Input
         autoFocus
+        data-local-escape
         value={text}
         aria-label={ariaLabel}
         placeholder={placeholder}
@@ -440,7 +488,7 @@ function HeaderNameSuggestions({ input, onPick }: { input: string; onPick: (name
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button type="button" size="icon-xs" variant="ghost" aria-label="header suggestions" title="header suggestions">
+        <Button type="button" size="icon-xs" variant="ghost" aria-label="header suggestions">
           <ChevronDown className="size-4" />
         </Button>
       </DropdownMenuTrigger>
@@ -564,7 +612,7 @@ export function SettingsGroup({
         <div data-settings-item="" className="flex min-h-7 items-start justify-between gap-4">
           <div className="min-w-0">
             {title != null ? (
-              <h2 data-settings-label="" className="text-xs font-semibold leading-7 text-[var(--ds-text-secondary)]">{title}</h2>
+              <h2 data-settings-label="" className="text-xs font-medium leading-7 text-[var(--ds-text-secondary)]">{title}</h2>
             ) : null}
             {description != null ? (
               <p className="text-xs text-[var(--ds-text-tertiary)]">{description}</p>
@@ -608,11 +656,11 @@ export function SettingsRow({
   return (
     <div data-settings-item="" className={cn("py-3", className)}>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <div className="min-w-[min(12rem,100%)] flex-1">
+        <div className="min-w-[min(12rem,100%)] max-w-full flex-1">
           <Label
             data-settings-label=""
             htmlFor={htmlFor}
-            className="block text-sm font-medium text-[var(--ds-text-primary)]"
+            className="block min-w-0 text-sm font-medium text-[var(--ds-text-primary)] [overflow-wrap:anywhere]"
           >
             {label}
           </Label>
@@ -719,13 +767,27 @@ export function SettingsField({
 export function SettingsSplit({
   list,
   children,
+  detailKey,
   scroll = false,
 }: {
   list: React.ReactNode;
   children: React.ReactNode;
+  /** 选中项 id:换详情时重挂载右栏,回到顶部并自然重播一次内容淡入。 */
+  detailKey: React.Key;
   /** 见上方注释:仅当本组件独占页面主区时开启。 */
   scroll?: boolean;
 }) {
+  // 首次挂载与异步首屏注水("empty" → 首条记录)由外层设置面板统一承载进场,右栏不叠加第二层淡入;
+  // 仅当用户在已挂载的列表内主动切换不同真实条目时,右栏才独立播一次轻淡入。
+  const prevDetailKeyRef = React.useRef<React.Key>(detailKey);
+  const animateDetailSwitchRef = React.useRef(false);
+  if (prevDetailKeyRef.current !== detailKey) {
+    if (prevDetailKeyRef.current !== "empty" && detailKey !== "empty") {
+      animateDetailSwitchRef.current = true;
+    }
+    prevDetailKeyRef.current = detailKey;
+  }
+
   return (
     <div className={cn("@container", scroll && "min-h-0 h-full")}>
       <div
@@ -744,8 +806,10 @@ export function SettingsSplit({
           {list}
         </div>
         <div
+          key={detailKey}
           className={cn(
             "min-w-0 @2xl:pl-6",
+            animateDetailSwitchRef.current && "rk-content-enter",
             scroll &&
               "@2xl:min-h-0 @2xl:overflow-y-auto @2xl:overscroll-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
           )}
@@ -808,13 +872,13 @@ export function SettingsDetailHeader({
                   value={typeof title === "string" ? title : ""}
                   placeholder={titlePlaceholder}
                   ariaLabel={titleLabel ?? titlePlaceholder ?? ""}
-                  className="text-base font-semibold"
+                  className="text-base font-medium"
                   inputClassName="w-72 text-base"
                   onCommit={onTitleCommit}
                 />
               </h2>
             ) : (
-              <h2 className="truncate text-base font-semibold text-[var(--ds-text-primary)]">{title}</h2>
+              <h2 className="truncate text-base font-medium text-[var(--ds-text-primary)]">{title}</h2>
             )}
             {titleAddon}
           </div>
@@ -878,10 +942,43 @@ export function deleteRowAction(onDelete: () => void | Promise<void>): SettingsR
  * 排序:拖拽把手(GripVertical)经 startRowDrag(drag-reorder.ts)驱动,移动中兄弟行
  * 平滑挤开(预览重排 + transition),松手才提交 onMove——见该文件的交互说明。
  */
+/** 页内子视图左上角统一「← 返回」键（插件页、添加供应商目录页共用）。 */
+export function SettingsSubViewBackButton({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className="-ml-2.5 text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
+      onClick={onClick}
+    >
+      <ArrowLeft className="size-4" />
+      {label}
+    </Button>
+  );
+}
+
+/**
+ * 列表新增/复制后的统一视觉反馈 hook：记录最近新建/复制的条目 id，配合 SettingsListRow
+ * 的 flash/onFlashEnd 自动把目标行滚入视野并播一次 data-settings-flash 底色闪动。
+ */
+export function useListReveal() {
+  const [flashId, setFlashId] = React.useState<string | null>(null);
+  const reveal = React.useCallback((id: string) => {
+    setFlashId(id);
+  }, []);
+  const clear = React.useCallback((id?: string) => {
+    setFlashId((prev) => (!id || prev === id ? null : prev));
+  }, []);
+  return { flashId, reveal, clearFlash: clear };
+}
+
 export function SettingsListRow({
   id,
   index,
   active,
+  flash,
+  onFlashEnd,
   children,
   onSelect,
   onMove,
@@ -892,6 +989,9 @@ export function SettingsListRow({
   id: string;
   index: number;
   active?: boolean;
+  /** 为 true 时自动滚入视野并播一次 data-settings-flash 高亮闪动。 */
+  flash?: boolean;
+  onFlashEnd?: () => void;
   children: React.ReactNode;
   onSelect?: () => void;
   onMove?: (from: number, to: number) => void;
@@ -904,10 +1004,17 @@ export function SettingsListRow({
 }) {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = React.useState(false);
+  const rowRef = React.useRef<HTMLDivElement>(null);
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const canMove = typeof onMove === "function";
   const menuItems = actions?.filter((action) => action != null) ?? [];
   const showTrigger = menuItems.length > 0;
+
+  React.useEffect(() => {
+    if (!flash) return;
+    rowRef.current?.scrollIntoView({ block: "nearest", behavior: scrollBehavior() });
+  }, [flash]);
+
   const runAction = (action: SettingsRowAction) => {
     // 菜单先关,动作(可能自带确认对话框)再执行,避免菜单与对话框焦点叠压。
     setMenuOpen(false);
@@ -930,6 +1037,11 @@ export function SettingsListRow({
       }}
     >
       <div
+        ref={rowRef}
+        data-settings-flash={flash ? "" : undefined}
+        onAnimationEnd={(event) => {
+          if (flash && event.target === event.currentTarget) onFlashEnd?.();
+        }}
         onContextMenu={(event) => {
           if (!showTrigger) return;
           event.preventDefault();
@@ -939,10 +1051,14 @@ export function SettingsListRow({
         // data-menu:菜单打开态挂在这个共同祖先上,徽标与「⋯」都按它显隐——它俩不是兄弟
         // (各包了 span),跨元素 peer 选择器够不着,菜单开着徽标不会隐、会重叠。
         data-menu={menuOpen ? "open" : undefined}
-        className={[
-          "group/settings-row flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm transition",
-          active ? "bg-[var(--ds-on-surface-active)]" : "hover:bg-[var(--ds-on-surface)]",
-        ].join(" ")}
+        className={cn(
+          "group/settings-row flex w-full items-center gap-2 rounded-[var(--ds-radius-md)] px-2.5 py-2 text-left text-sm transition-colors",
+          active
+            ? "bg-[var(--ds-on-surface-active)]"
+            : onSelect
+              ? "hover:bg-[var(--ds-on-surface)]"
+              : "",
+        )}
         data-sort-id={id}
       >
         {canMove ? (
@@ -957,9 +1073,13 @@ export function SettingsListRow({
             <GripVertical className="size-4" />
           </span>
         ) : null}
-        <button type="button" className="min-w-0 flex-1" onClick={onSelect}>
-          {children}
-        </button>
+        {onSelect ? (
+          <button type="button" className="min-w-0 flex-1 text-left" onClick={onSelect}>
+            {children}
+          </button>
+        ) : (
+          <div className="min-w-0 flex-1">{children}</div>
+        )}
         {trailing != null ? <div className="flex shrink-0 items-center gap-3">{trailing}</div> : null}
 
         {/* 行尾槽:常驻徽标与「⋯」触发钮同位(grid 叠放),悬停/聚焦/菜单打开时互换。

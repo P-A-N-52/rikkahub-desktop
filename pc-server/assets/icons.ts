@@ -1,104 +1,47 @@
-// assets/icons.ts — AI 品牌图标服务（随包资源 + 未知品牌的首字母 SVG）
-// 纪律：纯搬迁自 server.ts（阶段 5.3b），行为不变。
+// assets/icons.ts — AI 品牌图标服务(随包品牌矢量图标 + 包豪斯全出血角色兜底 SVG)
 
 import { resolveResourceFile } from "../foundation/paths";
 import { mime } from "../api/request";
+import { type AIIconRole, iconForName } from "./icon-rules";
 
-function fallbackSvg(name: string) {
-  const first = (name.trim()[0] ?? "A")
-    .toUpperCase()
-    .replace("&", "&amp;")
-    .replace("<", "&lt;")
-    .replace(">", "&gt;")
-    .replace("\"", "&quot;")
-    .replace("'", "&apos;");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="#E9EAEE"/><text x="32" y="38" font-family="system-ui, sans-serif" font-size="24" font-weight="600" text-anchor="middle" fill="#4E5969">${first}</text></svg>`;
+export { type AIIconRole, iconForName } from "./icon-rules";
+
+export function fallbackRoleSvg(role: AIIconRole = "model"): string {
+  const paper1 = "#F3F0E8";
+  const paper2 = "#E7E2D6";
+  const ink = "#1C1F1D";
+  const accent = "#295941";
+  const rim = "rgba(27,35,31,0.11)";
+
+  if (role === "provider") {
+    // 几何云 A: 双色暖纸底 + 右上信号太阳圆 + 底部全出血深墨双拱几何云
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 48 48" fill="none"><defs><clipPath id="rk-prv-c"><circle cx="24" cy="24" r="24"/></clipPath></defs><g clip-path="url(#rk-prv-c)"><rect width="24" height="48" fill="${paper1}"/><rect x="24" width="24" height="48" fill="${paper2}"/><circle cx="34.5" cy="14.8" r="5.4" fill="${accent}"/><circle cx="18.2" cy="34" r="13.8" fill="${ink}"/><circle cx="32.5" cy="36.8" r="11.2" fill="${ink}"/><rect x="0" y="34" width="48" height="15" fill="${ink}"/></g><circle cx="24" cy="24" r="23.625" stroke="${rim}" stroke-width="0.75"/></svg>`;
+  }
+
+  if (role === "search") {
+    // 星轨 C · 一笔掠影: 统一暖纸底 + 左下全出血深墨星球 + 横掠球面的单道锥度星轨
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 48 48" fill="none"><defs><clipPath id="rk-sch-c"><circle cx="24" cy="24" r="24"/></clipPath><mask id="rk-sch-m"><rect width="48" height="48" fill="white"/><path d="M-2 36.2 Q23.5 31.2 49 14.5 Q25.5 36.2 -2 40.5 Z" fill="black" stroke="black" stroke-width="3.2"/></mask></defs><g clip-path="url(#rk-sch-c)"><rect width="48" height="48" fill="${paper1}"/><circle cx="21" cy="33.5" r="16.5" fill="${ink}" mask="url(#rk-sch-m)"/><path d="M-2 36.5 Q23.5 31.5 49 14.8 L49 18.2 Q25 35.8 -2 40.2 Z" fill="${accent}"/></g><circle cx="24" cy="24" r="23.625" stroke="${rim}" stroke-width="0.75"/></svg>`;
+  }
+
+  // 模型默认: 棱镜 C · 一线流光 (统一暖纸底 + 左侧微透入射窄束 + 底部全出血深墨棱镜 + 右侧平行折射束)
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 48 48" fill="none"><defs><clipPath id="rk-mdl-c"><circle cx="24" cy="24" r="24"/></clipPath></defs><g clip-path="url(#rk-mdl-c)"><rect width="48" height="48" fill="${paper1}"/><path d="M-1 31.5 L15.5 26.5 L15.5 29.3 L-1 34.3 Z" fill="${ink}" fill-opacity="0.38"/><path d="M29.2 23.2 L49 16.2 L49 22.8 L32.2 29.2 Z" fill="${accent}"/><path d="M6 49 L23.5 14.5 L41 49 Z" fill="${ink}"/></g><circle cx="24" cy="24" r="23.625" stroke="${rim}" stroke-width="0.75"/></svg>`;
 }
 
-export const iconRules: ReadonlyArray<readonly [RegExp, string]> = [
-  [/rikka|auto/i, "rikkahub.svg"],
-  [/(gpt|openai|o\d)/i, "openai.svg"],
-  [/(gemini|nano-banana)/i, "gemini-color.svg"],
-  [/google/i, "google-color.svg"],
-  [/claude/i, "claude-color.svg"],
-  [/anthropic/i, "anthropic.svg"],
-  [/deepseek/i, "deepseek-color.svg"],
-  // muse-spark/glimmer(Meta 系,对齐 APP PATTERN_META)落 meta 标。
-  [/meta\b|(?<!o)llama|muse/i, "meta-color.svg"],
-  [/grok/i, "grok.svg"],
-  [/qwen|qwq|qvq/i, "qwen-color.svg"],
-  // 豆包:label 是中文"豆包",APP 模式为 doubao|豆包|火山;火山由下方 bytedance 规则兜住,
-  // 这里补 doubao|豆包 让搜索服务的中文标签命中豆包专属图标(而非落 bytedance)。
-  [/doubao|豆包/i, "doubao-color.svg"],
-  [/openrouter/i, "openrouter.svg"],
-  [/zhipu|智谱|glm/i, "zhipu-color.svg"],
-  [/mistral/i, "mistral-color.svg"],
-  // 腾讯混元:新旗舰官方 modelId 为裸小写 hy3/hy4(-preview),不含 hunyuan 字串,补词边界
-  // 判定接住(防误伤别家带 hy 的名字);APP 端对 hy3/hy4 无专属图标落 fallback,PC 用混元标更贴。
-  [/hunyuan|tencent|腾讯混元|\bhy[3-9]\b/i, "hunyuan-color.svg"],
-  [/gemma/i, "gemma-color.svg"],
-  [/perplexity/i, "perplexity-color.svg"],
-  [/aliyun|阿里云|百炼/i, "alibabacloud-color.svg"],
-  [/bytedance|火山/i, "bytedance-color.svg"],
-  [/silicon|硅基/i, "siliconflow.svg"],
-  [/aihubmix/i, "aihubmix-color.svg"],
-  [/ollama/i, "ollama.svg"],
-  // GitHub Copilot 订阅预置显示名已精简为「Copilot」——不含 github 字串,须显式命中。
-  [/github|copilot/i, "github.svg"],
-  [/cloudflare/i, "cloudflare-color.svg"],
-  [/minimax/i, "minimax-color.svg"],
-  [/xai/i, "xai.svg"],
-  [/juhenext/i, "juhenext.png"],
-  // 裸 K 系列(词边界):Moonshot K3 起的短格式模型 id(如 "k3"/"k3.5",聚合商列表常见)
-  // 不带 kimi 前缀,旧规则漏匹配落灰底字母兜底。\b 保证不误伤 grok-3/deepseek3 等
-  // (k 前是字母无词边界)。k2 故意不收:裸 "k2" 与 LLM360 K2 撞名,且 Kimi k2 系列
-  // 官方 id 均带 kimi 前缀。
-  [/kimi|\bk[3-9](?:\.\d+)?\b/i, "kimi-color.svg"],
-  [/moonshot|月之暗面/i, "moonshot.svg"],
-  [/302/i, "302ai.svg"],
-  [/step|阶跃/i, "stepfun-color.svg"],
-  [/intern|书生/i, "internlm-color.svg"],
-  [/cohere|command-.+/i, "cohere-color.svg"],
-  [/tavern/i, "tavern.png"],
-  [/cerebras/i, "cerebras-color.svg"],
-  [/nvidia/i, "nvidia-color.svg"],
-  [/ppio|派欧/i, "ppio-color.svg"],
-  [/vercel/i, "vercel.svg"],
-  [/groq/i, "groq.svg"],
-  [/tokenpony|小马算力/i, "tokenpony.svg"],
-  [/ling|ring|百灵/i, "ling.png"],
-  [/mimo|xiaomi|小米/i, "xiaomimimo.svg"],
-  [/longcat/i, "longcat-color.svg"],
-  [/linkup/i, "linkup.png"],
-  [/bing/i, "bing.png"],
-  [/tavily/i, "tavily.png"],
-  [/exa/i, "exa.png"],
-  [/brave/i, "brave.svg"],
-  [/metaso|秘塔/i, "metaso.svg"],
-  [/firecrawl/i, "firecrawl.svg"],
-  [/jina/i, "jina.svg"],
-  [/tinyfish/i, "tinyfish.svg"],
-  // serper 不在 lobehub 图标库(APP 同样落灰底字母),用官方品牌标(serper.dev 的 S-in-ring)。
-  [/serper/i, "serper.png"],
-  [/searxng/i, "searxng.svg"],
-  [/naapi|钠/i, "naapi.jpg"],
-];
-
-export function iconForName(name: string) {
-  return iconRules.find(([pattern]) => pattern.test(name))?.[1] ?? null;
+export function resolveBundledIconPath(iconFile: string, required = false): string | null {
+  return resolveResourceFile("icons", iconFile, required);
 }
 
-export async function serveAIIcon(name: string) {
+export async function serveAIIcon(name: string, role: AIIconRole = "model") {
   const iconName = iconForName(name);
   if (iconName) {
-    const target = resolveResourceFile("icons", iconName, true);
+    const target = resolveBundledIconPath(iconName, true);
     if (target) {
       return new Response(Bun.file(target), {
         headers: { "Content-Type": mime(target), "Cache-Control": "public, max-age=86400" },
       });
     }
   }
-  return new Response(fallbackSvg(name), {
+  return new Response(fallbackRoleSvg(role), {
     headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=3600" },
   });
 }

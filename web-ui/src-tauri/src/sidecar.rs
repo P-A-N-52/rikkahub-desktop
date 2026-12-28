@@ -21,9 +21,32 @@ pub(crate) struct SidecarState {
     exit_status: Mutex<Option<ExitStatus>>,
     shutdown: OnceLock<Result<(), String>>,
     port: AtomicU16,
+    ui_origin: Mutex<Option<String>>,
     stopping: AtomicBool,
     exit_ready: AtomicBool,
     error_shown: AtomicBool,
+}
+
+pub(crate) fn set_ui_origin(app: &AppHandle, origin: String) {
+    if let Some(state) = app.try_state::<SidecarState>() {
+        *state.ui_origin.lock().unwrap() = Some(origin.trim_end_matches('/').to_string());
+    }
+}
+
+pub(crate) fn ui_origin(app: &AppHandle) -> Option<String> {
+    let state = app.try_state::<SidecarState>()?;
+    if let Some(origin) = state.ui_origin.lock().unwrap().clone() {
+        return Some(origin);
+    }
+    let port = state.port.load(Ordering::Acquire);
+    (port != 0).then(|| format!("http://localhost:{port}"))
+}
+
+pub(crate) fn stop_for_restart(app: &AppHandle) -> Result<(), String> {
+    if let Some(state) = app.try_state::<SidecarState>() {
+        state.stopping.store(true, Ordering::Release);
+    }
+    stop(app)
 }
 
 fn show_failure(app: &AppHandle, message: &str) {
@@ -101,6 +124,10 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
             .env("RIKKAHUB_FONT_HELPER", &executable)
             .env("PATH", crate::environment::command_path()?);
     }
+    #[cfg(target_os = "linux")]
+    {
+        command.env("RIKKAHUB_PARENT_PID", std::process::id().to_string());
+    }
     if !cfg!(debug_assertions) {
         let resources = app
             .path()
@@ -128,6 +155,9 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
     let mut reported_port = false;
     let mut markers = startup::UiStartupMarkers::default();
     let stdout_reader = read_lines(stdout, move |line| {
+        if crate::notifications::handle_sidecar_line(&output_app, line) {
+            return;
+        }
         // The temporary relay URL carries a transfer ticket, not a log message.
         if !line.starts_with("RIKKAHUB_UI_ENTRY:") {
             eprintln!("[sidecar] {line}");
@@ -140,6 +170,7 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
                         .state::<SidecarState>()
                         .port
                         .store(ready.port, Ordering::Release);
+                    set_ui_origin(&output_app, ready.origin.as_str().to_string());
                     startup::log(&format!("Sidecar ready at {}", ready.origin));
                 }
                 let _ = output_tx.send(ready);
@@ -369,6 +400,7 @@ fn stop_owned_child(app: &AppHandle) -> Result<(), String> {
 pub(crate) fn on_run_event(app: &AppHandle, event: RunEvent) {
     match event {
         RunEvent::ExitRequested { api, code, .. } => {
+            crate::notifications::destroy_notification_window(app);
             let state = app.state::<SidecarState>();
             if state.exit_ready.load(Ordering::Acquire) {
                 return;
@@ -412,6 +444,7 @@ pub(crate) fn on_run_event(app: &AppHandle, event: RunEvent) {
             }
         }
         RunEvent::Exit => {
+            crate::notifications::destroy_notification_window(app);
             // Runtime exits without ExitRequested (for example an OS termination)
             // still get bounded cleanup. Our Child is not owned by a plugin that
             // kills it before this callback runs.

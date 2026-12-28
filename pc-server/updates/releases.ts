@@ -16,6 +16,7 @@ export interface UpdateTarget {
   platform: "win" | "mac" | "linux";
   architecture: string;
   containerized: boolean;
+  packageManaged?: boolean;
 }
 
 export function normalizeReleaseVersion(value: string): string {
@@ -38,7 +39,7 @@ export function macInstallerName(version: string, architecture: string): string 
 }
 
 export function pickReleaseAsset(release: GithubRelease, target: UpdateTarget) {
-  if (target.containerized) return undefined;
+  if (target.containerized || target.packageManaged) return undefined;
   const assets = release.assets ?? [];
   if (target.platform === "mac") {
     const name = macInstallerName(release.tag_name ?? "", target.architecture);
@@ -137,7 +138,7 @@ export async function discoverRelease(repo: string, target: UpdateTarget, curren
   try { return metadataFromRelease(await fetchGithubLatestRelease(repo, request), repo, target); } catch (cause) {
     if (!redirect) throw new Error("检查更新失败：无法获取 GitHub 发布信息，请检查网络连接", { cause });
   }
-  const fileName = target.containerized || target.platform === "mac" ? ""
+  const fileName = target.containerized || target.packageManaged || target.platform === "mac" ? ""
     : target.platform === "linux" ? `Rikkahub_${redirect.tag}_linux_x64.tar.gz` : `Rikkahub_${redirect.tag}_x64-setup.exe`;
   return {
     latest: redirect.tag, title: `v${redirect.tag}`, notes: "", htmlUrl: redirect.htmlUrl,

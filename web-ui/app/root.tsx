@@ -10,12 +10,14 @@ import * as React from "react";
 import i18n from "~/i18n";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MotionConfig } from "motion/react";
 import type { Route } from "./+types/root";
 import { useSettingsStore, useSettingsSubscription, useMemorySubscription, useAppErrorsSubscription, useMcpHealthSubscription } from "~/stores";
 import { useHotkeys } from "~/hooks/use-hotkeys";
 import "./app.css";
 import "./i18n";
 import { Toaster } from "./components/ui/sonner";
+import { startGitHubStarPromptSync } from "./components/github-star-prompt";
 import { ThemeProvider } from "./components/theme-provider";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { UpdateDialog, type UpdateInfo } from "./components/update-dialog";
@@ -36,10 +38,12 @@ import { toast } from "sonner";
 import { GlobalConfirmDialog } from "./components/global-confirm-dialog";
 import { SettingsDialog } from "./components/settings/settings-dialog";
 import { TitleBarOverlay } from "./components/titlebar-overlay";
+import { LinuxWindowResizeHandles } from "./components/window-controls";
 import { useAppErrorsStore } from "./stores/app-errors-store";
 import { startUsageActivityBeacon } from "./services/usage-activity";
-import { useApprovalNotifications } from "./lib/approval-notification";
+import { TaskCompletionNotificationHost } from "./components/task-completion-notification";
 import { followPluginReinstalls } from "./lib/plugins-api";
+import { persistDisplayPatchSilent } from "./lib/settings-patch";
 import api from "~/services/api";
 import {
   LEGACY_RELAY_KEYS,
@@ -47,6 +51,7 @@ import {
   RELAY_QUERY_KEY,
   RELAY_SCRIPT_ID,
 } from "@server/foundation/origin-relay";
+import { resolveChatColumnCssMaxWidth } from "@server/foundation/chat-layout";
 
 const queryClient = new QueryClient();
 
@@ -101,7 +106,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <script
           dangerouslySetInnerHTML={{
             __html:
-              'try{var p=JSON.parse(localStorage.getItem("rikkahub.prepaint.v1"));if(p){var d=document.documentElement;if(typeof p.scale==="number"&&isFinite(p.scale)&&p.scale>0)d.style.setProperty("--rikkahub-ui-scale",String(p.scale));if(p.uiFont&&p.uiFont!=="inherit")d.style.setProperty("--rikkahub-ui-font",p.uiFont);if(p.chatFont&&p.chatFont!=="inherit")d.style.setProperty("--rikkahub-chat-font",p.chatFont)}}catch(e){}',
+              'try{var p=JSON.parse(localStorage.getItem("rikkahub.prepaint.v1"));if(p){var d=document.documentElement;if(typeof p.scale==="number"&&isFinite(p.scale)&&p.scale>0)d.style.setProperty("--rikkahub-ui-scale",String(p.scale));if(p.uiFont&&p.uiFont!=="inherit")d.style.setProperty("--rikkahub-ui-font",p.uiFont);if(p.chatFont&&p.chatFont!=="inherit")d.style.setProperty("--rikkahub-chat-font",p.chatFont);if(typeof p.chatMaxWidth==="string"&&p.chatMaxWidth)d.style.setProperty("--rk-chat-max-width",p.chatMaxWidth)}}catch(e){}',
           }}
         />
         {/* 【预绘制·读侧】明暗模式:重放 ThemeProvider applyMode(写侧,搜同键名)上次
@@ -128,15 +133,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <style
           dangerouslySetInnerHTML={{
             __html: [
-              "#rikkahub-splash{position:fixed;inset:0;z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:44px;background:oklch(.992 .002 240);color:oklch(.18 .005 240)}",
-              ".dark #rikkahub-splash{background:oklch(.12 .006 240);color:oklch(.93 .006 240)}",
+              "#rikkahub-splash{position:fixed;inset:0;z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:44px;background:#f0ece3;color:#181b19}",
+              ".dark #rikkahub-splash{background:#141615;color:#ebedea}",
               "#rikkahub-splash .sp-brand{display:flex;align-items:center;gap:16px;transform:translateY(-6%)}",
-              "#rikkahub-splash .sp-brand svg{width:38px;height:54px}",
+              "#rikkahub-splash .sp-brand svg{width:44px;height:48px}",
               '#rikkahub-splash .sp-brand span{font:650 48px/1 system-ui,"Segoe UI",-apple-system,sans-serif;letter-spacing:-.02em}',
               "#rikkahub-splash .sp-dots{display:flex;gap:7px}",
-              "#rikkahub-splash .sp-dots i{width:9px;height:9px;border-radius:9999px;background:oklch(.55 .01 240);animation:rikkahub-splash-bounce 1s infinite}",
-              ".dark #rikkahub-splash .sp-dots i{background:oklch(.65 .01 240)}",
-              "@keyframes rikkahub-splash-bounce{0%,100%{transform:translateY(-30%);animation-timing-function:cubic-bezier(.8,0,1,1)}50%{transform:none;animation-timing-function:cubic-bezier(0,0,.2,1)}}",
+              "#rikkahub-splash .sp-dots i{width:7px;height:7px;border-radius:9999px;background:rgba(24,27,25,.42);animation:rikkahub-splash-pulse 1.6s ease-in-out infinite backwards}",
+              ".dark #rikkahub-splash .sp-dots i{background:rgba(235,237,234,.46)}",
+              "@keyframes rikkahub-splash-pulse{0%,100%{opacity:.3}40%{opacity:1}}",
+              "@media (prefers-reduced-motion:reduce){#rikkahub-splash .sp-dots i{animation-duration:2.4s}}",
             ].join("\n"),
           }}
         />
@@ -156,13 +162,17 @@ export function Layout({ children }: { children: React.ReactNode }) {
 // only when a newer version exists. Errors and "already latest" are swallowed completely.
 function SilentUpdateChecker() {
   const [update, setUpdate] = React.useState<UpdateInfo | null>(null);
+  const [open, setOpen] = React.useState(false);
 
   React.useEffect(() => {
     let cancelled = false;
     api
       .get<UpdateInfo>("update/check")
       .then((info) => {
-        if (!cancelled && info.isNewer && !info.isSkipped) setUpdate(info);
+        if (!cancelled && info.isNewer && !info.isSkipped) {
+          setUpdate(info);
+          setOpen(true);
+        }
       })
       .catch(() => {
         /* network error — silently ignore */
@@ -172,8 +182,9 @@ function SilentUpdateChecker() {
     };
   }, []);
 
+  // 保持组件挂载,让 Dialog 完整播完 180ms 退场动效,不直接 return null 截断关闭过渡。
   if (!update) return null;
-  return <UpdateDialog info={update} open={true} onClose={() => setUpdate(null)} />;
+  return <UpdateDialog info={update} open={open} onClose={() => setOpen(false)} />;
 }
 
 // 专题8:语言上报——乐观写 store(settings 镜像随之落盘)+ POST 后端;等值跳过,
@@ -182,10 +193,7 @@ function persistLanguage(lng: string): void {
   const store = useSettingsStore.getState();
   const current = store.settings;
   if (!current || current.displaySetting?.language === lng) return;
-  store.setSettings({ ...current, displaySetting: { ...current.displaySetting, language: lng } });
-  void api.post<{ status: string }>("settings/display", { language: lng }).catch(() => {
-    /* 离线/后端重启窗口:放弃本次落盘,下次切换或迁移重试 */
-  });
+  void persistDisplayPatchSilent({ language: lng });
 }
 
 function AppContent() {
@@ -193,6 +201,47 @@ function AppContent() {
   // 只统计用户实际在用的时间段。详见 services/usage-activity.ts。
   React.useEffect(() => {
     startUsageActivityBeacon();
+  }, []);
+  // 指针/键盘焦点模态跟踪:鼠标点按时给 <html> 挂 data-pointer-focus 隐去残留焦点环，
+  // 用户按下 Tab（或在非文本输入控件上按方向键）进入键盘导航时恢复标准 :focus-visible 焦点轮廓。
+  // 严格跳过重复写属性、IME 组合选词以及 <input>/<textarea>/[contenteditable] 内的光标移动方向键，
+  // 避免打字移光标时反复修改 <html> 根属性引发整树样式失效。
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const root = document.documentElement;
+    const onPointerDown = () => {
+      if (root.dataset.pointerFocus !== "true") {
+        root.dataset.pointerFocus = "true";
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || root.dataset.pointerFocus === undefined) return;
+      if (event.key === "Tab") {
+        delete root.dataset.pointerFocus;
+        return;
+      }
+      if (
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "ArrowLeft" ||
+        event.key === "ArrowRight"
+      ) {
+        const target = event.target;
+        if (
+          target instanceof Element &&
+          target.matches('input, textarea, [contenteditable="true"]')
+        ) {
+          return;
+        }
+        delete root.dataset.pointerFocus;
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, { capture: true });
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+    };
   }, []);
   // KaTeX 字体预热:字体本来在首条数学公式渲染时才按需加载,加载完成又触发
   // 全列表重排,恰好压在打开会话的关键路径上(探针实测:点击后 ~570ms 才开始
@@ -219,12 +268,11 @@ function AppContent() {
     return () => window.clearTimeout(t);
   }, []);
   useSettingsSubscription();
+  React.useEffect(() => startGitHubStarPromptSync(), []);
   useMemorySubscription();
   useAppErrorsSubscription();
   useMcpHealthSubscription();
   React.useEffect(() => followPluginReinstalls(), []);
-  // 域4-1(交互审查 2A):审批等待的桌面通知(窗口不可见时),琥珀点外显在侧栏/标签条。
-  useApprovalNotifications();
   useHotkeys();
   const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
   // 专题8:界面语言权威在后端 displaySetting.language(localStorage 按 origin 隔离,
@@ -293,6 +341,15 @@ function AppContent() {
       // 显式清掉,确保从"已缩放"回到"默认"时根字号恢复 16px。
       document.documentElement.style.removeProperty("--rikkahub-ui-scale");
     }
+    const isWideLayout = displaySetting?.wideLayout === true;
+    const chatMaxWidth = isWideLayout
+      ? resolveChatColumnCssMaxWidth(true, displaySetting?.wideLayoutMargin)
+      : null;
+    if (chatMaxWidth) {
+      document.documentElement.style.setProperty("--rk-chat-max-width", chatMaxWidth);
+    } else {
+      document.documentElement.style.removeProperty("--rk-chat-max-width");
+    }
     // 【预绘制·写侧】把本效果器算出的最终 CSS 值持久化,供 Layout <head> 内联脚本
     // (搜 "rikkahub.prepaint.v1" 读侧)在下次启动首帧前原样重放。settings 尚未就绪
     // (无镜像的首次运行)时跳过,避免用默认值覆盖上次的真实值。失败静默(尽力而为)。
@@ -304,6 +361,7 @@ function AppContent() {
             scale: Number.isFinite(uiScale) && uiScale > 0 && uiScale !== 1 ? uiScale : null,
             uiFont,
             chatFont,
+            chatMaxWidth,
           }),
         );
       } catch {
@@ -318,6 +376,8 @@ function AppContent() {
     displaySetting?.uiFontFamilyCjkCss,
     displaySetting?.chatFontFamilyCjkCss,
     displaySetting?.uiFontSize,
+    displaySetting?.wideLayout,
+    displaySetting?.wideLayoutMargin,
   ]);
 
   // Tauri's WebView2 swallows `window.open` and ignores `<a target="_blank">` by default —
@@ -375,13 +435,12 @@ function AppContent() {
 
   return (
     <ThemeProvider defaultTheme="light">
-      {/* G7 全局 Tooltip 配置:500ms 出场延迟,300ms 内连续悬停免延迟(浏览器原生手感)。
-          sidebar 子树内嵌的 Provider(0ms)就近覆盖,不受影响。 */}
+      {/* motion 驱动的动画(播放条、图片入场)跟随系统"减少动态效果";CSS 动画由 app.css 统一处理。 */}
+      <MotionConfig reducedMotion="user">
+      {/* G7 全局 Tooltip 配置:500ms 出场延迟,300ms 内连续悬停免延迟(浏览器原生手感)。 */}
       <TooltipProvider delayDuration={500} skipDelayDuration={300}>
-      {/* 路由切换即时呈现,不做过渡动画(专题1 B 族终案):AnimatePresence mode="wait" 的
-          串行动画(旧页淡出→新页淡入)必然穿越空白帧,在整页切换场景被感知为闪动;
-          成熟桌面应用的主区域切换均为即时切换 —— React 单次提交内旧页换新页,
-          不存在中间帧,是唯一确定性零闪的形态。 */}
+      {/* 路由不在外层串行等待旧页退场:一次提交里旧页换新页,新内容的局部边界
+          自己播 .rk-content-enter,避免 AnimatePresence mode="wait" 的空白帧。 */}
       <Outlet />
       {/* 设置模态挂在 Outlet 之后、全局确认框之前:同为 z-50 的 portal 按挂载先后叠放,
           分区里触发的确认框必须盖在设置模态之上。 */}
@@ -390,6 +449,7 @@ function AppContent() {
           品牌行与 [-口×] 保持清晰可点(见 titlebar-overlay.tsx 头注)。挂在 SettingsDialog
           之后,portal 同层后挂载者居上。 */}
       <TitleBarOverlay />
+      <LinuxWindowResizeHandles />
       <ExposedBanner />
       <WebAuthGate />
       <StartupGate />
@@ -398,7 +458,9 @@ function AppContent() {
       <Toaster position="top-center" />
       <GlobalConfirmDialog />
       <SilentUpdateChecker />
+      <TaskCompletionNotificationHost />
       </TooltipProvider>
+      </MotionConfig>
     </ThemeProvider>
   );
 }
@@ -421,14 +483,14 @@ export function HydrateFallback() {
   return (
     <div id="rikkahub-splash">
       <div className="sp-brand">
-        {/* viewBox 裁到墨迹边界(getBBox x237 y89 w660 h956,外扩 10 单位描边余量),
-            SVG 盒 = 兔子可见边界,flex 垂直居中即墨迹居中,文字对齐才有可靠基准 */}
-        <Logo aria-hidden viewBox="227 79 680 976" />
+        {/* viewBox 紧贴 N2 双翼交织锋刃墨迹边界(x99 y73 w314 h345),
+            SVG 盒 = 徽标可见边界,flex 垂直居中即墨迹居中,文字对齐才有可靠基准 */}
+        <Logo aria-hidden viewBox="99 73 314 345" />
         <span>RikkaHub</span>
       </div>
       <div className="sp-dots">
         {[0, 1, 2].map((i) => (
-          <i key={i} style={{ animationDelay: `${i * 0.15}s` }} />
+          <i key={i} style={{ animationDelay: `${i * 0.22}s` }} />
         ))}
       </div>
     </div>
@@ -450,10 +512,10 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   }
 
   return (
-    <main className="flex items-center justify-center min-h-screen bg-background p-4">
+    <main className="flex h-full items-center justify-center overflow-y-auto bg-background p-4">
       <div className="max-w-md w-full space-y-6 text-center">
         <div className="space-y-3">
-          <h1 className="text-6xl font-bold text-primary">{message}</h1>
+          <h1 className="text-6xl font-medium tracking-tight text-primary tabular-nums">{message}</h1>
           <p className="text-lg text-muted-foreground">{details}</p>
         </div>
         {stack && (

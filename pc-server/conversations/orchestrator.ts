@@ -11,7 +11,15 @@ import { classifyContextOverflowError, classifyOAuthCredentialError, classifyOut
 import { state } from "../persistence/json-store";
 import { addLog } from "../api/logs";
 import { broadcastConversation, broadcastEngineStatus, broadcastList, broadcastNodeUpdate, flushPendingNodeBroadcast, touchStream } from "../api/sse";
+import {
+  buildAwaitingEngineNotificationEvent,
+  buildChatPendingToolNotificationEvent,
+  buildTaskCompletedEvent,
+  emitTaskNotification,
+  emitTaskNotificationClear,
+} from "./task-notification";
 import { findModel } from "../model-providers";
+import { externalizeConversationInlineImages } from "./inline-image-externalizer";
 import {
   finishReasoningParts,
   finishToolParts,
@@ -74,7 +82,12 @@ import {
   hasResumableToolParts,
   toolApprovalType,
 } from "./helpers";
-import { generateSuggestionsForConversation, generateTitleForConversation, limitAuxiliaryText, markCompactionBoundary, modelExists, resolvePostGenerationModelIds, shouldAutoGenerateTitle } from "./auxiliary";
+import { attachOcrToImageParts, generateSuggestionsForConversation, generateTitleForConversation, limitAuxiliaryText, markCompactionBoundary, modelExists, resolvePostGenerationModelIds, shouldAutoGenerateTitle } from "./auxiliary";
+import {
+  ensureMessagesModelImagesReady,
+  hasModelVisibleLocalImages,
+  supportsInputModality,
+} from "../inference-engine/message-builder";
 
 
 /** 生成会话句柄（steer 边界节点分裂的统一管理核心，对齐 Codex transcript 逐项累积）。
@@ -111,7 +124,7 @@ function createGenerationSession(conversationId: string, initial: { node: Messag
 export async function executeApprovedToolPart(
   part: Record<string, JsonValue>,
   assistant: Assistant,
-  context?: { conversationId?: string; messageNodeId?: string; signal?: AbortSignal },
+  context?: import("../inference-engine/events").ToolContext,
 ) {
   const approvalType = toolApprovalType(part);
   if (approvalType === "answered") return String((part.approvalState as Record<string, JsonValue>)?.answer ?? "");
@@ -141,7 +154,10 @@ export async function resumeApprovedToolParts(
     try {
       toolResult = await executeApprovedToolPart(part, assistant, {
         conversationId: conversation.id,
+        conversationTitle: conversation.title,
         messageNodeId: assistantNode.id,
+        assistantMessageId: assistantMessage.id,
+        activeModelId: assistantMessage.modelId ?? undefined,
         signal,
       });
     } catch (err) {
@@ -167,8 +183,25 @@ export async function resumeApprovedToolParts(
   return toolMessages;
 }
 
-function cloneConversation(conversation: Conversation): Conversation {
-  return JSON.parse(JSON.stringify(conversation)) as Conversation;
+const POST_GENERATION_TAIL_NODES = 10;
+
+/**
+ * 构造后生成任务(自动标题 + 建议回复)所需的轻量只读快照:
+ * shouldAutoGenerateTitle / generateTitleForConversation / generateSuggestionsForConversation
+ * 仅读取会话元数据、首节点 messages[0] 与末尾 <=8 个节点;裁剪掉百轮长会话中间历史节点,
+ * 避免每轮结束在单线程事件循环上对整棵数十 MB 会话树做同步 JSON.stringify 深拷贝。
+ */
+function buildPostGenerationSnapshot(conversation: Conversation): Conversation {
+  const total = conversation.messages.length;
+  const subsetNodes =
+    total <= POST_GENERATION_TAIL_NODES + 1
+      ? conversation.messages
+      : [conversation.messages[0]!, ...conversation.messages.slice(-POST_GENERATION_TAIL_NODES)];
+  return {
+    ...conversation,
+    messages: JSON.parse(JSON.stringify(subsetNodes)) as MessageNode[],
+    chatSuggestions: [...(conversation.chatSuggestions ?? [])],
+  };
 }
 
 // 批6复审 G2:当前生成流正在写的消息(按会话)。R2-3 的入口接管 abort 后,旧流异步退出,
@@ -204,9 +237,9 @@ function completeConversationGeneration(conversationId: string, controller: Abor
 }
 
 function conversationStillExists(conversationId: string) {
-  // DB-first 批1:直查活库。新建会话即时落库(ensureConversation 1.2.6 起),无漏检窗口。
+  // DB-first 批1:直查活库;纯内存单测(未开 SQLite 活库)退回 working-set 判定。
   const db = getConversationsDb();
-  return db ? conversationExistsInDb(db, conversationId) : false;
+  return db ? conversationExistsInDb(db, conversationId) : getConversation(conversationId) !== undefined;
 }
 
 /** 队列快照变化 → 会话 SSE 重广播(前端队列面板即据此刷新)。低频事件,不走合帧热路径。 */
@@ -253,6 +286,9 @@ function steerBoundary(conversationId: string, session: GenerationSession): stri
       finishReasoningParts(prevMessage);
       stripLoadingPlaceholder(prevMessage);
       prevMessage.finishedAt = new Date().toISOString();
+      void externalizeConversationInlineImages(conversationId, prevMessage.id).catch((err) => {
+        console.warn("[conv-image] steer 分裂节点内联图片外部化失败", conversationId, err);
+      });
     }
   }
 
@@ -295,7 +331,9 @@ function dispatchQueuedHead(conversationId: string) {
   const next = shiftNextQueued(conversationId);
   if (!next) return;
   // 把队首的用户消息本体落库进历史(与 send 入口同构;parts 入队时已做正则变换),再基于最新历史点火下一条。
-  const userMessage = message("USER", next.parts.map((p) => ({ ...p })));
+  // OCR 在 generateAnswer 内统一受控执行(立即可中止、立即占 generating 位防并发误判空闲)。
+  const copiedParts = next.parts.map((p) => ({ ...p }));
+  const userMessage = message("USER", copiedParts);
   const userNode = { id: id(), messages: [userMessage], selectIndex: 0 };
   conversation.messages.push(userNode);
   conversation.chatSuggestions = [];
@@ -306,8 +344,6 @@ function dispatchQueuedHead(conversationId: string) {
   broadcastQueueState(conversationId);
   // 语音模式回复通道:登记本条生成源自哪个排队项(经 message-queue 回调,仅 waitingReply 项生效)。
   notifyQueuedGenerationDispatched(conversationId, next);
-  // 点火下一条。generateAnswer 入口自带「先中止旧流」不变式,但此处旧流已收尾(generating
-  // 登记刚被 completeConversationGeneration 清除),它登记新 controller 并正常驱动。
   void generateAnswer(conversation);
 }
 
@@ -385,6 +421,11 @@ setEngineHostStateHandler(onEngineHostState);
 
 async function runPostGenerationTasks(conversationId: string, snapshot: Conversation, assistantMessageId: string) {
   const liveConversation = () => getConversation(conversationId);
+  // 对话中原生直出的内联图片(Gemini inlineData / OpenAI Responses image_generation_call)原位外部化为
+  // 会话域独立文件;图片只归会话所有,作品库经只读投影展示。
+  await externalizeConversationInlineImages(conversationId, assistantMessageId).catch((err) => {
+    console.warn("[conv-image] 内联图片外部化失败", conversationId, err);
+  });
   // 快速模型解析一次,两个后台任务共用。null = 没配(空/出厂哨兵/指向已删模型)或对应
   // 子功能被用户在设置里关停 → 两者都静默跳过:标题退成首条消息文本,建议不生成,不弹
   // 任何失败提示,也不擅自拿主模型跑(建议回复每轮一次,用主模型不划算)。用户想要 AI
@@ -755,6 +796,9 @@ async function runPortableCompaction(
   const compact = driver.compact.bind(driver);
   const compactionRecords = parseEngineCompactions(conversation.engineCompactions);
   const neutral = selectedConversationMessages(conversation);
+  if (hasModelVisibleLocalImages(neutral, ctx.model)) {
+    await ensureMessagesModelImagesReady(neutral, ctx.model, signal);
+  }
   const cut = effectiveEngineCompaction(compactionRecords, neutral, ctx.model);
   const enriched = enrichMessages(neutral, {
     conversation,
@@ -901,18 +945,32 @@ export async function runEngineCommand(conversation: Conversation, commandId: st
   broadcastList();
   broadcastConversation(conversation);
   const { signal } = controller;
+  const assistant = conversationAssistant(conversation);
+  let wasAwaitingUserFeedback = false;
+  const forwardCommandEngineStatus = (status: import("../inference-engine/events").EngineStatus) => {
+    broadcastEngineStatus(conversation.id, status);
+    if (status.busy && status.phase === "awaiting_approval") {
+      wasAwaitingUserFeedback = true;
+      emitTaskNotification(
+        buildAwaitingEngineNotificationEvent({ conversation, assistant, status }),
+      );
+    } else if (wasAwaitingUserFeedback) {
+      wasAwaitingUserFeedback = false;
+      emitTaskNotificationClear(conversation.id);
+    }
+  };
   const interaction = createEngineInteraction(conversation.id, (event) => {
-    if (event.kind === "engine_status") broadcastEngineStatus(conversation.id, event.status);
+    if (event.kind === "engine_status") forwardCommandEngineStatus(event.status);
   }, signal);
   let completed = false;
   try {
-    const assistant = conversationAssistant(conversation);
     const picked = findModel(assistant.chatModelId ?? state.settings.chatModelId);
     const deps: PortableCallDeps = { assistant, providerItem: picked.provider, selectedModel: picked.model };
     const sink: GenerationEventSink = (event) => {
-      if (event.kind === "engine_status") broadcastEngineStatus(conversation.id, event.status);
+      if (event.kind === "engine_status") forwardCommandEngineStatus(event.status);
     };
     const toolContext: AppToolsContext = { conversation, assistant, sink, model: picked.model, signal };
+    await ensureMessagesModelImagesReady(selectedConversationMessages(conversation), picked.model, signal);
     // 工具面照常给(与生成同一套输入,引擎才接着用同一个会话),但不接调用与审批:指令的处理函数调不到工具,
     // 工具只在随后的模型轮次里跑;万一有调用,以错误拒绝而不是挂一张没有卡片可点的审批。
     const { base, view } = assemblePortableCall(conversation, deps, route, toolContext, undefined);
@@ -932,6 +990,10 @@ export async function runEngineCommand(conversation: Conversation, commandId: st
     completed = true;
   } finally {
     interaction.close();
+    if (wasAwaitingUserFeedback) {
+      wasAwaitingUserFeedback = false;
+      emitTaskNotificationClear(conversation.id);
+    }
     clearToolApprovalWaiters(conversation.id);
     awaitingApproval.delete(conversation.id);
     engineUnresponsive.delete(conversation.id);
@@ -957,10 +1019,169 @@ export function resolveEngineForConversation(conversation: Conversation): Engine
   return resolveEngine(conversation).driver;
 }
 
+function isSteeredUserMessage(msg: Message | undefined): boolean {
+  return Boolean(
+    msg &&
+      msg.role === "USER" &&
+      Array.isArray(msg.annotations) &&
+      msg.annotations.some((item) => isRecord(item) && item.type === "steered"),
+  );
+}
+
+/** 回溯定位触发本轮回答的起始 USER 节点(跨过本轮中途注入的 `{ type: "steered" }` 补发节点)。 */
+function findTriggerUserNodeIndex(conversation: Conversation, assistantIdx: number): number {
+  let fallbackUserIdx = -1;
+  for (let i = assistantIdx - 1; i >= 0; i -= 1) {
+    const node = conversation.messages[i];
+    const msg = node?.messages[node.selectIndex] ?? node?.messages[0];
+    if (msg?.role === "USER") {
+      if (fallbackUserIdx < 0) fallbackUserIdx = i;
+      if (!isSteeredUserMessage(msg)) return i;
+    }
+  }
+  return fallbackUserIdx;
+}
+
+/**
+ * 生成前无感补齐图片 OCR 文本(统一在 generateAnswer 的 controller 保护下执行):
+ * - 新发/编辑/队首派发的当前轮用户图片在此静默提取 ocrText;
+ * - 用户在引导卡点击「设为 OCR 模型并重新回答」或「重试」(retryOcr=true)时,对本轮用户图片强制重跑 OCR;
+ * - 多轮对话中从视觉模型热切到纯文本模型,或在设置中更换了新的 ocrModelId 后,自动补齐历史未提取图片。
+ */
+async function backfillOcrBeforeGeneration(
+  conversation: Conversation,
+  assistantNode: MessageNode,
+  chatModel: Model,
+  retryOcr: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  const currentOcrModelId = state.settings.ocrModelId;
+  if (supportsInputModality(chatModel, "IMAGE") || !modelExists(currentOcrModelId)) {
+    return;
+  }
+  const assistantIdx = conversation.messages.findIndex((n) => n.id === assistantNode.id);
+  const limit = assistantIdx >= 0 ? assistantIdx : conversation.messages.length;
+  const triggerUserIdx = findTriggerUserNodeIndex(conversation, limit);
+  const changedNodes: MessageNode[] = [];
+
+  for (let i = 0; i < limit; i += 1) {
+    if (signal?.aborted) break;
+    const node = conversation.messages[i];
+    const msg = node?.messages[node.selectIndex] ?? node?.messages[0];
+    if (!node || !msg || msg.role !== "USER") continue;
+    const forceRetryNode = retryOcr && triggerUserIdx >= 0 && i >= triggerUserIdx;
+    const hasCandidateImage = msg.parts.some((p) => {
+      if (!isRecord(p) || p.type !== "image") return false;
+      const meta = isRecord(p.metadata) ? p.metadata : {};
+      if (String(meta.ocrText ?? "").trim() || meta.ocrDone === true) return false;
+      const failedWithCurrentModel =
+        typeof meta.ocrError === "string" &&
+        meta.ocrError.trim().length > 0 &&
+        (!meta.ocrFailedModelId || meta.ocrFailedModelId === currentOcrModelId);
+      if (!forceRetryNode && failedWithCurrentModel) {
+        return false;
+      }
+      return true;
+    });
+    if (!hasCandidateImage) continue;
+    const nextParts = await attachOcrToImageParts(msg.parts, chatModel, {
+      retryFailed: forceRetryNode,
+      signal,
+    });
+    if (signal?.aborted) break;
+    if (nextParts !== msg.parts) {
+      msg.parts = nextParts;
+      changedNodes.push(node);
+    }
+  }
+
+  if (
+    changedNodes.length > 0 &&
+    !signal?.aborted &&
+    conversationStillExists(conversation.id) &&
+    getConversation(conversation.id) === conversation
+  ) {
+    conversation.updateAt = Date.now();
+    persistConversation(conversation);
+    for (const node of changedNodes) {
+      broadcastNodeUpdate(conversation, node);
+    }
+  }
+}
+
+/**
+ * 回合收尾意图感知 OCR 引导裁决:
+ * 仅当同时满足 ① 当前主模型不支持直接看图 ② 触发本轮的用户消息(含中途 steered 节点)存在未识别图片
+ * ③ 本轮并非生图/改图场景(未调用 generate_image 工具)时,才在模型回复消息上写入 ocr_fallback_error 注解。
+ */
+export function maybeAttachOcrFallbackAnnotation(
+  conversation: Conversation,
+  assistantNode: MessageNode,
+  assistantMessage: Message,
+  chatModel: Model,
+): void {
+  if (supportsInputModality(chatModel, "IMAGE")) return;
+  const assistantIdx = conversation.messages.findIndex((n) => n.id === assistantNode.id);
+  if (assistantIdx <= 0) return;
+
+  const triggerUserIdx = findTriggerUserNodeIndex(conversation, assistantIdx);
+  if (triggerUserIdx < 0) return;
+
+  const unreadImageMetas: Record<string, JsonValue>[] = [];
+  for (let i = triggerUserIdx; i < assistantIdx; i += 1) {
+    const node = conversation.messages[i];
+    const msg = node?.messages[node.selectIndex] ?? node?.messages[0];
+    if (!msg || msg.role !== "USER") continue;
+    for (const part of msg.parts) {
+      if (!isRecord(part) || part.type !== "image") continue;
+      const meta = isRecord(part.metadata) ? part.metadata : {};
+      if (String(meta.ocrText ?? "").trim() || meta.ocrDone === true) continue;
+      unreadImageMetas.push(meta);
+    }
+  }
+  if (unreadImageMetas.length === 0) return;
+
+  // 若本轮触发用户消息之后的助手回复调用了 generate_image,说明属于生图/改图工作流,免打扰静默放行
+  for (let i = triggerUserIdx + 1; i <= assistantIdx; i += 1) {
+    const node = conversation.messages[i];
+    const msg =
+      node?.id === assistantNode.id
+        ? assistantMessage
+        : (node?.messages[node.selectIndex] ?? node?.messages[0]);
+    if (!msg || msg.role !== "ASSISTANT") continue;
+    const calledImageTool = msg.parts.some(
+      (part) => isRecord(part) && part.type === "tool" && part.toolName === "generate_image",
+    );
+    if (calledImageTool) return;
+  }
+
+  const ocrConfigured = modelExists(state.settings.ocrModelId);
+  const firstOcrError = unreadImageMetas
+    .map((m) => (typeof m.ocrError === "string" ? m.ocrError.trim() : ""))
+    .find(Boolean);
+
+  assistantMessage.annotations = (assistantMessage.annotations ?? []).filter(
+    (item) =>
+      !(typeof item === "object" && item !== null && (item as { type?: unknown }).type === "ocr_fallback_error"),
+  );
+  if (!ocrConfigured) {
+    assistantMessage.annotations.push({
+      type: "ocr_fallback_error",
+      reason: "unconfigured",
+    });
+  } else {
+    assistantMessage.annotations.push({
+      type: "ocr_fallback_error",
+      reason: "failed",
+      message: firstOcrError || "OCR 模型未能提取图片内容，请检查场景模型配置后重试。",
+    });
+  }
+}
+
 export function generateAnswer(
   conversation: Conversation,
   regenerateAtNodeId?: string,
-  options: { engineTrigger?: { requestId: string } } = {},
+  options: { engineTrigger?: { requestId: string }; retryOcr?: boolean } = {},
 ): Promise<void> {
   if (serverWork.stopping) return Promise.resolve();
   return serverWork.run(() => generateAnswerInternal(conversation, regenerateAtNodeId, options));
@@ -969,7 +1190,7 @@ export function generateAnswer(
 async function generateAnswerInternal(
   conversation: Conversation,
   regenerateAtNodeId?: string,
-  options: { engineTrigger?: { requestId: string } } = {},
+  options: { engineTrigger?: { requestId: string }; retryOcr?: boolean } = {},
 ) {
   // R2-3:入口自带"先中止旧流"不变式。端点级守卫(send/edit/regenerate 的先 abort)挡不住
   // OCR 续体窗口:两条消息的续体先后异步触发本函数时,后者若直接 generating.set 会顶掉
@@ -978,6 +1199,7 @@ async function generateAnswerInternal(
   // 语义一致)。completeConversationGeneration 按 controller 身份幂等,旧流收尾不会误删新登记。
   // 意图 replaced:接管即继续对话,旧流收尾不冻结队列。
   abortGeneration(conversation.id, "replaced");
+  emitTaskNotificationClear(conversation.id);
   const controller = new AbortController();
   generating.set(conversation.id, controller);
   // DB-first:整个生成期持有引用(与 finally 的 release 恰好配对一次;
@@ -1015,6 +1237,11 @@ async function generateAnswerInternal(
   // finishedAt 处理,由 applyParts 注入。completeConversationGeneration 幂等,finally 兜底。
   // 落点读 session 当前值:无 steer 时=ai_1,有 steer 时=ai_2——四条路径同正确。
   // 返回 false = 被接管守卫拦下(消息已易主,本流不收尾)。
+  let finalizedBroadcastSent = false;
+  const turnStartedAt = Date.now();
+  let turnTerminalOutcome: "none" | "completed" | "error" | "aborted" | "pending_approval" | "superseded" = "none";
+  let turnFailureText: string | null = null;
+  let wasAwaitingUserFeedback = false;
   const finalizeOutcome = (applyParts: () => void): boolean => {
     // 批6复审 G2:接管守卫——被新流接管且新流复用同一消息对象时,旧流的收尾若继续执行,
     // 会对新流正在写的回答做 transforms/盖 finishedAt/写估算 usage,失败分支甚至把
@@ -1038,6 +1265,7 @@ async function generateAnswerInternal(
     completeConversationGeneration(conversation.id, controller);
     broadcastNodeUpdate(conversation, session.node);
     broadcastConversation(conversation);
+    finalizedBroadcastSent = true;
     return true;
   };
   // T1:续跑语义读驱动声明——仅 pause-resume 引擎(聊天)有"整批暂停→逐卡批准→
@@ -1053,7 +1281,13 @@ async function generateAnswerInternal(
   // 异常数据容忍:annotations 缺失(手改/极老数据)不能让生成入口崩死整个会话——
   // 这里顺手自愈为数组,后续 push 同样安全(用户数据安全优先)。
   currentMessage.annotations = (currentMessage.annotations ?? []).filter(
-    (item) => !(typeof item === "object" && item !== null && (item as { type?: unknown }).type === "model_call_error"),
+    (item) =>
+      !(
+        typeof item === "object" &&
+        item !== null &&
+        ((item as { type?: unknown }).type === "model_call_error" ||
+          (item as { type?: unknown }).type === "ocr_fallback_error")
+      ),
   );
   // Allow createdAt to be re-stamped on the first content chunk of this generation pass —
   // supports regenerate, which reuses the same message object.
@@ -1073,13 +1307,45 @@ async function generateAnswerInternal(
   try {
     if (resumingApprovedTools) {
       await resumeApprovedToolParts(conversation, assistant, currentMessage, assistantNode, false, controller.signal);
+    } else {
+      await backfillOcrBeforeGeneration(
+        conversation,
+        assistantNode,
+        picked.model,
+        options.retryOcr === true,
+        controller.signal,
+      );
+      if (controller.signal.aborted) throw new DOMException("Generation stopped", "AbortError");
+      if (!conversationStillExists(conversation.id) || getConversation(conversation.id) !== conversation) {
+        completeConversationGeneration(conversation.id, controller);
+        return;
+      }
+    }
+    // 发往上游模型前异步兜底确保选中路径内的超限大图（含历史工具输出图片）已完成旁车衍生编码
+    // （纯文本会话经同步快检零微任务拍点开销；合规日常图 <0.1ms 扫头直过）
+    const selectedHistory = selectedConversationMessages(conversation);
+    if (hasModelVisibleLocalImages(selectedHistory, picked.model)) {
+      await ensureMessagesModelImagesReady(
+        selectedHistory,
+        picked.model,
+        controller.signal,
+      );
+      if (controller.signal.aborted) throw new DOMException("Generation stopped", "AbortError");
     }
     // 工具执行闭包：把 server.ts 里的 executeToolCall 包装成 ToolExecutor 接口。
     // 这里保留对全局 state 的读写（如 saveToolBinaryContent），因为协调器仍然是唯一拥有
     // state 写权限的层；后续 Phase 会再把文件落盘拆到 files/ 模块。
     const executeTool: ToolExecutor = async (toolCall, context) => {
-      // 注入生成级 signal(停止生成时随之中止)。
-      const raw = await executeToolCall(toolCall, assistant, { ...context, signal: controller.signal });
+      // 注入生成级 signal(停止生成时随之中止)与当前会话生效模型/落点消息身份。
+      const raw = await executeToolCall(toolCall, assistant, {
+        ...context,
+        conversationId: context?.conversationId ?? conversation.id,
+        conversationTitle: context?.conversationTitle ?? conversation.title,
+        messageNodeId: session.node.id,
+        assistantMessageId: session.message.id,
+        activeModelId: picked.model.id,
+        signal: controller.signal,
+      });
       // ask_user / MCP 审批等 pending 状态直接作为单 output 载荷返回，让协调器走暂停路径。
       if (isRecord(raw) && "pending" in raw) {
         return { output: [raw as unknown as ToolPendingOutput] };
@@ -1105,6 +1371,20 @@ async function generateAnswerInternal(
       // 其余事件照走应用器。generateAnswer finally 兜底 busy:false,中途 abort 不挂条。
       if (event.kind === "engine_status") {
         broadcastEngineStatus(conversation.id, event.status);
+        if (event.status.busy && event.status.phase === "awaiting_approval") {
+          wasAwaitingUserFeedback = true;
+          emitTaskNotification(
+            buildAwaitingEngineNotificationEvent({
+              conversation,
+              assistant,
+              messageId: session.message.id,
+              status: event.status,
+            }),
+          );
+        } else if (wasAwaitingUserFeedback) {
+          wasAwaitingUserFeedback = false;
+          emitTaskNotificationClear(conversation.id);
+        }
         return;
       }
       applyEvent(event);
@@ -1140,9 +1420,19 @@ async function generateAnswerInternal(
       // 注:hasPendingToolApproval 判定在 applyOutputTransforms 之前与旧实现一致——
       // 旧实现先 transform 再判定,但 transform 只改 text/reasoning parts,不触碰 tool
       // parts 的 approvalState,判定结果不受影响;两分支的 transform 都由 finalize 统一做。
-      finalizeOutcome(() => {
+      turnTerminalOutcome = "pending_approval";
+      const finalizedPending = finalizeOutcome(() => {
         session.message.finishedAt = null;
       });
+      if (finalizedPending) {
+        emitTaskNotification(
+          buildChatPendingToolNotificationEvent({
+            conversation,
+            assistant,
+            message: session.message,
+          }),
+        );
+      }
       return;
     }
     const finalized = finalizeOutcome(() => {
@@ -1155,10 +1445,12 @@ async function generateAnswerInternal(
         }
         session.message.finishedAt = new Date().toISOString();
       }
+      maybeAttachOcrFallbackAnnotation(conversation, session.node, session.message, picked.model);
     });
+    turnTerminalOutcome = finalized ? "completed" : "superseded";
     // 只有正常结束的轮次封存,且按收尾后的内容(输出变换会改正文)。
     if (finalized) sessionWriter.seal(conversation);
-    const snapshot = cloneConversation(conversation);
+    const snapshot = buildPostGenerationSnapshot(conversation);
     runBackgroundTask(() => runPostGenerationTasks(conversation.id, snapshot, session.message.id));
     // 语音模式回复通道:本条若源自「等回复的排队生成」,把该轮 assistant 文本交付等待方。
     // 空正文交付 null(语音模式据此跳过播报)。已交付集合防「同消息被接管重跑」重复交付。
@@ -1169,6 +1461,7 @@ async function generateAnswerInternal(
     }
   } catch (err) {
     if (!conversationStillExists(conversation.id)) {
+      turnTerminalOutcome = "superseded";
       completeConversationGeneration(conversation.id, controller);
       return;
     }
@@ -1176,6 +1469,7 @@ async function generateAnswerInternal(
     // 网络错误而非 AbortError,若走失败分支会给用户主动停止的回答追加"请求失败"+错误
     // 注解并弹全局错误。只要本流已被要求中止,一律按中止收尾。
     if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      turnTerminalOutcome = "aborted";
       // 终局三态之 Interrupted:本流以中止收尾。队列命运由中止方声明的意图决定(见
       // generation-state GenerationAbortReason):interrupted(用户 stop)→ 冻结,等显式
       // resume(对齐 Codex Interrupted 不派发);replaced(写入口接管)→ 不冻结,新流收尾
@@ -1188,9 +1482,14 @@ async function generateAnswerInternal(
         holdMessageQueue(conversation.id);
         broadcastQueueState(conversation.id);
       }
-      finalizeOutcome(() => {
+      const finalizedAbort = finalizeOutcome(() => {
         session.message.finishedAt = new Date().toISOString();
       });
+      if (finalizedAbort) {
+        void externalizeConversationInlineImages(conversation.id, session.message.id).catch((extErr) => {
+          console.warn("[conv-image] 中止收尾内联图片外部化失败", conversation.id, extErr);
+        });
+      }
       return;
     }
     // 匿名遥测:只记"发生了一次 provider 失败",不采集错误内容/模型/服务商。
@@ -1218,7 +1517,9 @@ async function generateAnswerInternal(
     // 已 return,不会到这;故 stop 不会暂停队列,只停在「无下一条自动点火」。
     pauseMessageQueue(conversation.id);
     broadcastQueueState(conversation.id);
-    finalizeOutcome(() => {
+    turnTerminalOutcome = "error";
+    turnFailureText = failureText;
+    const finalizedFailure = finalizeOutcome(() => {
       // 错误零污染正文(对齐 Android addError):失败详情只活在 model_call_error 注解的
       // message 字段,由前端错误卡呈现;正文保留半截真实产出。既无正文也无错误的流
       // (中止/纯失败)不会走到这里——中止分支已先行返回。
@@ -1227,6 +1528,7 @@ async function generateAnswerInternal(
       // 不再对正文做关键词正则(讨论 HTTP 状态码/超时的正常回答不误报)。
       session.message.annotations.push({ type: "model_call_error", message: failureText });
     });
+    if (!finalizedFailure) turnTerminalOutcome = "superseded";
   } finally {
     // 语音模式回复通道兜底:成功路径已交付;走到 finally 仍未交付 = 本条排队生成以
     // abort/失败/被接管收尾(均无可播报回复),交付 null 让语音模式跳过播报、直接重开麦。
@@ -1246,6 +1548,10 @@ async function generateAnswerInternal(
     // 不来,不清会挂死"压缩中"。幂等,聊天引擎路径广播空集合无副作用。T1:判定改读
     // resumeSemantics——只有 run-and-suspend 引擎(pi)会发瞬态状态条,聊天引擎不发。
     if (isRunAndSuspend) broadcastEngineStatus(conversation.id, { busy: false });
+    if (wasAwaitingUserFeedback) {
+      wasAwaitingUserFeedback = false;
+      emitTaskNotificationClear(conversation.id);
+    }
     // 域4-1:审批等待注册表兜底清除——gateToolApproval 的正常路径(决定/中止)已注销,
     // 这里是"生成终局但审批仍挂着"的防御(引擎 run 因故结束而 execute 未走到注销)。
     // 幂等(delete 不存在键无副作用),与 busy:false 同点收口。「引擎无响应」登记同理。
@@ -1255,7 +1561,7 @@ async function generateAnswerInternal(
     // 流无工具轮、pi 会话收束竞态等)直接作废——FIFO 队列仍持有同一条消息,上方
     // dispatchMessageQueue 派发兜底,零丢失。不清扫会让残留漂到下一轮生成被误注入。
     clearSteeringChannel(conversation.id);
-    if (conversationStillExists(conversation.id)) {
+    if (!finalizedBroadcastSent && conversationStillExists(conversation.id)) {
       broadcastNodeUpdate(conversation, session.node);
       broadcastConversation(conversation);
     }
@@ -1269,6 +1575,25 @@ async function generateAnswerInternal(
     // 用户批准/拒绝后重触发的 generateAnswer 再走到这里时续派发。pi 引擎的审批在
     // execute 内挂起(generating 仍在册),generating 门已天然拦住,不到此判。
     if (!continuationOwnedByReplacer && !hasPendingToolApproval(session.message)) dispatchMessageQueue(conversation.id);
+    // 任务/对话完成桌面提醒事件:仅在真正终局(非用户主动中止、非流接管/已删、非审批挂起、且消息队列未立即续跑下一条)时推送。
+    if (
+      !continuationOwnedByReplacer &&
+      (turnTerminalOutcome === "completed" || turnTerminalOutcome === "error") &&
+      !hasPendingToolApproval(session.message) &&
+      !generating.has(conversation.id) &&
+      conversationStillExists(conversation.id)
+    ) {
+      emitTaskNotification(
+        buildTaskCompletedEvent({
+          conversation,
+          assistant,
+          message: session.message,
+          status: turnTerminalOutcome,
+          failureText: turnFailureText,
+          startedAt: turnStartedAt,
+        }),
+      );
+    }
   }
 }
 

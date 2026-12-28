@@ -5,9 +5,17 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { Check, Database, ExternalLink, Loader2 } from "lucide-react";
+import { scrollBehavior } from "~/lib/utils";
 import { toast } from "sonner";
 import { AIIcon } from "~/components/ui/ai-icon";
 import { claudePromptCachingDefault, claudePromptCachingEnabled } from "@server/model-providers/prompt-cache-defaults";
+import { presetIdOfProvider, type ProviderCatalogEntry } from "@server/model-providers/catalog";
+import {
+  hasCustomUserBalanceOption,
+  hostOfBaseUrl,
+  resolveUsageCapability,
+  type UsageMode,
+} from "~/services/usage-api";
 import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
@@ -25,13 +33,13 @@ import { AutosaveStatusRow } from "~/components/settings/autosave-status";
 import { isBalanceResultPathValid } from "~/lib/json-expression";
 import { copyItemName } from "~/lib/copy-name";
 import { createId } from "~/lib/id";
-import { patchSettingsLocal, upsertById } from "~/lib/settings-patch";
+import { patchSettingsLocal } from "~/lib/settings-patch";
 import { openExternal } from "~/lib/external-link";
 import { DEFAULT_BASE_URLS, type ProviderKind } from "~/lib/provider-base-urls";
 import api from "~/services/api";
 import { confirmDialog } from "~/stores/confirm-store";
 import { getSettingsParam } from "~/stores/settings-dialog-store";
-import type { ProviderModel, ProviderProfile, Settings } from "~/types";
+import type { ModelModality, ProviderModel, ProviderProfile, Settings } from "~/types";
 import {
   clone,
   copyRowAction,
@@ -51,6 +59,7 @@ import {
   SettingsStack,
   SettingsSwitchRow,
   textValue,
+  useListReveal,
 } from "~/components/settings/shared";
 import {
   applyAutoModelType,
@@ -60,6 +69,7 @@ import {
   defaultPathForKind,
   endpointPreview,
   hasCustomEndpointPath,
+  isReadyForAutoQuota,
   KIND_LABEL_KEYS,
   modelListEndpointPreview,
   normalizeKindPatch,
@@ -68,9 +78,12 @@ import {
   providerFormatLabelKey,
   providerGetKeyUrl,
   providerKind,
+  usageOptionOf,
 } from "~/components/settings/providers/common";
+import { ProviderCatalogView } from "~/components/settings/providers/catalog-view";
 import { ProviderLoginPanel } from "~/components/settings/providers/login-panel";
 import { ProviderModelList } from "~/components/settings/providers/model-list";
+import { ProviderQuotaBar, useProviderAutoQuota } from "~/components/settings/providers/quota-bar";
 import { ProviderTestPanel } from "~/components/settings/providers/test-panel";
 
 export function ProvidersSection({
@@ -81,6 +94,7 @@ export function ProvidersSection({
   onSettings: (settings: Settings) => void;
 }) {
   const { t } = useTranslation();
+  const apiKeyInputId = React.useId();
   // ?providerId= deep-link is only honored on first mount, so subsequent settings updates
   // (autosave, SSE) don't snap the selection back to the URL value or the default first provider.
   const initialProviderId = React.useMemo(() => {
@@ -98,23 +112,27 @@ export function ProvidersSection({
     [],
   );
   const [selectedId, setSelectedId] = React.useState(initialProviderId);
+  const [view, setView] = React.useState<"list" | "catalog">("list");
+  const [addingProvider, setAddingProvider] = React.useState(false);
+  const { flashId, reveal, clearFlash } = useListReveal();
   const selected =
     settings.providers.find((provider) => provider.id === selectedId) ?? settings.providers[0];
-  const [draft, setDraft] = React.useState<ProviderProfile | null>(
+  const [draft, setDraft] = React.useState<ProviderProfile | null>(() =>
     selected ? clone(selected) : null,
   );
   const [fetchingModels, setFetchingModels] = React.useState(false);
-  const [checkingBalance, setCheckingBalance] = React.useState(false);
-  const [balanceResult, setBalanceResult] = React.useState("");
   const [fetchedModels, setFetchedModels] = React.useState<ProviderModel[]>([]);
+  const notifyQuotaSavedRef = React.useRef<((saved: ProviderProfile) => void) | null>(null);
   // R8-2:防抖自动保存统一走共享三件套 hook(保存窗口内键击不丢,语义见 hook 文件头)。
   const autosave = useAutosaveDraft(
     async () => {
       if (!draft) return;
-      await api.post("settings/provider", draft);
+      const savedDraft = draft;
+      await api.post("settings/provider", savedDraft);
       patchSettingsLocal((current) => ({
-        providers: current.providers.map((provider) => (provider.id === draft.id ? draft : provider)),
+        providers: current.providers.map((provider) => (provider.id === savedDraft.id ? savedDraft : provider)),
       }));
+      notifyQuotaSavedRef.current?.(savedDraft);
     },
     { onSaveError: (error) => toast.error((error as Error).message || t("settings:providers.autosave_failed")) },
   );
@@ -129,16 +147,14 @@ export function ProvidersSection({
   const providersRef = React.useRef(settings.providers);
   providersRef.current = settings.providers;
   React.useEffect(() => {
+    const selectedChanged = lastSelectedRef.current !== selectedId;
+    if (!selectedChanged) return;
+    lastSelectedRef.current = selectedId;
     const next =
       providersRef.current.find((provider) => provider.id === selectedId) ?? providersRef.current[0];
-    const selectedChanged = lastSelectedRef.current !== selectedId;
-    lastSelectedRef.current = selectedId;
     setDraft(next ? clone(next) : null);
     autosave.reset();
-    if (selectedChanged) {
-      setFetchedModels([]);
-      setBalanceResult("");
-    }
+    setFetchedModels([]);
   }, [selectedId]);
 
   // 登录/登出是服务端写路径(commitLogin 置 enabled=true 并铺入捆绑模型,logoutProvider 置
@@ -160,8 +176,61 @@ export function ProvidersSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signedIn, selected?.id]);
 
+  // 测试/手动刷新额度前的"确保服务端拿到当前草稿"。force:与原实现一致,无条件落一次。
+  const save = React.useCallback(() => autosave.saveNow({ force: true }), [autosave]);
+
+  // 连接卡内联额度条自动触发状态机（所有 hook 位于条件早退之前，严守 React Hook 顺序）。
+  const quota = useProviderAutoQuota({
+    draft,
+    signedIn,
+    onBeforeManualRefresh: save,
+  });
+  notifyQuotaSavedRef.current = quota.notifySaved;
+
   if (!draft) return null;
   const balanceOption = balanceOptionOf(draft);
+  const usageOption = usageOptionOf(draft);
+  const usageCapability = resolveUsageCapability(draft);
+
+  const patchUsageCredentials = (patch: Record<string, string>) => {
+    const merged: Record<string, string> = { ...usageOption.credentials, ...patch };
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(merged)) {
+      if (String(v ?? "").trim() !== "") cleaned[k] = v;
+    }
+    const mode = usageOption.mode;
+    patchDraft({
+      usageOption: {
+        ...(mode && mode !== "auto" ? { mode } : {}),
+        ...(Object.keys(cleaned).length > 0 ? { credentials: cleaned } : {}),
+      },
+    });
+  };
+
+  const patchUsageMode = (nextMode: UsageMode) => {
+    const cleanedCreds: Record<string, string> = {};
+    for (const [k, v] of Object.entries(usageOption.credentials)) {
+      if (String(v ?? "").trim() !== "") cleanedCreds[k] = v;
+    }
+    const nextPatch: Partial<ProviderProfile> = {
+      usageOption: {
+        ...(nextMode !== "auto" ? { mode: nextMode } : hasCustomUserBalanceOption(draft) ? { mode: "auto" } : {}),
+        ...(Object.keys(cleanedCreds).length > 0 ? { credentials: cleanedCreds } : {}),
+      },
+    };
+    if (nextMode === "custom") {
+      const curBal = balanceOptionOf(draft);
+      nextPatch.balanceOption = {
+        ...curBal,
+        enabled: true,
+        apiPath: textValue(curBal.apiPath) || "/credits",
+        resultPath: textValue(curBal.resultPath) || "data.total_credits",
+      };
+    } else if (nextMode === "auto" && hasCustomUserBalanceOption(draft)) {
+      nextPatch.balanceOption = { ...balanceOptionOf(draft), enabled: false };
+    }
+    patchDraft(nextPatch);
+  };
   const kind = providerKind(draft) as ProviderKind;
   const providerHeaders = (Array.isArray(draft.customHeaders) ? draft.customHeaders : []).map((header) => ({
     key: textValue(header?.name),
@@ -172,8 +241,6 @@ export function ProvidersSection({
     autosave.markDirty();
     setDraft((current) => (current ? { ...current, ...patch } : current));
   };
-  // 测试/查余额前的"确保服务端拿到当前草稿"。force:与原实现一致,无条件落一次。
-  const save = () => autosave.saveNow({ force: true });
   const fetchModels = async () => {
     // 订阅供应商:凭据在服务端 oauth 里,前端 apiKey 恒空——闸门看 oauthStatus 而非 apiKey。
     if (draft.authMode !== "oauth" && !textValue(draft.apiKey).trim()) {
@@ -182,12 +249,50 @@ export function ProvidersSection({
     }
     setFetchingModels(true);
     try {
-      await api.post("settings/provider", draft);
+      await save();
       const result = await api.post<{ endpoint: string; models: ProviderModel[] }>(
         "settings/provider/models",
         { providerId: draft.id },
       );
       setFetchedModels(result.models);
+      if ((draft.models ?? []).length > 0 && result.models.length > 0) {
+        const fetchedById = new Map(result.models.map((m) => [m.modelId, m]));
+        let upgraded = false;
+        const nextDraftModels = (draft.models ?? []).map((existing) => {
+          const fresh = fetchedById.get(existing.modelId);
+          if (!fresh || (existing.type && existing.type !== "CHAT")) return existing;
+          const disabledSet = new Set(existing.disabledAbilities ?? []);
+          const curAbilities = Array.isArray(existing.abilities) ? existing.abilities : [];
+          const mergedAbilities = Array.from(
+            new Set([
+              ...curAbilities,
+              ...(fresh.abilities ?? []).filter((a) => !disabledSet.has(a)),
+            ]),
+          );
+          const curInputs: ModelModality[] = Array.isArray(existing.inputModalities)
+            ? existing.inputModalities
+            : ["TEXT"];
+          const mergedInputs: ModelModality[] = Array.from(
+            new Set([...curInputs, ...(fresh.inputModalities ?? [])]),
+          );
+          const nextOverwrite = existing.providerOverwrite ?? fresh.providerOverwrite;
+          const abilitiesChanged = mergedAbilities.length !== curAbilities.length;
+          const inputsChanged = mergedInputs.length !== curInputs.length;
+          const overwriteChanged = existing.providerOverwrite === undefined && fresh.providerOverwrite !== undefined;
+          if (!abilitiesChanged && !inputsChanged && !overwriteChanged) return existing;
+          upgraded = true;
+          return {
+            ...existing,
+            abilities: mergedAbilities,
+            inputModalities: mergedInputs,
+            ...(nextOverwrite !== undefined ? { providerOverwrite: nextOverwrite } : {}),
+          };
+        });
+        if (upgraded) {
+          patchDraft({ models: nextDraftModels });
+        }
+      }
+      quota.notifyActivity();
       toast.success(t("settings:providers.fetched_models", { count: result.models.length }));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("settings:providers.fetch_failed"));
@@ -210,11 +315,15 @@ export function ProvidersSection({
     // 订阅供应商:凭据在服务端 oauth 里,前端 apiKey 恒空——闸门看 oauthStatus 而非 apiKey。
     if (draft.authMode !== "oauth" && !textValue(draft.apiKey).trim()) {
       toast.error(t("settings:providers.key_required_enable"));
+      // 直接把人带到要填的那一格,不让用户自己找。
+      const keyInput = document.getElementById(apiKeyInputId);
+      keyInput?.scrollIntoView({ block: "center", behavior: scrollBehavior() });
+      keyInput?.focus({ preventScroll: true });
       return;
     }
     setFetchingModels(true);
     try {
-      await api.post("settings/provider", draft);
+      await save();
       const result = await api.post<{ endpoint: string; models: ProviderModel[] }>(
         "settings/provider/models",
         { providerId: draft.id },
@@ -227,6 +336,7 @@ export function ProvidersSection({
       const models = result.models.map(applyAutoModelType);
       setFetchedModels(result.models);
       patchDraft({ enabled: true, models });
+      quota.notifyActivity();
       toast.success(t("settings:providers.enabled_models", { count: models.length }));
     } catch (error) {
       // 不 patch enabled —— 保持关闭
@@ -235,54 +345,109 @@ export function ProvidersSection({
       setFetchingModels(false);
     }
   };
-  const checkBalance = async () => {
-    setCheckingBalance(true);
-    setBalanceResult(t("settings:providers.balance_querying"));
+  const addCustomProvider = async () => {
+    setAddingProvider(true);
     try {
-      await save();
-      const result = await api.post<{ value: string; endpoint: string; preview: string }>(
-        "settings/provider/balance",
-        { providerId: draft.id },
-        { timeout: false },
-      );
-      setBalanceResult(t("settings:providers.balance_done", { value: result.value, endpoint: result.endpoint, preview: result.preview }));
-      toast.success(t("settings:providers.balance_ok", { value: result.value }));
+      const next = createProvider();
+      const baseName = t("settings:providers.custom_name");
+      const existingNames = new Set(settings.providers.map((provider) => provider.name));
+      next.name = existingNames.has(baseName)
+        ? copyItemName(baseName, existingNames, { canonicalBase: baseName })
+        : baseName;
+      next.shortDescription = t("settings:providers.custom_desc");
+      const result = await api.post<{ provider?: ProviderProfile; providers?: ProviderProfile[] }>("settings/provider", next);
+      if (result.providers) patchSettingsLocal({ providers: result.providers });
+      const createdId = result.provider?.id ?? next.id;
+      setView("list");
+      setSelectedId(createdId);
+      reveal(createdId);
+      toast.success(t("settings:providers.added"));
     } catch (error) {
-      const message = error instanceof Error ? error.message : t("settings:providers.balance_failed");
-      setBalanceResult(message);
-      toast.error(message);
+      toast.error((error as Error).message || t("settings:providers.autosave_failed"));
     } finally {
-      setCheckingBalance(false);
+      setAddingProvider(false);
     }
   };
-  const addProvider = async () => {
-    const next = createProvider();
-    next.name = t("settings:providers.custom_name");
-    next.shortDescription = t("settings:providers.custom_desc");
-    await api.post("settings/provider", next);
-    patchSettingsLocal((current) => ({ providers: upsertById(current.providers, next) }));
-    setSelectedId(next.id);
-    toast.success(t("settings:providers.added"));
+  const addCatalogProvider = async (entry: ProviderCatalogEntry) => {
+    setAddingProvider(true);
+    try {
+      const hasSameFamily = settings.providers.some(
+        (provider) => presetIdOfProvider(provider) === entry.id,
+      );
+      const existingNames = new Set(settings.providers.map((provider) => provider.name));
+      const nextId = hasSameFamily ? createId() : entry.id;
+      const nextName = hasSameFamily
+        ? copyItemName(entry.name, existingNames, { canonicalBase: entry.name })
+        : existingNames.has(entry.name)
+          ? copyItemName(entry.name, existingNames, { canonicalBase: entry.name })
+          : entry.name;
+      const next: ProviderProfile = {
+        ...createProvider(),
+        id: nextId,
+        presetId: entry.id,
+        type: entry.type,
+        name: nextName,
+        baseUrl: entry.baseUrl,
+        enabled: entry.enabledByDefault === true,
+        builtIn: true,
+        shortDescription: entry.shortDescription,
+        description: entry.description ?? "",
+        ...(entry.authMode ? { authMode: entry.authMode } : {}),
+        ...(entry.oauthFlow ? { oauthFlow: entry.oauthFlow } : {}),
+        ...(entry.useResponseApi ? { useResponseApi: true } : {}),
+        ...(entry.balanceOption ? { balanceOption: { ...entry.balanceOption } } : {}),
+        models: (entry.presetModelIds ?? []).map((modelId) => ({
+          id: createId(),
+          modelId,
+          displayName: modelId,
+          type: "CHAT" as const,
+          inputModalities: ["TEXT" as const],
+          outputModalities: ["TEXT" as const],
+          abilities: [],
+          tools: [],
+        })),
+      };
+      const result = await api.post<{ provider?: ProviderProfile; providers?: ProviderProfile[] }>("settings/provider", next);
+      if (result.providers) patchSettingsLocal({ providers: result.providers });
+      const createdId = result.provider?.id ?? next.id;
+      setView("list");
+      setSelectedId(createdId);
+      reveal(createdId);
+      toast.success(t("settings:providers.added"));
+    } catch (error) {
+      toast.error((error as Error).message || t("settings:providers.autosave_failed"));
+    } finally {
+      setAddingProvider(false);
+    }
   };
-  // 复制供应商:克隆配置(新 id、「原名 (N)」序号后缀)。oauthStatus 是服务端安全视图、
-  // authMode=oauth 行的凭据在服务端(前端不可见也带不走)——副本一律剥成普通 apiKey 形态,
-  // 订阅登录态不克隆(登录是账号绑定,克隆一份"假已登录"只会制造疑难杂症)。
+  // 复制供应商：紧跟在被复制项下一行（insertAfterId）。OAuth 订阅行复制为未登录的同 flow
+  // 订阅副本（不克隆原账号凭据与模型），支持多账号切换；普通 API Key 行克隆配置但重置启用与测试态。
   const copyProviderById = async (targetId: string) => {
     const target = settings.providers.find((provider) => provider.id === targetId);
     if (!target) return;
-    const { oauthStatus: _view, authMode: _mode, ...rest } = target;
+    const isSub = target.authMode === "oauth";
+    const presetId = presetIdOfProvider(target) ?? undefined;
+    const oauthFlow = target.oauthFlow ?? target.oauthStatus?.flow;
+    const { oauthStatus: _view, ...rest } = target;
     const next: ProviderProfile = {
       ...clone(rest),
       id: createId(),
       name: copyItemName(target.name, new Set(settings.providers.map((provider) => provider.name))),
+      ...(presetId ? { presetId } : {}),
+      ...(isSub ? { authMode: "oauth", ...(oauthFlow ? { oauthFlow } : {}), models: [] } : {}),
       enabled: false,
       testPassed: false,
       testPassedAt: 0,
     };
     try {
-      await api.post("settings/provider", next);
-      patchSettingsLocal((current) => ({ providers: upsertById(current.providers, next) }));
-      setSelectedId(next.id);
+      const result = await api.post<{ provider?: ProviderProfile; providers?: ProviderProfile[] }>(
+        "settings/provider",
+        { ...next, insertAfterId: targetId },
+      );
+      if (result.providers) patchSettingsLocal({ providers: result.providers });
+      const createdId = result.provider?.id ?? next.id;
+      setSelectedId(createdId);
+      reveal(createdId);
       toast.success(t("settings:providers.copied", { name: next.name }));
     } catch (error) {
       toast.error((error as Error).message || t("settings:providers.copy_failed"));
@@ -301,7 +466,12 @@ export function ProvidersSection({
   const claudeCaching = claudePromptCachingEnabled(draft);
   const warming = cacheWarmingRowOf(draft);
   // 收起时高级区里有非默认配置就亮小圆点,免得默认折叠把用户自己的配置藏起来。
-  // 「Claude 提示缓存」「缓存预热」按端点取默认,官方端点开着不算非默认。
+  // 「Claude 提示缓存」「缓存预热」按端点取默认,官方端点开着不算非默认；
+  // 额度项在「自动识别」默认态且未填附加凭据时不亮红点（解决预置余额播种误亮小圆点的问题）。
+  const hasNonDefaultQuotaConfig =
+    usageCapability.usageMode !== "auto" ||
+    Object.values(usageOption.credentials).some((value) => String(value ?? "").trim() !== "") ||
+    textValue(draft.balanceApiKey).trim() !== "";
   const advancedAttention =
     providerHeaders.some((header) => header.key.trim() !== "") ||
     (!isOauth &&
@@ -310,7 +480,13 @@ export function ProvidersSection({
     (!isOauth && kind === "claude" && claudeCaching !== claudePromptCachingDefault(draft)) ||
     warming.nonDefault ||
     (!isOauth && kind === "google" && draft.useInteractionsApi === true) ||
-    balanceOption.enabled === true;
+    hasNonDefaultQuotaConfig;
+  const showNewApiCredentials =
+    usageCapability.usageMode === "auto" &&
+    (hostOfBaseUrl(textValue(draft.baseUrl)) === "naapi.cc" ||
+      quota.snapshot?.reading?.detectedProtocol === "newapi" ||
+      quota.snapshot?.failure?.code === "unlimited_token" ||
+      Boolean(usageOption.credentials.newapi_access_token || usageOption.credentials.newapi_user_id));
   const getKeyUrl = providerGetKeyUrl(textValue(draft.baseUrl));
   const resultPathValid = isBalanceResultPathValid(textValue(balanceOption.resultPath));
 
@@ -383,7 +559,7 @@ export function ProvidersSection({
     if (settings.providers.length <= 1) return;
     const target = settings.providers.find((item) => item.id === targetId);
     if (!target) return;
-    if (!(await confirmDialog({ title: t("settings:providers.delete_confirm", { name: target.name }), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:providers.delete_confirm", { name: target.name }), danger: true, action: "delete" }))) return;
     // 防复活:仅当删的是正在编辑的那条才 discard(丢脏编辑+等在飞保存,DELETE 不与迟到 POST 乱序)。
     const removingActive = draft.id === targetId;
     if (removingActive) await autosave.discard();
@@ -399,18 +575,34 @@ export function ProvidersSection({
     toast.success(t("settings:providers.deleted"));
   };
 
+  if (view === "catalog") {
+    return (
+      <div className="@container h-full min-h-0">
+        <ProviderCatalogView
+          busy={addingProvider}
+          onBack={() => setView("list")}
+          onPickCustom={() => void addCustomProvider()}
+          onPickCatalog={(entry) => void addCatalogProvider(entry)}
+        />
+      </div>
+    );
+  }
+
   return (
     <SettingsSplit
       scroll
+      detailKey={draft.id}
       list={
         <div className="space-y-1">
-          <SettingsListAddButton label={t("settings:providers.add")} onClick={() => void addProvider()} />
+          <SettingsListAddButton label={t("settings:providers.add")} onClick={() => setView("catalog")} />
           {settings.providers.map((provider, index) => (
             <SettingsListRow
               key={provider.id}
               id={provider.id}
               index={index}
               active={provider.id === draft.id}
+              flash={flashId === provider.id}
+              onFlashEnd={() => clearFlash(provider.id)}
               onSelect={() => setSelectedId(provider.id)}
               onMove={moveProvider}
               actions={[
@@ -426,10 +618,11 @@ export function ProvidersSection({
                 ) : null
               }
             >
-              <span className="grid min-w-0 grid-cols-[28px_10px_minmax(0,1fr)] items-center gap-2 text-left">
-                <AIIcon name={provider.name} size={24} className="justify-self-start" />
+              <span className="grid min-w-0 grid-cols-[24px_10px_minmax(0,1fr)] items-center gap-2 text-left">
+                <AIIcon name={provider.name} role="provider" size={22} className="justify-self-start" />
                 <span
                   className={`size-2 rounded-full ${provider.enabled ? "bg-success" : "bg-muted-foreground/40"}`}
+                  title={provider.enabled ? t("settings:data.enabled") : t("settings:data.disabled")}
                 />
                 <span className="min-w-0 flex-1 truncate">{provider.name}</span>
               </span>
@@ -441,6 +634,7 @@ export function ProvidersSection({
       <div className="@container">
         <SettingsStack>
           <SettingsDetailHeader
+            leading={<AIIcon name={draft.name} role="provider" size={32} />}
             title={draft.name}
             titlePlaceholder={t(providerFormatLabelKey(kind, draft))}
             titleLabel={t("settings:providers.name")}
@@ -512,9 +706,17 @@ export function ProvidersSection({
                   ) : undefined
                 }
               >
-                <PasswordInput value={textValue(draft.apiKey)} onChange={(apiKey) => patchDraft({ apiKey })} />
+                <PasswordInput id={apiKeyInputId} value={textValue(draft.apiKey)} onChange={(apiKey) => patchDraft({ apiKey })} />
               </SettingsField>
             )}
+            <ProviderQuotaBar
+              snapshot={quota.snapshot}
+              capability={usageCapability}
+              ready={isReadyForAutoQuota(draft, usageCapability)}
+              refreshing={quota.refreshing}
+              manualError={quota.manualError}
+              onRefresh={() => void quota.refreshManual()}
+            />
           </SettingsGroup>
 
 
@@ -534,6 +736,7 @@ export function ProvidersSection({
             fetchedModels={fetchedModels}
             onBeforeTest={save}
             onSettings={onSettings}
+            onTestComplete={quota.notifyActivity}
           />
 
 
@@ -624,60 +827,164 @@ export function ProvidersSection({
                   onCheckedChange={(promptCacheWarming) => patchDraft({ promptCacheWarming })}
                 />
               ) : null}
-              <SettingsSwitchRow
-                label={t("settings:providers.balance_title")}
-                description={t("settings:providers.balance_desc")}
-                checked={balanceOption.enabled === true}
-                onCheckedChange={(enabled) => patchDraft({ balanceOption: { ...balanceOptionOf(draft), enabled } })}
-              >
-                {balanceOption.enabled === true ? (
-                  <div className="space-y-3">
-                    <div className="grid gap-3 @xl:grid-cols-2">
-                      <SettingsField label={t("settings:providers.balance_api_path")}>
-                        <Input
-                          value={textValue(balanceOption.apiPath) || "/credits"}
-                          onChange={(event) =>
-                            patchDraft({ balanceOption: { ...balanceOptionOf(draft), apiPath: event.target.value } })
-                          }
-                        />
-                      </SettingsField>
-                      <SettingsField
-                        label={t("settings:providers.balance_result_path")}
-                        hint={
-                          resultPathValid ? undefined : (
-                            <span className="text-destructive">
-                              {t("settings:providers.balance_result_path_invalid")}
-                            </span>
-                          )
-                        }
-                      >
-                        <Input
-                          value={textValue(balanceOption.resultPath)}
-                          onChange={(event) =>
-                            patchDraft({ balanceOption: { ...balanceOptionOf(draft), resultPath: event.target.value } })
-                          }
-                          aria-invalid={!resultPathValid}
-                        />
-                      </SettingsField>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="tertiary"
-                      size="compact"
-                      onClick={() => void checkBalance()}
-                      disabled={checkingBalance}
-                    >
-                      {checkingBalance ? <Loader2 className="animate-spin" /> : <Database />}
-                      {t("settings:providers.query")}
-                    </Button>
-                    {balanceResult ? (
-                      <pre className="max-h-56 overflow-auto rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] p-3 text-xs whitespace-pre-wrap">
-                        {balanceResult}
-                      </pre>
-                    ) : null}
+              {usageCapability.advancedProfile === "volcengine" ? (
+                <div className="space-y-2.5 py-3">
+                  <div>
+                    <div className="text-sm font-medium">{t("settings:providers.quota_volcengine_title")}</div>
+                    <p className="mt-0.5 text-xs text-[var(--ds-text-secondary)]">
+                      {t("settings:providers.quota_volcengine_desc")}
+                    </p>
                   </div>
-                ) : null}
-              </SettingsSwitchRow>
+                  <div className="grid gap-3 @xl:grid-cols-2">
+                    <SettingsField label={t("settings:providers.usage_field.volcengine_access_key_id")}>
+                      <Input
+                        value={usageOption.credentials.volcengine_access_key_id ?? ""}
+                        onChange={(event) => patchUsageCredentials({ volcengine_access_key_id: event.target.value })}
+                      />
+                    </SettingsField>
+                    <SettingsField label={t("settings:providers.usage_field.volcengine_secret_access_key")}>
+                      <PasswordInput
+                        value={usageOption.credentials.volcengine_secret_access_key ?? ""}
+                        onChange={(value) => patchUsageCredentials({ volcengine_secret_access_key: value })}
+                      />
+                    </SettingsField>
+                  </div>
+                </div>
+              ) : null}
+              {usageCapability.advancedProfile === "zhipu" ? (
+                <div className="space-y-2.5 py-3">
+                  <div>
+                    <div className="text-sm font-medium">{t("settings:providers.quota_zhipu_team_title")}</div>
+                    <p className="mt-0.5 text-xs text-[var(--ds-text-secondary)]">
+                      {t("settings:providers.quota_zhipu_team_desc")}
+                    </p>
+                  </div>
+                  <div className="grid gap-3 @xl:grid-cols-2">
+                    <SettingsField label={t("settings:providers.usage_field.zhipu_organization_id")}>
+                      <Input
+                        value={usageOption.credentials.zhipu_organization_id ?? ""}
+                        onChange={(event) => patchUsageCredentials({ zhipu_organization_id: event.target.value })}
+                      />
+                    </SettingsField>
+                    <SettingsField label={t("settings:providers.usage_field.zhipu_project_id")}>
+                      <Input
+                        value={usageOption.credentials.zhipu_project_id ?? ""}
+                        onChange={(event) => patchUsageCredentials({ zhipu_project_id: event.target.value })}
+                      />
+                    </SettingsField>
+                  </div>
+                </div>
+              ) : null}
+              {usageCapability.advancedProfile === "openrouter" ? (
+                <div className="py-3">
+                  <SettingsField
+                    label={t("settings:providers.balance_api_key")}
+                    hint={t("settings:providers.quota_openrouter_key_desc")}
+                  >
+                    <PasswordInput
+                      value={textValue(draft.balanceApiKey)}
+                      onChange={(balanceApiKey) => patchDraft({ balanceApiKey })}
+                      placeholder={t("settings:providers.balance_api_key_placeholder")}
+                    />
+                  </SettingsField>
+                </div>
+              ) : null}
+              {usageCapability.advancedProfile === "configurable" ? (
+                <div className="space-y-3 py-3">
+                  <SettingsField
+                    label={t("settings:providers.quota_title")}
+                    hint={t("settings:providers.quota_desc")}
+                  >
+                    <SegmentedControl
+                      aria-label={t("settings:providers.quota_title")}
+                      value={usageCapability.usageMode}
+                      onChange={(mode) => patchUsageMode(mode as UsageMode)}
+                      items={[
+                        { value: "auto", label: t("settings:providers.quota_mode_auto") },
+                        { value: "custom", label: t("settings:providers.quota_mode_custom") },
+                        { value: "off", label: t("settings:providers.quota_mode_off") },
+                      ]}
+                    />
+                  </SettingsField>
+                  {showNewApiCredentials ? (
+                    <div className="space-y-2">
+                      <p className="text-xs text-[var(--ds-text-secondary)]">
+                        {t("settings:providers.quota_newapi_creds_hint")}
+                      </p>
+                      <div className="grid gap-3 @xl:grid-cols-2">
+                        <SettingsField label={t("settings:providers.usage_field.newapi_access_token")}>
+                          <PasswordInput
+                            value={usageOption.credentials.newapi_access_token ?? ""}
+                            onChange={(value) => patchUsageCredentials({ newapi_access_token: value })}
+                          />
+                        </SettingsField>
+                        <SettingsField label={t("settings:providers.usage_field.newapi_user_id")}>
+                          <Input
+                            value={usageOption.credentials.newapi_user_id ?? ""}
+                            onChange={(event) => patchUsageCredentials({ newapi_user_id: event.target.value })}
+                          />
+                        </SettingsField>
+                      </div>
+                    </div>
+                  ) : null}
+                  {usageCapability.usageMode === "custom" ? (
+                    <div className="space-y-3">
+                      <div className="grid gap-3 @xl:grid-cols-2">
+                        <SettingsField label={t("settings:providers.balance_api_path")}>
+                          <Input
+                            value={textValue(balanceOption.apiPath) || "/credits"}
+                            onChange={(event) =>
+                              patchDraft({
+                                balanceOption: { ...balanceOptionOf(draft), enabled: true, apiPath: event.target.value },
+                              })
+                            }
+                          />
+                        </SettingsField>
+                        <SettingsField
+                          label={t("settings:providers.balance_result_path")}
+                          hint={
+                            resultPathValid ? undefined : (
+                              <span className="text-destructive">
+                                {t("settings:providers.balance_result_path_invalid")}
+                              </span>
+                            )
+                          }
+                        >
+                          <Input
+                            value={textValue(balanceOption.resultPath)}
+                            onChange={(event) =>
+                              patchDraft({
+                                balanceOption: { ...balanceOptionOf(draft), enabled: true, resultPath: event.target.value },
+                              })
+                            }
+                            aria-invalid={!resultPathValid}
+                          />
+                        </SettingsField>
+                        <SettingsField
+                          label={t("settings:providers.balance_api_key")}
+                          hint={t("settings:providers.balance_api_key_hint")}
+                        >
+                          <PasswordInput
+                            value={textValue(draft.balanceApiKey)}
+                            onChange={(balanceApiKey) => patchDraft({ balanceApiKey })}
+                            placeholder={t("settings:providers.balance_api_key_placeholder")}
+                          />
+                        </SettingsField>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="tertiary"
+                        size="compact"
+                        onClick={() => void quota.refreshManual()}
+                        disabled={quota.refreshing || !resultPathValid}
+                      >
+                        {quota.refreshing ? <Loader2 className="animate-spin" /> : <Database />}
+                        {t("settings:providers.query")}
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               {/* 供应商级自定义请求头(对齐 APP #1952):全类型通用,三层链最底层。 */}
               <div className="py-3">
                 <SettingsKeyValueList

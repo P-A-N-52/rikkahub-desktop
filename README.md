@@ -65,7 +65,7 @@ Reconstructed on top of the [Android edition of RikkaHub][rikkahub] by [@RE][re-
 
 ## ✨ Features
 
-Rikkahub Desktop is a desktop client rebuilt from the RikkaHub Android app. It runs as a native Windows app, as a self-contained Linux binary, or in Docker, where you open it in a browser. A [community build](#community-builds) is available for macOS.
+Rikkahub Desktop is a desktop client rebuilt from the RikkaHub Android app. It runs as a native app on Windows and Linux, or headlessly as a standalone binary or Docker container accessed in a browser. A [community build](#community-builds) is available for macOS.
 
 <table>
   <tr>
@@ -102,11 +102,9 @@ Rikkahub Desktop is a desktop client rebuilt from the RikkaHub Android app. It r
 
 ### 💬 Chat
 
-<!-- ![A conversation with web search and reasoning](docs/screenshots/chat.png) -->
-
 - **Built for long conversations**: very long chats stay smooth.
 - **Message queue**: keep typing while the model answers. Queued messages are sent at the next break, in order.
-- **Streaming Markdown** with code highlighting, LaTeX and tables. HTML, SVG and Mermaid blocks render in place.
+- **Streaming Markdown** with code highlighting, LaTeX, CSV-exportable tables and inline link favicons. HTML, SVG and offline Mermaid blocks render in place.
 - **Branches**: edit any message or regenerate any reply, keep every version, and fork a conversation from any point.
 - **Assistants** with their own system prompt, model, parameters, preset messages, regex replacement and template variables such as `{{model_name}}` and `{{cur_datetime}}`.
 - **Memory**, per assistant or shared across assistants, with recent-chat references and the current time injected after a long pause.
@@ -116,18 +114,14 @@ Rikkahub Desktop is a desktop client rebuilt from the RikkaHub Android app. It r
 
 ### 🧠 Models and providers
 
-<!-- ![Provider settings](docs/screenshots/providers.png) -->
-
 - **Native protocols**: OpenAI Chat Completions and Responses, Anthropic Messages, Google Gemini and the Gemini Interactions API. Any OpenAI-compatible endpoint works, including local models served by [Ollama][ollama], [LM Studio][lmstudio] or [llama.cpp][llamacpp].
 - **Many providers**: OpenAI / Anthropic / Google Gemini, plus any OpenAI-compatible API.
-- **Subscription sign-in** instead of an API key: ChatGPT, Claude Pro / Max, SuperGrok / X Premium, GitHub Copilot and Kimi Code. Tokens refresh automatically. Claude subscriptions work in workspace sessions only.
+- **Subscription sign-in** instead of an API key: ChatGPT, Claude Pro / Max, SuperGrok / X Premium, GitHub Copilot and Kimi Code, with multi-account support, live model discovery and automatic token refresh. Claude subscriptions work in workspace sessions only.
 - **Local models** through Ollama, LM Studio or the llama.cpp server: point an OpenAI-compatible provider at the local address, such as `http://localhost:11434/v1` for Ollama.
 - **Cache optimization**: several caching measures that save you tokens.
-- **Seven reasoning levels** from *Off* to *Max*, mapped to each provider's own parameters.
+- **Adaptive reasoning and metadata**: automatically detects each model's reasoning levels and context limit, mapped to each provider's own parameters, with built-in balance and subscription quota probes.
 
 ### 🛠️ Workspace sessions
-
-<!-- ![A workspace session with a diff and terminal output](docs/screenshots/workspace.png) -->
 
 Workspace sessions are powered by [Pi][pi], an open-source coding agent. Open a project folder, or use the default folder that Rikkahub Desktop manages, and Pi reads, writes and runs code in it.
 
@@ -156,10 +150,10 @@ Workspace sessions sit in the same library as your chats, and Rikkahub Desktop s
 
 ### 🔍 Search, voice and images
 
-- **20 web-search services**, including Tavily, Exa, Brave, Perplexity, Jina, Firecrawl, SearXNG, custom JS, …
+- **19 web-search services**, including Tavily, Exa, Brave, Perplexity, Jina, Firecrawl, SearXNG, custom JS, …
 - **Multiple keys per service**: when a key is rejected or runs out of quota, the next one takes over automatically.
 - **Text to speech** with 12 engines, plus real-time speech recognition and a hands-free voice mode.
-- **Image generation and editing** with OpenAI-style image APIs and Google Imagen, plus a gallery.
+- **Image generation and editing**: generate and refine images directly inside chats and workspaces, or use the dedicated Studio workbench and library with multi-provider protocols, reference images and inpainting.
 - **Attachments**: images, PDF, DOCX, PPTX and EPUB. Models without vision input can fall back to an OCR model.
 
 ### 💾 Data and backup
@@ -170,9 +164,7 @@ Workspace sessions sit in the same library as your chats, and Rikkahub Desktop s
 
 ### 🖥️ Desktop experience
 
-<!-- ![Settings](docs/screenshots/settings.png) -->
-
-- Color themes (Claude / Mono / Vermillion / your own) + 🌙 dark mode.
+- 9 built-in light and dark themes, custom color themes, and a custom wallpaper engine.
 - Multiple tabs, with side-by-side split view.
 - Customizable keyboard shortcuts.
 - System proxy by default, with manual and direct modes, a bypass list and a custom User-Agent.
@@ -240,27 +232,48 @@ Each release also has `Rikkahub_<version>_portable.zip`. Unzip it and run `rikka
 
 ### Linux
 
-Each release has `Rikkahub_<version>_linux_x64.tar.gz`, a self-contained binary plus the web UI:
+Rikkahub Desktop provides both a native Tauri v2 desktop GUI client and a zero-GUI headless server for Linux x64.
+
+**Debian / Ubuntu / Mint installer:** download `Rikkahub_<version>_amd64.deb` from the [latest release][releases-latest] and install it:
+
+```bash
+sudo apt install ./Rikkahub_<version>_amd64.deb
+```
+
+This installs the native desktop app into `/opt/rikkahub-desktop/`, registers the application-menu icon and the `rikkahub` / `rikkahub-server` commands, and keeps user data in `~/.local/share/rikkahub-desktop/`. Launch **RikkaHub** from your app menu or run `rikkahub`.
+
+**Portable archive:** works on any Linux x64 distribution. Extract `Rikkahub_<version>_linux_x64.tar.gz` and run either mode directly:
 
 ```bash
 tar xzf Rikkahub_<version>_linux_x64.tar.gz
-cd rikkahub-pc
-./rikkahub-pc            # serves http://localhost:17455 and opens it; data goes to ./pc-data/
+cd rikkahub-app
+
+# Native desktop GUI client; data goes to ./pc-data/
+./rikkahub
+./install-desktop.sh     # register an application-menu launcher icon; pass --uninstall to remove
+
+# Headless server / NAS; serves http://localhost:17455 without GUI libraries
+./rikkahub-server --no-open
 ```
 
-On a headless server, add `--no-open`. For LAN access, use `--host 0.0.0.0` and set `--password` (see [Command-line options](#command-line-options)). The Linux build updates itself in place: the new version replaces the files in the same folder and takes effect after a restart.
+For LAN access in headless mode, add `--host 0.0.0.0` and set `--password` (see [Command-line options](#command-line-options)). The portable `tar.gz` build updates itself in place; `.deb` installs are upgraded through `apt`.
 
-A few features call system tools. Missing ones are listed at startup, and the rest of the app works without them.
+Runtime system packages:
 
 | Package | Used for |
 | :-- | :-- |
-| `espeak-ng` | System text to speech |
-| `xclip` (X11) or `wl-clipboard` (Wayland) | The clipboard tool |
-| `unzip`, `zip` | Backup export and restore, skill import from ZIP |
+| `libwebkit2gtk-4.1` & `libgtk-3` | Native desktop GUI window (`./rikkahub`; not needed for `./rikkahub-server`) |
+| `libayatana-appindicator3` (optional) | System tray icon (without it, the app still runs and closes cleanly on window exit) |
+| `espeak-ng` (optional) | System text to speech |
+| `xclip` (X11) or `wl-clipboard` (Wayland) (optional) | The clipboard tool |
+| `unzip`, `zip` (optional) | Backup export and restore, skill import from ZIP |
 
 ```bash
-sudo apt install espeak-ng xclip unzip zip    # Debian / Ubuntu
-sudo dnf install espeak-ng xclip unzip zip    # Fedora / RHEL
+# Debian / Ubuntu
+sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1 espeak-ng xclip unzip zip
+
+# Fedora / RHEL
+sudo dnf install webkit2gtk4.1 libayatana-appindicator-gtk3 espeak-ng xclip unzip zip
 ```
 
 ### Docker
@@ -294,7 +307,7 @@ services:
 
 Then open `http://localhost:8080`.
 
-- **Tags** follow releases (`v2.0.0-preview-v5`, …), `latest` is the newest release and `main` tracks the main branch. Images are signed with cosign.
+- **Tags** follow releases (`v2.0.0-preview-v7`, …), `latest` is the newest release and `main` tracks the main branch. Images are signed with cosign.
 - **To update**, pull the new image and recreate the container. The in-app updater is disabled in containers.
 - **Proxy** settings come from the container's `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables.
 - `unzip` and `zip` are included. Clipboard and system speech are not available in a headless container.
@@ -367,6 +380,7 @@ For macOS source development and local builds, see [the macOS build guide](docs/
 | `--password <pw>` | `RIKKAHUB_PASSWORD` | none | Access password for the web UI and API. |
 | `--no-open` | | opens the browser | Don't open a browser window at startup. |
 | | `RIKKAHUB_PC_DATA_DIR` | `pc-data/` next to the binary | Data folder. |
+| | `RIKKAHUB_MODEL_IDLE_TIMEOUT_MS` | `600000` | Model HTTP header & stream idle timeout in ms (`5000`–`2147483647`, or `0` / `disabled` to turn off). |
 | | `RIKKAHUB_ANALYTICS` | on in release builds | `0` turns off anonymous usage statistics. |
 
 <div align="right">
@@ -381,7 +395,7 @@ For macOS source development and local builds, see [the macOS build guide](docs/
   requests go directly from your machine, or through the proxy you set, to the providers you configure.
 - **Other network requests.** Update checks query GitHub, model metadata such as context limits comes from
   [models.dev](https://models.dev) at most once a day, the plugin marketplace queries the npm registry, and
-  search-result favicons and Mermaid previews load from public services.
+  link and search-result favicons load from public services. Mermaid diagrams render completely offline.
 - **Anonymous active-user statistics.** Release builds send a small request at startup and every 10 minutes with a random
   device ID, the app version, the OS and daily counters such as messages sent, active minutes and failed requests.
   No conversation content, prompts, model names or file names are collected. Set `RIKKAHUB_ANALYTICS=0` to turn it
@@ -406,10 +420,10 @@ For macOS source development and local builds, see [the macOS build guide](docs/
 ```mermaid
 flowchart LR
   subgraph Shell["Desktop shell (Tauri v2, Rust)"]
-    W["WebView2 window"]
+    W["WebView2 / WebKitGTK window"]
   end
   W -- "HTTP + SSE<br/>localhost:17455" --> S
-  B["Browser<br/>(Linux / Docker)"] -- "HTTP + SSE" --> S
+  B["Browser<br/>(Portable / Headless / Docker)"] -- "HTTP + SSE" --> S
   subgraph S["rikkahub-pc (single Bun executable)"]
     API["API, SSE and static UI"] --> O["Conversation orchestrator"]
     O --> C["Chat engine"]
@@ -427,7 +441,7 @@ flowchart LR
 
 - **One executable**: `bun build --compile` packs the backend and the Bun runtime into a single file. The React UI
   is served from the `web-ui/` folder next to it, so the same binary serves the desktop window, a browser or a
-  container. On Windows, a small Tauri shell starts it as a sidecar and owns the window, tray and installer.
+  container. On Windows and Linux, a small Tauri shell starts it as a sidecar and owns the window and tray, with a native NSIS installer on Windows.
 - **Engines behind a contract**: The orchestrator talks to engines only through a JSON-serializable contract: start a
   turn, stream events, request approval, load and append session entries. The chat engine runs in process; Pi and
   its plugins run in an engine host process that a supervisor starts on demand, health-checks every 2 seconds,
@@ -447,7 +461,7 @@ flowchart LR
 | Layer | Technology |
 | :-- | :-- |
 | Runtime and build | [Bun][bun] 1.4 (`bun build --compile`), TypeScript (strict) |
-| Desktop shell | [Tauri v2][tauri], Rust, NSIS installer, WebView2 |
+| Desktop shell | [Tauri v2][tauri], Rust, WebView2 / WebKitGTK, NSIS installer |
 | Frontend | [React 19][react], [React Router 7][react-router] (SPA mode), [Tailwind CSS v4][tailwind], [shadcn/ui][shadcn], [Zustand][zustand], [TanStack Query][tanstack-query] |
 | Rendering | [Streamdown][streamdown], [Shiki][shiki], [KaTeX][katex], Mermaid |
 | Storage | `bun:sqlite` with FTS5 (trigram) |
@@ -476,7 +490,7 @@ rikkahub-desktop/
 │   ├── pi-engine/          #   the Pi driver and the glue over Pi's sources
 │   ├── subprocess-engine/  #   engine host process: channel, framing, handshake, supervisor
 │   └── scripts/            #   smoke tests and build scripts
-├── web-ui/                 # React 19 single-page app; src-tauri/ is the Windows desktop shell
+├── web-ui/                 # React 19 single-page app; src-tauri/ is the Windows & Linux desktop shell
 ├── pi/                     # pinned Pi sources (not in this repository; restore as shown below)
 ├── pi-patches/             # this project's patches to Pi
 ├── pi-model-data/          # offline snapshot of Pi's built-in model catalog
@@ -526,7 +540,7 @@ Workspace sessions run in an engine host process that the main program starts on
 
 ### Checks and tests
 
-The tests need `pc-server/assets/bash-bundle.tar.gz`, the Windows bash archive, which is not checked in. On Windows, build it from your Git for Windows install with `cd pc-server && bun run build:bash-bundle` (`bun run compile` does this too). On Linux and macOS a placeholder is enough: `echo dummy > pc-server/assets/bash-bundle.tar.gz`.
+The tests need `pc-server/assets/bash-bundle.tar.gz`, the Windows bash archive, which is not checked in. On Windows, build it from your Git for Windows install with `cd pc-server && bun run build:bash-bundle` (`bun run compile` does this too). On Linux and macOS, run `cd pc-server && bun run scripts/ensure-bash-bundle-stub.ts` to create a placeholder (`compile:linux` runs this automatically).
 
 ```bash
 (cd pc-server && bun run typecheck && bun test)
@@ -571,7 +585,11 @@ If the build cannot find MSVC's `link.exe` (Git Bash ships its own `link`) or fa
 cd web-ui && bun run build                  # builds the UI and copies it to dist/web-ui/
 cd ../pc-server && bun run compile          # → dist/rikkahub-pc.exe, and syncs icons/ and fonts/
 
-# Linux binary
+# Linux native desktop + headless server archive and Debian/Ubuntu .deb package
+bash web-ui/src-tauri/build-linux.sh        # → dist/rikkahub-app/ and dist/Rikkahub_<version>_linux_x64.tar.gz
+bash packaging/deb/build-deb.sh             # → dist/Rikkahub_<version>_amd64.deb
+
+# Linux standalone headless server binary only (no Rust/GTK toolchain required)
 cd web-ui && bun run build
 cd ../pc-server && bun run compile:linux    # → dist/rikkahub-pc
 
@@ -585,7 +603,7 @@ docker build -t rikkahub .
 ### Versioning and releases
 
 - **The version number** appears in four places: `pc-server/updates/index.ts`, `web-ui/src-tauri/tauri.conf.json`, `web-ui/src-tauri/Cargo.toml` and the About page. `cd pc-server && bun run version:bump <version>` changes all four, and CI checks that they agree. The version pointer in `dist/latest.txt` is updated by hand.
-- **Pushing a `v*.*.*` tag** makes GitHub Actions build the Linux `tar.gz`, attach it to the matching Release, and publish the Docker image. The Windows installer and portable build are made locally and uploaded to the same Release.
+- **Pushing a `v*.*.*` tag** makes GitHub Actions build the Linux `tar.gz` and `.deb` packages, attach them to the matching Release, and publish the Docker image. The Windows installer and portable build are made locally and uploaded to the same Release.
 - **In-app updates** find release assets by file name (`Rikkahub_<tag>_x64-setup.exe`, `Rikkahub_<tag>_linux_x64.tar.gz`), so do not rename them when uploading.
 
 ### Maintaining Pi
@@ -641,7 +659,7 @@ so we can agree on the approach.
 
 - [RikkaHub][rikkahub] by [RE][re-ovo], the Android app whose product design and brand this project is built on.
 - [Pi][pi] by Mario Zechner, the coding agent behind workspace sessions.
-- [@karuboniru](https://github.com/karuboniru) for the Linux port and Docker support, and every contributor and
+- [@karuboniru](https://github.com/karuboniru) for the Linux port and Docker support, [@DeepslateQAQ](https://github.com/DeepslateQAQ) for the initial Linux Tauri desktop contribution, and every contributor and
   community packager listed above.
 - [LobeHub Icons](https://github.com/lobehub/lobe-icons) for the provider and model logos.
 

@@ -19,12 +19,14 @@ import {
   Send,
   Sparkles,
   Video,
+  WandSparkles,
   Wrench,
   X,
 } from "lucide-react";
 
 import Markdown from "~/components/markdown/markdown";
 import { HighlightedCode } from "~/components/markdown/code-block";
+import { SiteFavicon } from "~/components/ui/site-favicon";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { DetailDrawer } from "~/components/detail-drawer";
@@ -43,6 +45,7 @@ import {
   serializeAskUserAnswer,
   type AskUserQuestion,
 } from "@server/tools/ask-user";
+import { GENERATE_IMAGE_TOOL_NAME } from "@server/tools/generate-image-contract";
 
 import { ControlledChainOfThoughtStep } from "../chain-of-thought";
 import {
@@ -51,15 +54,19 @@ import {
   workspaceReadTitle,
   workspaceReconTitle,
 } from "./workspace-tool-part";
+import { useClickActivatedScroll } from "~/hooks/use-click-activated-scroll";
 import { useToolElapsedSeconds } from "~/hooks/use-elapsed-since";
 import { AudioPart as AudioPartRenderer } from "./audio-part";
 import { PluginSourceLink, PluginSourceTag, PluginVetoNotice, readToolAttribution } from "./plugin-attribution";
 import { ImagePart as ImagePartRenderer } from "./image-part";
 import { VideoPart as VideoPartRenderer } from "./video-part";
+import { DenyReasonDialog } from "../deny-reason-dialog";
 
 interface ToolPartProps {
   tool: UIToolPart;
   loading?: boolean;
+  /** 工作区高频多步紧凑模式：除联网搜索与失败/否决诊断外，其余常规工具与已归档问答默认保持单行。 */
+  compact?: boolean;
   /** 域3-1 耗时计时基准(消息级,由 message-part.tsx 统一透传)。 */
   messageCreatedAt?: string;
   messageFinishedAt?: string | null;
@@ -86,6 +93,7 @@ const TOOL_NAMES = {
   CLIPBOARD: "clipboard_tool",
   ASK_USER: "ask_user",
   USE_SKILL: "use_skill",
+  GENERATE_IMAGE: GENERATE_IMAGE_TOOL_NAME,
 } as const;
 
 const MEMORY_ACTIONS = {
@@ -132,20 +140,7 @@ function domainFromUrl(targetUrl: string) {
   }
 }
 
-function faviconUrl(targetUrl: string) {
-  const domain = domainFromUrl(targetUrl);
-  return domain ? `https://icons.duckduckgo.com/ip3/${encodeURIComponent(domain)}.ico` : "";
-}
-
-function googleFaviconUrl(targetUrl: string) {
-  const domain = domainFromUrl(targetUrl);
-  return domain
-    ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`
-    : "";
-}
-
 function SearchFavicon({
-  icon,
   url,
   className,
 }: {
@@ -153,51 +148,14 @@ function SearchFavicon({
   url: string;
   className?: string;
 }) {
-  const candidates = React.useMemo(
-    () =>
-      [icon, faviconUrl(url), googleFaviconUrl(url)].filter((item): item is string =>
-        Boolean(item),
-      ),
-    [icon, url],
-  );
-  const [index, setIndex] = React.useState(0);
-  const domain = domainFromUrl(url);
-
-  React.useEffect(() => {
-    setIndex(0);
-  }, [url, icon]);
-
-  // Always render the favicon on a small white tile so dark-on-dark logos (GitHub octocat,
-  // mcpservers.org, etc.) stay legible when the user is on a dark theme. Without this the
-  // black square that ships in the actual favicon disappears into the dark message card.
-  if (candidates[index]) {
-    return (
-      <span
-        className={cn(
-          "inline-flex items-center justify-center overflow-hidden rounded bg-white p-[2px]",
-          className,
-        )}
-      >
-        <img
-          alt=""
-          className="h-full w-full object-contain"
-          src={candidates[index]}
-          onError={() => setIndex((current) => current + 1)}
-        />
-      </span>
-    );
-  }
-
   return (
     <span
       className={cn(
-        "inline-flex items-center justify-center overflow-hidden rounded bg-muted",
+        "inline-flex shrink-0 items-center justify-center overflow-hidden rounded bg-[var(--ds-surface-elevated)]",
         className,
       )}
     >
-      <span className="flex h-full w-full items-center justify-center text-micro font-semibold text-muted-foreground">
-        {(domain[0] ?? "?").toUpperCase()}
-      </span>
+      <SiteFavicon urlOrDomain={url} className="size-[76%]" />
     </span>
   );
 }
@@ -291,6 +249,7 @@ function getToolIcon(toolName: string, action?: string) {
 
   if (toolName === TOOL_NAMES.ASK_USER) return MessageCircleQuestion;
   if (toolName === TOOL_NAMES.USE_SKILL) return Sparkles;
+  if (toolName === TOOL_NAMES.GENERATE_IMAGE) return WandSparkles;
 
   return Wrench;
 }
@@ -318,7 +277,10 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
     return query ? t("tool_part.search_web_with_query", { query }) : t("tool_part.search_web");
   }
 
-  if (toolName === TOOL_NAMES.SCRAPE_WEB) return t("tool_part.scrape_web");
+  if (toolName === TOOL_NAMES.SCRAPE_WEB) {
+    const url = getStringField(args, "url")?.trim() ?? "";
+    return url ? t("tool_part.scrape_web_with_url", { url }) : t("tool_part.scrape_web");
+  }
   if (toolName === TOOL_NAMES.GET_TIME_INFO) return t("tool_part.get_time_info");
 
   if (toolName === TOOL_NAMES.CLIPBOARD) {
@@ -327,6 +289,12 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
   }
 
   if (toolName === TOOL_NAMES.ASK_USER) return t("tool_part.ask_user_title");
+  if (toolName === TOOL_NAMES.GENERATE_IMAGE) {
+    const prompt = getStringField(args, "prompt")?.trim();
+    return prompt
+      ? t("tool_part.generate_image_with_prompt", { prompt })
+      : t("tool_part.generate_image_title");
+  }
 
   if (toolName === TOOL_NAMES.USE_SKILL) {
     const skillName = getStringField(args, "name");
@@ -350,17 +318,45 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
 // 正文代码块的卡片/头部/按钮;字符串是自然语言/命令输出,素色等宽即可。
 // 紧凑字号经 preClassName 落在 pre 本体(12px,同改造前 text-xs)。
 function JsonBlock({ value, maxHeightClass = "max-h-64" }: { value: unknown; maxHeightClass?: string }) {
+  const gated = maxHeightClass !== "max-h-none";
+  const { scrollActive, containerProps, bodyActivateProps } = useClickActivatedScroll({
+    enabled: gated,
+  });
+  const scrollClass = !gated
+    ? "overflow-y-auto"
+    : scrollActive
+      ? "styled-scrollbar overflow-y-auto overscroll-contain [scrollbar-gutter:stable]"
+      : "overflow-hidden [scrollbar-gutter:stable]";
   if (typeof value !== "string") {
     return (
-      <div className={cn("overflow-y-auto rounded-md border bg-muted/30", maxHeightClass)}>
-        <HighlightedCode code={toJsonString(value)} language="json" wrapLines preClassName="!text-xs" />
+      <div
+        {...(gated ? containerProps : undefined)}
+        {...(gated ? bodyActivateProps : undefined)}
+        className={cn("min-w-0 max-w-full rounded-md border bg-muted/30", scrollClass, maxHeightClass)}
+      >
+        <HighlightedCode
+          code={toJsonString(value)}
+          language="json"
+          wrapLines
+          scrollable={false}
+          preClassName="!text-xs"
+        />
       </div>
     );
   }
   return (
-    <pre className={cn("overflow-y-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 font-mono text-xs", maxHeightClass)}>
-      {value}
-    </pre>
+    <div {...(gated ? containerProps : undefined)} className="min-w-0 max-w-full">
+      <pre
+        {...(gated ? bodyActivateProps : undefined)}
+        className={cn(
+          "whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 font-mono text-xs",
+          scrollClass,
+          maxHeightClass,
+        )}
+      >
+        {value}
+      </pre>
+    </div>
   );
 }
 
@@ -539,6 +535,7 @@ interface AskUserToolStep {
 function AskUserToolStep({
   tool,
   loading,
+  compact = false,
   messageCreatedAt,
   messageFinishedAt,
   awaitingApproval,
@@ -547,7 +544,8 @@ function AskUserToolStep({
   isLast,
 }: ToolPartProps) {
   const { t } = useTranslation("message");
-  const [expanded, setExpanded] = React.useState(true);
+  const [userExpanded, setUserExpanded] = React.useState<boolean | null>(null);
+  const expanded = userExpanded ?? !compact;
 
   const args = React.useMemo(() => safeJsonParse(tool.input), [tool.input]);
   const questions = React.useMemo<AskUserQuestion[]>(() => {
@@ -693,7 +691,13 @@ function AskUserToolStep({
                   }
                   className="text-sm"
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && anyAnswered) {
+                    if (
+                      e.key === "Enter" &&
+                      !e.shiftKey &&
+                      !e.altKey &&
+                      !e.nativeEvent.isComposing &&
+                      anyAnswered
+                    ) {
                       e.preventDefault();
                       handleSubmit();
                     }
@@ -728,7 +732,7 @@ function AskUserToolStep({
   return (
     <ControlledChainOfThoughtStep
       expanded={expanded}
-      onExpandedChange={setExpanded}
+      onExpandedChange={setUserExpanded}
       isFirst={isFirst}
       isLast={isLast}
       active={loading}
@@ -756,9 +760,10 @@ function AskUserToolStep({
   );
 }
 
-export function ToolPart({
+export const ToolPart = React.memo(function ToolPart({
   tool,
   loading = false,
+  compact = false,
   messageCreatedAt,
   messageFinishedAt,
   awaitingApproval,
@@ -771,6 +776,7 @@ export function ToolPart({
       <AskUserToolStep
         tool={tool}
         loading={loading}
+        compact={compact}
         messageCreatedAt={messageCreatedAt}
         messageFinishedAt={messageFinishedAt}
         awaitingApproval={awaitingApproval}
@@ -782,7 +788,6 @@ export function ToolPart({
   }
 
   const { t } = useTranslation("message");
-  const [expanded, setExpanded] = React.useState(true);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
 
   const args = React.useMemo(() => safeJsonParse(tool.input), [tool.input]);
@@ -829,18 +834,22 @@ export function ToolPart({
     return null;
   }, [tool.output]);
 
+  const showMemoryPreview =
+    !compact &&
+    tool.toolName === TOOL_NAMES.MEMORY &&
+    (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) &&
+    Boolean(getStringField(outputContent, "content"));
+  const showMediaPreview = !compact && hasMediaOutput;
+
   const hasExtraContent =
-    (tool.toolName === TOOL_NAMES.MEMORY &&
-      (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) &&
-      Boolean(getStringField(outputContent, "content"))) ||
+    showMemoryPreview ||
     (tool.toolName === TOOL_NAMES.SEARCH_WEB &&
       (Boolean(getStringField(outputContent, "answer")) ||
         getArrayField(outputContent, "items").length > 0)) ||
-    (tool.toolName === TOOL_NAMES.SCRAPE_WEB && Boolean(getStringField(args, "url"))) ||
     isDenied ||
     veto !== null ||
     mcpFailure !== null ||
-    hasMediaOutput;
+    showMediaPreview;
 
   const canOpenDrawer = isPending || isExecuted;
   const Icon = getToolIcon(tool.toolName, memoryAction);
@@ -855,19 +864,20 @@ export function ToolPart({
     await onToolApproval(tool.toolCallId, true, "");
   };
 
-  const handleDeny = async (event: React.MouseEvent<HTMLButtonElement>) => {
+  // 拒绝理由用应用内弹窗(与工作区工具卡同一个):原生 prompt 的标题栏写着「localhost 显示」。
+  const [denyDialogOpen, setDenyDialogOpen] = React.useState(false);
+  const handleDeny = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     if (!onToolApproval) return;
-    const reason = window.prompt(t("tool_part.deny_reason_prompt"), "");
-    if (reason === null) return;
-    await onToolApproval(tool.toolCallId, false, reason);
+    setDenyDialogOpen(true);
   };
 
   return (
     <>
       <ControlledChainOfThoughtStep
-        expanded={expanded}
-        onExpandedChange={setExpanded}
+        expanded={drawerOpen}
+        onExpandedChange={setDrawerOpen}
+        contentVisible={hasExtraContent}
         isFirst={isFirst}
         isLast={isLast}
         active={loading}
@@ -899,8 +909,7 @@ export function ToolPart({
       >
         {hasExtraContent && (
           <div className="space-y-1">
-            {tool.toolName === TOOL_NAMES.MEMORY &&
-              (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) && (
+            {showMemoryPreview && (
                 <div className="line-clamp-3 text-muted-foreground text-xs">
                   {getStringField(outputContent, "content")}
                 </div>
@@ -927,12 +936,6 @@ export function ToolPart({
                 </>
               )}
 
-            {tool.toolName === TOOL_NAMES.SCRAPE_WEB && getStringField(args, "url") && (
-              <div className="line-clamp-2 text-muted-foreground text-xs">
-                {getStringField(args, "url")}
-              </div>
-            )}
-
             {isDenied && (
               <div className="text-destructive text-xs">
                 {deniedReason
@@ -955,7 +958,7 @@ export function ToolPart({
               </div>
             )}
 
-            {hasMediaOutput && (
+            {showMediaPreview && (
               <div className="flex flex-wrap gap-1">
                 {tool.output.map((part, i) => {
                   if (part.type === "image") {
@@ -1064,9 +1067,17 @@ export function ToolPart({
           </div>
         )}
       </DetailDrawer>
+      {/* 只在等待审批(或弹窗开着)时挂:长会话里每张历史工具卡都常驻一个 Dialog 是白付的开销。 */}
+      {isPending || denyDialogOpen ? (
+        <DenyReasonDialog
+          open={denyDialogOpen}
+          onOpenChange={setDenyDialogOpen}
+          onConfirm={(reason) => void onToolApproval?.(tool.toolCallId, false, reason)}
+        />
+      ) : null}
     </>
   );
-}
+});
 
 /**
  * 顶层"等待用户授权"卡片。任何处于 pending 状态的工具（ask_user 或
@@ -1142,11 +1153,10 @@ export function PendingToolAttentionCard({
     await onToolApproval(tool.toolCallId, true, "", undefined, alwaysAllowInSession || undefined);
   };
 
-  const handleDeny = async () => {
+  const [denyDialogOpen, setDenyDialogOpen] = React.useState(false);
+  const handleDeny = () => {
     if (!onToolApproval) return;
-    const reason = window.prompt(t("tool_part.deny_reason_prompt"), "");
-    if (reason === null) return;
-    await onToolApproval(tool.toolCallId, false, reason);
+    setDenyDialogOpen(true);
   };
 
   const argsPreview = (() => {
@@ -1211,6 +1221,11 @@ export function PendingToolAttentionCard({
           {t("tool_part.pending_approve")}
         </Button>
       </div>
+      <DenyReasonDialog
+        open={denyDialogOpen}
+        onOpenChange={setDenyDialogOpen}
+        onConfirm={(reason) => void onToolApproval?.(tool.toolCallId, false, reason)}
+      />
     </div>
   );
 }

@@ -30,6 +30,8 @@
 // DropdownMenu 包着的复杂复合体;这里零依赖、不碰行内部结构,表面积最小。
 import * as React from "react";
 
+import { MOTION_DURATION_MS, prefersReducedMotion } from "~/lib/motion";
+
 /** 拖拽会话的 DOM 侧状态(不动 React 状态:60fps 的指针事件里 setState 会掉帧)。 */
 type DragSession = {
   /** 被拖行的元素。 */
@@ -44,8 +46,7 @@ type DragSession = {
   current: number;
   /** 起拖 Y,被拖行位移 = clientY - startY。 */
   startY: number;
-  /** 槽位几何:首行槽位相对列表容器的偏移(恒定),与行步长(行高+间距)。 */
-  slotOffset: number;
+  /** 行步长(行高+间距)。 */
   slotStep: number;
   /** 松手时的提交回调(由起拖入口注入)。 */
   onCommit: (from: number, to: number) => void;
@@ -175,7 +176,7 @@ export function startRowDrag(event: React.PointerEvent, onCommit: (from: number,
   // 阈值内不动 DOM:先挂监听,越过 6px 才正式起拖(点一下把手 = 普通点击)。
   // 6px 对齐成熟库的起拖激活距离(dnd-kit PointerSensor distance 5~8):给「点按」
   // 留足容错,避免一碰把手就觉得「已经开始换位了」。
-  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reduced = prefersReducedMotion();
   const startY = event.clientY;
   let started = false;
 
@@ -196,8 +197,10 @@ export function startRowDrag(event: React.PointerEvent, onCommit: (from: number,
     session = null;
     if (!s) return;
     const toIndex = s.current;
+    const beforeTop = s.dragEl.getBoundingClientRect().top;
     // 提交前的收尾:被拖行还在原布局位上浮着,兄弟行也让着位。先按投影把 DOM 摆到
-    // 最终顺序再清 transform——落定画面与松手瞬间的投影一致,无二次动画。
+    // 最终顺序再清 transform——落定画面与松手瞬间的投影一致;若松手时被拖行偏离目标
+    // 槽位中心,用短距离 FLIP 滑落进槽位(WAAPI 不污染内联 style,可随时打断)。
     if (commit && toIndex !== s.from) {
       const visible = s.rows.filter((r) => r !== s.dragEl);
       const anchor = visible[toIndex] ?? null;
@@ -205,6 +208,14 @@ export function startRowDrag(event: React.PointerEvent, onCommit: (from: number,
       else list.appendChild(s.dragEl);
     }
     s.cleanup();
+    const afterTop = s.dragEl.getBoundingClientRect().top;
+    const settleDelta = beforeTop - afterTop;
+    if (!reduced && Math.abs(settleDelta) > 1 && typeof s.dragEl.animate === "function") {
+      s.dragEl.animate(
+        [{ transform: `translateY(${settleDelta}px)` }, { transform: "translateY(0)" }],
+        { duration: MOTION_DURATION_MS.fast, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+      );
+    }
     if (commit && toIndex !== s.from) onCommit(s.from, toIndex);
   };
   const onUp = () => finish(true);
@@ -219,7 +230,6 @@ export function startRowDrag(event: React.PointerEvent, onCommit: (from: number,
     // 行步长 = 相邻行 top 差(含 space-y 间距);只有一行时无换位可言,step 取 0
     // 让判定恒为 0/len,行为退化为无操作。
     const step = nextRect ? nextRect.top - firstRect.top : 0;
-    const slotOffset = firstRect.top - list.getBoundingClientRect().top;
     const s: DragSession = {
       dragEl: row,
       list,
@@ -227,7 +237,6 @@ export function startRowDrag(event: React.PointerEvent, onCommit: (from: number,
       from,
       current: from,
       startY: clientY,
-      slotOffset,
       slotStep: step,
       onCommit,
       scroller,
@@ -236,7 +245,6 @@ export function startRowDrag(event: React.PointerEvent, onCommit: (from: number,
     };
     session = s;
     row.classList.add(DRAGGING_CLASS);
-    if (reduced) row.classList.add("rk-drag-instant");
     for (const other of rows) {
       if (other !== row) other.classList.add(SHIFTING_CLASS);
     }
@@ -247,7 +255,7 @@ export function startRowDrag(event: React.PointerEvent, onCommit: (from: number,
     document.body.style.userSelect = "none";
     s.cleanup = () => {
       cancelAnimationFrame(s.scrollRaf);
-      row.classList.remove(DRAGGING_CLASS, "rk-drag-instant");
+      row.classList.remove(DRAGGING_CLASS);
       row.style.translate = "";
       for (const other of rows) {
         other.classList.remove(SHIFTING_CLASS);

@@ -1,6 +1,7 @@
 // server-main.ts — 主程序(进程角色 server):数据目录锁、端口绑定、路由分发。入口 server.ts 认出角色后才动态
 // 加载本文件(foundation/process-roles.ts)。
 import { dataDir, statePath, uiOriginRecordPath } from "./foundation/paths";
+import { consumeParentShellPid, startParentShellWatchdog } from "./foundation/parent-watchdog";
 import { RUNNING_IN_CONTAINER } from "./foundation/platform";
 import { setActualServingPort } from "./foundation/net";
 import { bindFirstUsable, DESKTOP_DEFAULT_PORT, defaultPreferredPort, isLoopbackHostname, planBindAttempts, resolveListenHostnames, stopListeners, uiOrigin } from "./foundation/port-binding";
@@ -20,7 +21,7 @@ import { routeStatic } from "./api/static";
 import { routeApi } from "./api/router";
 import { hasProxyForwardHeaders, isLoopbackAddress, markRequestNetworkContext } from "./api/net-context";
 import { loadModelsDev, modelsDevCache } from "./inference-engine/providers";
-import { backfillModelDisplayNames } from "./model-providers/display-names";
+import { backfillModelCapabilities, backfillModelDisplayNames } from "./model-providers/display-names";
 import { beginConversationShutdown, checkpointConversationsDb, flushConvDirtyNow, getConversation, persistConversation } from "./conversations";
 
 import process from "node:process";
@@ -63,7 +64,9 @@ function abortStartup(code: number, message: string, logLine = message): never {
 }
 
 // The desktop owner contract belongs only to this sidecar, not commands it spawns.
+// macOS validates strict PPID identity (lifecycle.ts); other Unix hosts use parent-watchdog.ts.
 const expectedDesktopParent = (() => {
+  if (process.platform !== "darwin") return null;
   try {
     const parent = desktopParentPid();
     delete process.env.RIKKAHUB_PARENT_PID;
@@ -73,6 +76,7 @@ const expectedDesktopParent = (() => {
     process.exit(1);
   }
 })();
+const parentShellPid = process.platform === "darwin" ? null : consumeParentShellPid();
 // 1-5/R1-1:dataDir 单实例互斥必须先于绑端口——若后到实例先绑了端口再发现锁被占,
 // 壳已拿到端口标记并导航,只会看到一扇死窗口。锁是纯文件操作,不拖慢端口标记。
 // bootstrap(状态装载+迁移链)则移到 Bun.serve 之后异步执行,见文件尾。
@@ -259,7 +263,7 @@ function serveOn(hostname: string, port: number) {
         }
         // origin 接力落地判定(内部只对桌面 origin 的 document 请求有副作用,其余 no-op):
         // 写落脚点记录,接力待取数据匹配凭证时返回注入 index.html <head> 的数据块。
-        return await routeStatic(url, originRelay.noteDocumentLanding(request, url));
+        return await routeStatic(url, originRelay.noteDocumentLanding(request, url), request);
       } catch (err) {
         console.error(err);
         // 9-1:此前只进 stdout(Tauri release 下无处可看)。请求方拿到 500,
@@ -433,9 +437,14 @@ void (async () => {
   // R1-13:数据目录卫生(超龄 corrupt 隔离、过时安装包、化石快照、孤儿附件统计)。
   // 就绪后台执行,内部自捕获,绝不影响运行。
   runBackgroundTask(() => runDataDirHygiene(serverWork.signal));
-  // 懒加载 models.dev 模型目录(用于 context window 显示)。fire-and-forget,失败不影响启动。
-  // 加载完成后回填模型官方显示名(只认领还顶着裸 id 的行,幂等;见 display-names.ts)。
-  runBackgroundTask(() => loadModelsDev().then(() => backfillModelDisplayNames(modelsDevCache)));
+  // 懒加载 models.dev 模型目录(用于 context window 显示与模型事实合成)。fire-and-forget,失败不影响启动。
+  // 加载完成后幂等回填官方显示名及首启/新增模型的推理、工具、视觉能力(严格尊重用户显式关闭项)。
+  runBackgroundTask(() =>
+    loadModelsDev().then(() => {
+      backfillModelDisplayNames(modelsDevCache);
+      backfillModelCapabilities(modelsDevCache);
+    }),
+  );
   console.log("Press Ctrl+C to stop RikkaHub PC.");
 
   // Start anonymous analytics (DAU tracking).  Fire-and-forget — a failed ping
@@ -517,6 +526,12 @@ watchDesktopParent(expectedDesktopParent, () => {
   bootNote("desktopParentLost", "Desktop parent exited; stopping its sidecar");
   void shutdown().then(scheduleExit);
 });
+if (parentShellPid !== null) {
+  startParentShellWatchdog(parentShellPid, () => {
+    bootNote("desktopParentLost", "Parent shell exited; stopping its sidecar");
+    void shutdown().then(scheduleExit);
+  });
+}
 
 if (willOpenBrowser) {
   const opener = process.platform === "win32" ? "cmd" : "sh";

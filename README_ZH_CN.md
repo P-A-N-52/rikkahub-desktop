@@ -65,7 +65,7 @@
 
 ## ✨ 功能特色
 
-Rikkahub Desktop 是一款桌面客户端，基于 RikkaHub Android 重构。它可以作为原生 Windows 应用运行，也可以作为自包含的 Linux 二进制或 Docker 容器运行，在浏览器中使用。macOS 用户可以使用[社区构建](#社区构建)。
+Rikkahub Desktop 是一款桌面客户端，基于 RikkaHub Android 重构。它可以作为 Windows 和 Linux 原生桌面应用运行，也可以作为无头服务或 Docker 容器运行，在浏览器中使用。macOS 用户可以使用[社区构建](#社区构建)。
 
 <table>
   <tr>
@@ -102,11 +102,9 @@ Rikkahub Desktop 是一款桌面客户端，基于 RikkaHub Android 重构。它
 
 ### 💬 对话
 
-<!-- ![带联网搜索与思考过程的对话](docs/screenshots/chat.png) -->
-
 - **性能优化**：超长对话依旧流畅运行。
 - **消息队列**：模型回答时也能继续发送，排队的消息会在下一个自然间隙依次发出。
-- **流式 Markdown 渲染**：代码高亮、LaTeX 与表格；HTML、SVG 和 Mermaid 代码块就地预览。
+- **流式 Markdown 渲染**：代码高亮、LaTeX、可导出 CSV 的表格与内联链接图标；HTML、SVG 和离线 Mermaid 代码块就地预览。
 - **消息分支**：编辑任意消息或重新生成任意回复，保留每个版本，并可以从任意位置分叉出新会话。
 - **助手**：独立的系统提示词、模型、参数、预设消息、正则替换，以及 `{{model_name}}`、`{{cur_datetime}}` 等模板变量。
 - **记忆**：支持助手记忆与全局记忆两个层级，支持参考最近的对话，并在长时间无消息后注入模型当前时间。
@@ -116,18 +114,14 @@ Rikkahub Desktop 是一款桌面客户端，基于 RikkaHub Android 重构。它
 
 ### 🧠 模型与供应商
 
-<!-- ![供应商设置](docs/screenshots/providers.png) -->
-
 - **原生协议**：OpenAI Chat Completions 与 Responses、Anthropic Messages、Google Gemini 以及 Gemini Interactions API。任意 OpenAI 兼容端点都能接入，包括 [Ollama][ollama]、[LM Studio][lmstudio] 和 [llama.cpp][llamacpp] 提供的本地模型。
 - **多种供应商支持**：OpenAI / Anthropic / Google Gemini + 任意 OpenAI 兼容接口。
-- **订阅登录**，无需 API Key：ChatGPT、Claude Pro / Max、SuperGrok / X Premium、GitHub Copilot 与 Kimi Code，凭证自动续期。Claude 订阅仅可用于工作区会话。
+- **订阅登录**，无需 API Key：ChatGPT、Claude Pro / Max、SuperGrok / X Premium、GitHub Copilot 与 Kimi Code，支持多账号并存、实时拉取模型与凭证自动续期。Claude 订阅仅可用于工作区会话。
 - **支持本地模型**：通过 Ollama / LM Studio / llama.cpp server，将 OpenAI 兼容供应商指向本地地址即可（如 Ollama 的 `http://localhost:11434/v1`）。
 - **缓存优化**：多种缓存优化设计，拯救你的 Token。
-- **七档推理强度**，从「关闭」到「最大」，按各供应商自己的参数映射。
+- **自动规格与推理映射**：自动识别各模型的推理挡位与上下文长度，按供应商协议原生映射，内置余额与订阅配额探测。
 
 ### 🛠️ 工作区会话
-
-<!-- ![工作区会话：差异对比与终端输出](docs/screenshots/workspace.png) -->
 
 工作区会话由开源编程 Agent [Pi][pi] 驱动。打开一个项目文件夹，或使用 Rikkahub Desktop 管理的默认文件夹，Pi 即可在其中读写文件、运行代码。
 
@@ -156,10 +150,10 @@ Rikkahub Desktop 是一款桌面客户端，基于 RikkaHub Android 重构。它
 
 ### 🔍 搜索、语音与图像
 
-- **20 种联网搜索服务**：包括 Tavily、Exa、Brave、Perplexity、Jina、Firecrawl、SearXNG、自定义 JS、…
+- **19 种联网搜索服务**：包括 Tavily、Exa、Brave、Perplexity、Jina、Firecrawl、SearXNG、自定义 JS、…
 - **多 Key 管理**：失效或额度用尽时自动切换到下一个。
 - **文字转语音**：支持 12 种引擎，搭配实时语音识别与免手动语音模式。
-- **图像生成与编辑**：兼容 OpenAI 风格的图像接口与 Google Imagen，附带图库。
+- **图像生成与编辑**：支持在对话与工作区中直接生图和改图，并配有独立的画板工作台与作品库，支持多供应商协议、参考图与局部重绘。
 - **附件**：图片、PDF、DOCX、PPTX 与 EPUB。不支持视觉输入的模型可以交由 OCR 模型识别图片。
 
 ### 💾 数据与备份
@@ -170,9 +164,7 @@ Rikkahub Desktop 是一款桌面客户端，基于 RikkaHub Android 重构。它
 
 ### 🖥️ 桌面体验
 
-<!-- ![设置页](docs/screenshots/settings.png) -->
-
-- 多套主题色（Claude / Mono / Vermillion / 自定义） + 🌙 深色模式
+- 9 套内置明暗主题、自定义配色与自定义壁纸。
 - 多标签页，支持左右分栏。
 - 自定义快捷键位设计。
 - 默认跟随系统代理，也可以手动指定或强制直连，支持代理白名单与自定义 User-Agent。
@@ -239,27 +231,48 @@ Rikkahub Desktop 是一款桌面客户端，基于 RikkaHub Android 重构。它
 
 ### Linux
 
-每个版本都提供 `Rikkahub_<版本号>_linux_x64.tar.gz`，内含自包含的二进制与网页界面：
+Rikkahub Desktop 为 Linux x64 同时提供原生 Tauri v2 桌面客户端与零图形依赖的无头服务端。
+
+**Debian / Ubuntu / Mint 安装包**：从[最新发布][releases-latest]下载 `Rikkahub_<版本号>_amd64.deb` 并安装：
+
+```bash
+sudo apt install ./Rikkahub_<版本号>_amd64.deb
+```
+
+安装后会自动配置系统依赖、注册应用菜单图标，并注册 `rikkahub` 与 `rikkahub-server` 命令；用户数据保存在 `~/.local/share/rikkahub-desktop/`。在应用菜单点击 **RikkaHub** 或终端运行 `rikkahub` 即可启动原生桌面端。
+
+**通用便携包**：适用于所有 Linux x64 发行版，下载 `Rikkahub_<版本号>_linux_x64.tar.gz` 解压即可运行：
 
 ```bash
 tar xzf Rikkahub_<版本号>_linux_x64.tar.gz
-cd rikkahub-pc
-./rikkahub-pc            # 在 http://localhost:17455 提供服务并自动打开；数据保存在 ./pc-data/
+cd rikkahub-app
+
+# 原生桌面 GUI 客户端，数据保存在 ./pc-data/
+./rikkahub
+./install-desktop.sh     # 免 root 注册系统应用菜单图标，加 --uninstall 可卸载
+
+# 无头服务器 / NAS，无需图形库，在 http://localhost:17455 提供网页服务
+./rikkahub-server --no-open
 ```
 
-无头服务器上运行时加 `--no-open`；需要从局域网访问时，用 `--host 0.0.0.0` 并设置 `--password`（见[命令行参数](#命令行参数)）。Linux 版支持应用内更新：新版本会在原目录中替换，重启后生效。
+无头模式下如需局域网访问，加上 `--host 0.0.0.0` 并设置 `--password`（见[命令行参数](#命令行参数)）。便携版支持应用内原地更新；`.deb` 安装请通过 `apt` 覆盖升级。
 
-部分功能会调用系统工具。缺少的工具会在启动时列出，其余功能不受影响。
+运行时系统软件包：
 
 | 软件包 | 用途 |
 | :-- | :-- |
-| `espeak-ng` | 系统文字转语音 |
-| `xclip`（X11）或 `wl-clipboard`（Wayland） | 剪贴板工具 |
-| `unzip`、`zip` | 备份导出与恢复、从 ZIP 导入技能 |
+| `libwebkit2gtk-4.1` 与 `libgtk-3` | 原生桌面 GUI 窗口（仅 `./rikkahub` 需要；无头运行 `./rikkahub-server` 无需安装） |
+| `libayatana-appindicator3`（可选） | 系统托盘图标（未安装时仍可正常运行，关闭窗口会自动退化为直接退出） |
+| `espeak-ng`（可选） | 系统文字转语音 |
+| `xclip`（X11）或 `wl-clipboard`（Wayland）（可选） | 剪贴板工具 |
+| `unzip`、`zip`（可选） | 备份导出与恢复、从 ZIP 导入技能 |
 
 ```bash
-sudo apt install espeak-ng xclip unzip zip    # Debian / Ubuntu
-sudo dnf install espeak-ng xclip unzip zip    # Fedora / RHEL
+# Debian / Ubuntu
+sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1 espeak-ng xclip unzip zip
+
+# Fedora / RHEL
+sudo dnf install webkit2gtk4.1 libayatana-appindicator-gtk3 espeak-ng xclip unzip zip
 ```
 
 ### Docker
@@ -293,7 +306,7 @@ services:
 
 然后打开 `http://localhost:8080`。
 
-- **镜像标签**跟随发布版本（`v2.0.0-preview-v5` 等），`latest` 为最新发布版，`main` 跟随主分支。镜像使用 cosign 签名。
+- **镜像标签**跟随发布版本（`v2.0.0-preview-v7` 等），`latest` 为最新发布版，`main` 跟随主分支。镜像使用 cosign 签名。
 - **更新**时拉取新镜像并重建容器即可，容器内不提供应用内更新。
 - **代理**跟随容器的 `HTTP_PROXY`、`HTTPS_PROXY` 与 `NO_PROXY` 环境变量。
 - 镜像已内置 `unzip` / `zip`；无头容器中没有剪贴板和系统语音。
@@ -364,6 +377,7 @@ macOS 源码开发与本地打包见 [macOS 构建指南](docs/macos.md)。
 | `--password <pw>` | `RIKKAHUB_PASSWORD` | 无 | 网页界面与 API 的访问密码。 |
 | `--no-open` | | 自动打开浏览器 | 启动时不打开浏览器。 |
 | | `RIKKAHUB_PC_DATA_DIR` | 程序旁的 `pc-data/` | 数据目录。 |
+| | `RIKKAHUB_MODEL_IDLE_TIMEOUT_MS` | `600000` | 模型响应头与流式分片空闲超时（毫秒，`5000`–`2147483647`；设为 `0` 或 `disabled` 关闭）。 |
 | | `RIKKAHUB_ANALYTICS` | 发布版开启 | 设为 `0` 关闭匿名使用统计。 |
 
 <div align="right">
@@ -375,7 +389,7 @@ macOS 源码开发与本地打包见 [macOS 构建指南](docs/macos.md)。
 ## 🔒 隐私与安全
 
 - **本地优先**：无需注册账号。会话、设置和 Key 都保存在你的数据目录中，模型请求从你的电脑（或你设置的代理）直接发往你配置的供应商。
-- **其他网络请求** 检查更新会访问 GitHub；上下文长度等模型元数据每天最多从 [models.dev](https://models.dev) 获取一次；插件市场查询 npm registry；搜索结果的网站图标与 Mermaid 预览从公共服务加载。
+- **其他网络请求**：检查更新会访问 GitHub；上下文长度等模型元数据每天最多从 [models.dev](https://models.dev) 获取一次；插件市场查询 npm registry；链接与搜索结果的网站图标从公共服务加载。Mermaid 图表完全离线渲染。
 - **匿名日活统计**：发布版会在启动时及每 10 分钟发送一次简短请求，内容为随机设备 ID、应用版本、操作系统，以及发送消息数、活跃分钟数、失败请求数等每日计数。不收集会话内容、提示词、模型名称或文件名。设置 `RIKKAHUB_ANALYTICS=0` 即可关闭；从源码运行时从不发送。
 - **默认仅本机访问**：桌面版只监听回环地址，并拒绝来自其他网页来源的 API 请求。将服务暴露到网络之前，请先设置访问密码。
 - **工作区边界**：除「完全访问」外，写入工作区文件夹以外的位置都需要你批准。读取工具与终端命令可以访问文件夹以外的文件。
@@ -393,10 +407,10 @@ macOS 源码开发与本地打包见 [macOS 构建指南](docs/macos.md)。
 ```mermaid
 flowchart LR
   subgraph Shell["桌面壳（Tauri v2，Rust）"]
-    W["WebView2 窗口"]
+    W["WebView2 / WebKitGTK 窗口"]
   end
   W -- "HTTP + SSE<br/>localhost:17455" --> S
-  B["浏览器<br/>（Linux / Docker）"] -- "HTTP + SSE" --> S
+  B["浏览器<br/>（便携版 / 无头 / Docker）"] -- "HTTP + SSE" --> S
   subgraph S["rikkahub-pc（单个 Bun 可执行文件）"]
     API["API、SSE 与静态界面"] --> O["会话编排器"]
     O --> C["聊天引擎"]
@@ -412,7 +426,7 @@ flowchart LR
   PI --> P
 ```
 
-- **单个可执行文件**：`bun build --compile` 把后端与 Bun 运行时编译成一个文件。React 界面从同目录的 `web-ui/` 文件夹加载，因此同一个二进制既能服务桌面窗口，也能服务浏览器或容器。在 Windows 上，一个小型 Tauri 壳以 sidecar 方式启动它，并负责窗口、托盘与安装程序。
+- **单个可执行文件**：`bun build --compile` 把后端与 Bun 运行时编译成一个文件。React 界面从同目录的 `web-ui/` 文件夹加载，因此同一个二进制既能服务桌面窗口，也能服务浏览器或容器。在 Windows 与 Linux 上，一个小型 Tauri 壳以 sidecar 方式启动它，负责窗口与系统托盘，Windows 另附原生 NSIS 安装程序。
 - **引擎通过契约接入**：编排器只通过一套可 JSON 序列化的契约与引擎交互：开始一轮、推送事件、请求审批、读取与追加会话条目。聊天引擎在主进程内运行；Pi 及其插件运行在引擎宿主进程中，由监管器按需启动、每 2 秒检查一次存活，崩溃后重启，插件变更后换用新进程。
 - **两层存储**：每个会话都以引擎无关的记录保存，界面、搜索和导出到 APP 都只读这一层。各引擎在旁边保存自己的原生条目，只在与这层记录一致时复用，因此编辑、分支和切换引擎都不会让引擎基于过时的历史工作。
 - **为长会话设计**：保存时只对账有变化的节点，全文索引按节点更新，跨进程传输只发送每段输出与请求正文的新增部分。一旦这些开销开始随会话长度增长，测试就会失败。
@@ -425,7 +439,7 @@ flowchart LR
 | 层 | 技术 |
 | :-- | :-- |
 | 运行时与构建 | [Bun][bun] 1.4（`bun build --compile`）、TypeScript（strict） |
-| 桌面壳 | [Tauri v2][tauri]、Rust、NSIS 安装程序、WebView2 |
+| 桌面壳 | [Tauri v2][tauri]、Rust、WebView2 / WebKitGTK、NSIS 安装程序 |
 | 前端 | [React 19][react]、[React Router 7][react-router]（SPA 模式）、[Tailwind CSS v4][tailwind]、[shadcn/ui][shadcn]、[Zustand][zustand]、[TanStack Query][tanstack-query] |
 | 渲染 | [Streamdown][streamdown]、[Shiki][shiki]、[KaTeX][katex]、Mermaid |
 | 存储 | `bun:sqlite` + FTS5（trigram） |
@@ -454,7 +468,7 @@ rikkahub-desktop/
 │   ├── pi-engine/          #   Pi 驱动，以及与 Pi 源码之间的胶水层
 │   ├── subprocess-engine/  #   引擎宿主进程：通道、帧、握手、监管器
 │   └── scripts/            #   冒烟测试与构建脚本
-├── web-ui/                 # React 19 单页应用；src-tauri/ 是 Windows 桌面壳
+├── web-ui/                 # React 19 单页应用；src-tauri/ 是 Windows 与 Linux 桌面壳
 ├── pi/                     # 固定版本的 Pi 源码（不在仓库中，按下文还原）
 ├── pi-patches/             # 本项目对 Pi 的补丁
 ├── pi-model-data/          # Pi 内置模型目录的离线快照
@@ -504,7 +518,7 @@ cd web-ui && bun install && bun run dev       # Vite 在 http://localhost:5173�
 
 ### 检查与测试
 
-测试需要 `pc-server/assets/bash-bundle.tar.gz`，即 Windows 内置 bash 的压缩包，它不在仓库中。Windows 上用 `cd pc-server && bun run build:bash-bundle` 从本机的 Git for Windows 打包（`bun run compile` 也会执行这一步）；Linux 与 macOS 上放一个占位文件即可：`echo dummy > pc-server/assets/bash-bundle.tar.gz`。
+测试需要 `pc-server/assets/bash-bundle.tar.gz`，即 Windows 内置 bash 的压缩包，它不在仓库中。Windows 上用 `cd pc-server && bun run build:bash-bundle` 从本机的 Git for Windows 打包（`bun run compile` 也会执行这一步）；Linux 与 macOS 上运行 `cd pc-server && bun run scripts/ensure-bash-bundle-stub.ts` 生成占位文件即可（`compile:linux` 会自动执行）。
 
 ```bash
 (cd pc-server && bun run typecheck && bun test)
@@ -549,7 +563,11 @@ bun run tauri:build
 cd web-ui && bun run build                  # 构建界面并复制到 dist/web-ui/
 cd ../pc-server && bun run compile          # → dist/rikkahub-pc.exe，同时同步 icons/ 与 fonts/
 
-# Linux 二进制
+# Linux 原生桌面 + 无头服务发布包与 Debian/Ubuntu .deb 安装包
+bash web-ui/src-tauri/build-linux.sh        # → dist/rikkahub-app/ 与 dist/Rikkahub_<版本号>_linux_x64.tar.gz
+bash packaging/deb/build-deb.sh             # → dist/Rikkahub_<版本号>_amd64.deb
+
+# 仅编译 Linux 独立无头服务端二进制（无需 Rust / GTK 工具链）
 cd web-ui && bun run build
 cd ../pc-server && bun run compile:linux    # → dist/rikkahub-pc
 
@@ -563,7 +581,7 @@ docker build -t rikkahub .
 ### 版本与发布
 
 - **版本号**出现在四处：`pc-server/updates/index.ts`、`web-ui/src-tauri/tauri.conf.json`、`web-ui/src-tauri/Cargo.toml` 和关于页。用 `cd pc-server && bun run version:bump <版本号>` 一次改完，CI 会检查四处是否一致。`dist/latest.txt` 中的版本指针需要另外手动更新。
-- **推送 `v*.*.*` 标签**后，GitHub Actions 会构建 Linux 的 `tar.gz` 并附加到对应的 Release，同时发布 Docker 镜像。Windows 安装包与便携版在本地构建后上传到同一个 Release。
+- **推送 `v*.*.*` 标签**后，GitHub Actions 会构建 Linux 的 `tar.gz` 与 `.deb` 并附加到对应的 Release，同时发布 Docker 镜像。Windows 安装包与便携版在本地构建后上传到同一个 Release。
 - **应用内更新**按文件名匹配 Release 中的资产（`Rikkahub_<标签>_x64-setup.exe`、`Rikkahub_<标签>_linux_x64.tar.gz`），上传时请不要改名。
 
 ### 维护 Pi
@@ -616,7 +634,7 @@ Pi 以源码形式固定在一个上游提交上，本项目的改动以补丁�
 
 - [RE][re-ovo] 的 [RikkaHub][rikkahub]：本项目的产品设计与品牌以这款安卓应用为基础。
 - Mario Zechner 的 [Pi][pi]：工作区会话背后的编程 Agent。
-- [@karuboniru](https://github.com/karuboniru) 完成了 Linux 移植与 Docker 支持；也感谢每一位贡献者，以及上文列出的社区打包者。
+- [@karuboniru](https://github.com/karuboniru) 完成了 Linux 移植与 Docker 支持，[@DeepslateQAQ](https://github.com/DeepslateQAQ) 贡献了早期 Linux Tauri 桌面端原型；也感谢每一位贡献者，以及上文列出的社区打包者。
 - [LobeHub Icons](https://github.com/lobehub/lobe-icons) 提供供应商与模型图标。
 
 ## ⭐ Star 历史

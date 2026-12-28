@@ -11,7 +11,7 @@ import { useAutosaveDraft } from "~/hooks/use-autosave-draft";
 import { getAudioPlaybackKey, playAudio, stopAudio, useAudioPlaybackKey } from "~/lib/global-audio";
 import { copyItemName } from "~/lib/copy-name";
 import { createId } from "~/lib/id";
-import { patchDisplay } from "~/lib/settings-patch";
+import { patchDisplay, patchSettingsLocal } from "~/lib/settings-patch";
 import api from "~/services/api";
 import { confirmDialog } from "~/stores/confirm-store";
 import type { AsrProviderProfile, AsrProviderType, Settings, TtsProviderProfile, TtsProviderType } from "~/types";
@@ -31,6 +31,7 @@ import {
   SettingsSplit,
   SettingsStack,
   SettingsSwitchRow,
+  useListReveal,
 } from "~/components/settings/shared";
 import { AutosaveStatusRow } from "~/components/settings/autosave-status";
 import {
@@ -112,8 +113,9 @@ export function TtsSection({
   const [selectedId, setSelectedId] = React.useState(
     settings.selectedTTSProviderId ?? providers[0]?.id ?? "",
   );
+  const { flashId, reveal, clearFlash } = useListReveal();
   const selected = providers.find((provider) => provider.id === selectedId) ?? providers[0];
-  const [draft, setDraft] = React.useState<TtsProviderProfile | null>(
+  const [draft, setDraft] = React.useState<TtsProviderProfile | null>(() =>
     selected ? clone(selected) : null,
   );
   // R8-2:防抖自动保存统一走共享三件套 hook(保存窗口内键击不丢,语义见 hook 文件头)。
@@ -133,30 +135,36 @@ export function TtsSection({
   // 同 McpServerEditor 的 serversRef 说明)。
   const providersRef = React.useRef(providers);
   providersRef.current = providers;
+  const lastSelectedRef = React.useRef(selectedId);
   React.useEffect(() => {
+    if (lastSelectedRef.current === selectedId) return;
+    lastSelectedRef.current = selectedId;
     const next = providersRef.current.find((provider) => provider.id === selectedId) ?? providersRef.current[0];
     setDraft(next ? clone(next) : null);
     autosave.reset();
   }, [selectedId]);
 
   const saveProvider = React.useCallback(
-    async (provider: TtsProviderProfile) => {
-      const result = await api.post<{ provider: TtsProviderProfile }>(
+    async (provider: TtsProviderProfile, options?: { insertAfterId?: string; shouldReveal?: boolean }) => {
+      const payload = options?.insertAfterId
+        ? { ...provider, insertAfterId: options.insertAfterId }
+        : provider;
+      const result = await api.post<{ provider: TtsProviderProfile; ttsProviders?: TtsProviderProfile[] }>(
         "settings/tts-provider/detail",
-        provider,
+        payload,
       );
-      const exists = providers.some((item) => item.id === result.provider.id);
-      const ttsProviders = exists
-        ? providers.map((item) => (item.id === result.provider.id ? result.provider : item))
-        : [result.provider, ...providers];
-      onSettings({
-        ...settings,
-        ttsProviders,
-        selectedTTSProviderId: settings.selectedTTSProviderId ?? result.provider.id,
-      });
+      patchSettingsLocal((current) => ({
+        ttsProviders:
+          result.ttsProviders ??
+          (current.ttsProviders ?? []).map((item) =>
+            item.id === result.provider.id ? result.provider : item,
+          ),
+        selectedTTSProviderId: current.selectedTTSProviderId ?? result.provider.id,
+      }));
       setSelectedId(result.provider.id);
+      if (options?.shouldReveal) reveal(result.provider.id);
     },
-    [onSettings, providers, settings],
+    [reveal],
   );
 
   const patchDraft = React.useCallback(
@@ -169,9 +177,15 @@ export function TtsSection({
 
   const addProvider = React.useCallback(
     async (type: TtsProviderType) => {
-      await saveProvider(createTtsProvider(type));
+      const created = createTtsProvider(type);
+      const existingNames = new Set(providers.map((item) => String(item.name ?? "")));
+      const hasSameType = providers.some((item) => item.type === type);
+      if (hasSameType || existingNames.has(created.name)) {
+        created.name = copyItemName(created.name, existingNames, { canonicalBase: created.name });
+      }
+      await saveProvider(created, { shouldReveal: true });
     },
-    [saveProvider],
+    [providers, saveProvider],
   );
 
   const reorderProviders = React.useCallback(
@@ -203,7 +217,7 @@ export function TtsSection({
     const target = providers.find((provider) => provider.id === targetId);
     if (!target || target.type === "system") return;
     // R8-1:破坏性删除必须确认(与供应商/助手/MCP 删除同规)
-    if (!(await confirmDialog({ title: t("settings:speech.tts_delete_confirm", { name: String(target.name ?? "") }), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:speech.tts_delete_confirm", { name: String(target.name ?? "") }), danger: true, action: "delete" }))) return;
     // 防复活:仅当删的是正在编辑的那条才 discard(丢脏编辑+等在飞保存,DELETE 不与迟到 POST 乱序,复审 F1)
     const removingActive = draft?.id === targetId;
     if (removingActive) await autosave.discard();
@@ -285,7 +299,7 @@ export function TtsSection({
   }, [draft, isTestPlaying, testPlaybackKey, t]);
 
   const typeLabel = useTtsTypeLabel();
-  // 复制语音服务:克隆配置(新 id、「原名 (N)」)。系统语音是设备能力不是配置,不可复制。
+  // 复制语音服务:克隆配置(新 id、「原名-N」)。系统语音是设备能力不是配置,不可复制。
   const copyProviderById = React.useCallback(async (targetId: string) => {
     const target = providers.find((provider) => provider.id === targetId);
     if (!target || target.type === "system") return;
@@ -294,7 +308,7 @@ export function TtsSection({
       id: createId(),
       name: copyItemName(String(target.name ?? "") || typeLabel(target.type), new Set(providers.map((provider) => String(provider.name ?? "") || typeLabel(provider.type)))),
     };
-    await saveProvider(next);
+    await saveProvider(next, { insertAfterId: targetId, shouldReveal: true });
     toast.success(t("settings:speech.copied", { name: next.name }));
   }, [providers, saveProvider, t, typeLabel]);
   // 「高级设置」展开态:切换服务不收起,离开本页(重挂载)复位为收起。
@@ -322,6 +336,7 @@ export function TtsSection({
         </SettingsRows>
       </SettingsGroup>
       <SettingsSplit
+        detailKey={selectedId || "empty"}
         list={
           <div className="space-y-1">
             <SettingsListAddButton
@@ -338,17 +353,19 @@ export function TtsSection({
                 id={provider.id}
                 index={index}
                 active={provider.id === selectedId}
+                flash={flashId === provider.id}
+                onFlashEnd={() => clearFlash(provider.id)}
                 onSelect={() => setSelectedId(provider.id)}
                 onMove={reorderProviders}
-                actions={[
+                actions={
                   // 系统语音是设备能力,不可复制/删除。
-                  ...(provider.type === "system"
+                  provider.type === "system"
                     ? []
                     : [
                         copyRowAction(() => copyProviderById(provider.id)),
                         deleteRowAction(() => removeProviderById(provider.id)),
-                      ]),
-                ]}
+                      ]
+                }
               >
                 <ProviderListItem
                   name={provider.name}
@@ -429,8 +446,9 @@ export function AsrSection({
   const [selectedId, setSelectedId] = React.useState(
     settings.selectedASRProviderId ?? providers[0]?.id ?? "",
   );
+  const { flashId, reveal, clearFlash } = useListReveal();
   const selected = providers.find((provider) => provider.id === selectedId) ?? providers[0];
-  const [draft, setDraft] = React.useState<AsrProviderProfile | null>(
+  const [draft, setDraft] = React.useState<AsrProviderProfile | null>(() =>
     selected ? clone(selected) : null,
   );
   // R8-2:同 TTS 面板——防抖自动保存走共享三件套 hook,重对齐仅随 selectedId。
@@ -447,30 +465,36 @@ export function AsrSection({
   // 同 McpServerEditor 的 serversRef 说明)。
   const providersRef = React.useRef(providers);
   providersRef.current = providers;
+  const lastSelectedRef = React.useRef(selectedId);
   React.useEffect(() => {
+    if (lastSelectedRef.current === selectedId) return;
+    lastSelectedRef.current = selectedId;
     const next = providersRef.current.find((provider) => provider.id === selectedId) ?? providersRef.current[0];
     setDraft(next ? clone(next) : null);
     autosave.reset();
   }, [selectedId]);
 
   const saveProvider = React.useCallback(
-    async (provider: AsrProviderProfile) => {
-      const result = await api.post<{ provider: AsrProviderProfile }>(
+    async (provider: AsrProviderProfile, options?: { insertAfterId?: string; shouldReveal?: boolean }) => {
+      const payload = options?.insertAfterId
+        ? { ...provider, insertAfterId: options.insertAfterId }
+        : provider;
+      const result = await api.post<{ provider: AsrProviderProfile; asrProviders?: AsrProviderProfile[] }>(
         "settings/asr-provider/detail",
-        provider,
+        payload,
       );
-      const exists = providers.some((item) => item.id === result.provider.id);
-      const asrProviders = exists
-        ? providers.map((item) => (item.id === result.provider.id ? result.provider : item))
-        : [result.provider, ...providers];
-      onSettings({
-        ...settings,
-        asrProviders,
-        selectedASRProviderId: settings.selectedASRProviderId ?? result.provider.id,
-      });
+      patchSettingsLocal((current) => ({
+        asrProviders:
+          result.asrProviders ??
+          (current.asrProviders ?? []).map((item) =>
+            item.id === result.provider.id ? result.provider : item,
+          ),
+        selectedASRProviderId: current.selectedASRProviderId ?? result.provider.id,
+      }));
       setSelectedId(result.provider.id);
+      if (options?.shouldReveal) reveal(result.provider.id);
     },
-    [onSettings, providers, settings],
+    [reveal],
   );
 
   const patchDraft = React.useCallback(
@@ -484,9 +508,14 @@ export function AsrSection({
   const addProvider = React.useCallback(
     async (type: AsrProviderType) => {
       const provider = createAsrProvider(type);
-      await saveProvider(provider);
+      const existingNames = new Set(providers.map((item) => String(item.name ?? "")));
+      const hasSameType = providers.some((item) => item.type === type);
+      if (hasSameType || existingNames.has(provider.name)) {
+        provider.name = copyItemName(provider.name, existingNames, { canonicalBase: provider.name });
+      }
+      await saveProvider(provider, { shouldReveal: true });
     },
-    [saveProvider],
+    [providers, saveProvider],
   );
 
   const reorderProviders = React.useCallback(
@@ -509,7 +538,7 @@ export function AsrSection({
     [onSettings, settings],
   );
 
-  // 复制语音识别服务:克隆配置(新 id、「原名 (N)」)。
+  // 复制语音识别服务:克隆配置(新 id、「原名-N」)。
   const copyProviderById = React.useCallback(async (targetId: string) => {
     const target = providers.find((provider) => provider.id === targetId);
     if (!target) return;
@@ -518,7 +547,7 @@ export function AsrSection({
       id: createId(),
       name: copyItemName(String(target.name ?? "") || asrTypeLabel(target.type), new Set(providers.map((provider) => String(provider.name ?? "") || asrTypeLabel(provider.type)))),
     };
-    await saveProvider(next);
+    await saveProvider(next, { insertAfterId: targetId, shouldReveal: true });
     toast.success(t("settings:speech.copied", { name: next.name }));
   }, [providers, saveProvider, t]);
 
@@ -527,7 +556,7 @@ export function AsrSection({
     const target = providers.find((provider) => provider.id === targetId);
     if (!target) return;
     // R8-1:破坏性删除必须确认(与供应商/助手/MCP 删除同规)
-    if (!(await confirmDialog({ title: t("settings:speech.asr_delete_confirm", { name: String(target.name ?? "") }), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:speech.asr_delete_confirm", { name: String(target.name ?? "") }), danger: true, action: "delete" }))) return;
     // 防复活:仅当删的是正在编辑的那条才 discard(丢脏编辑+等在飞保存,DELETE 不与迟到 POST 乱序,复审 F1)
     const removingActive = draft?.id === targetId;
     if (removingActive) await autosave.discard();
@@ -552,6 +581,7 @@ export function AsrSection({
   return (
     <SettingsSplit
       scroll
+      detailKey={selectedId || "empty"}
       list={
         <div className="space-y-1">
           <SettingsListAddButton
@@ -568,6 +598,8 @@ export function AsrSection({
               id={provider.id}
               index={index}
               active={provider.id === selectedId}
+              flash={flashId === provider.id}
+              onFlashEnd={() => clearFlash(provider.id)}
               onSelect={() => setSelectedId(provider.id)}
               onMove={reorderProviders}
               actions={[

@@ -4,11 +4,11 @@
 // bash(决定挂哪组工具),这个会话能不能用它绑定的工作区(决定生成路由到哪个引擎,engines/index.ts)。
 
 import { existsSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { Conversation, Workspace } from "../foundation/types";
 import { state } from "../persistence/json-store";
 import { getWorkspace, workspaceStatus } from "./index";
-import { assertInsideWorkspace } from "./boundary";
+import { assertInsideWorkspace, relativeInsideWorkspace } from "./boundary";
 import { getShellConfig, resetShellConfigCache } from "./tools/shell";
 
 // ----- shell 可用性探针(进程级缓存;Windows 无 Git Bash → bash 工具不挂载,§5.1) -----
@@ -59,7 +59,11 @@ function resolveCwd(workspace: Workspace, workspaceCwd: string | null | undefine
   try {
     const safe = assertInsideWorkspace(absolute, workspace.root);
     // cwd 目录被(agent 自己)删掉后自愈回 root,而不是让后续所有工具报错。
-    return existsSync(safe) ? safe : workspace.root;
+    if (!existsSync(safe)) return workspace.root;
+    // 经真实路径校验后折回 workspace.root 坐标系，保持 runtime.root 与 runtime.cwd 前缀一致
+    // （避免 macOS /var -> /private/var 等符号链接前缀导致两者分裂）。
+    const rel = relativeInsideWorkspace(safe, workspace.root);
+    return rel ? join(workspace.root, rel) : workspace.root;
   } catch {
     return workspace.root;
   }

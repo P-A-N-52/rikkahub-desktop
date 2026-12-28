@@ -13,17 +13,20 @@
     "smoke:engine-contract": "bun run scripts/engine-contract-smoke.ts",
     "smoke:pi-plugins": "bun run scripts/pi-plugin-smoke.ts",
     "smoke:upgrade": "bun run scripts/upgrade-smoke.ts",
+    "smoke:ui-perf": "bun run scripts/ui-perf-smoke.ts",
     "typecheck": "bun run scripts/typecheck.ts",
     "version:bump": "bun run scripts/bump-version.ts",
     "build:bash-bundle": "bun run scripts/build-bash-bundle.ts",
     "compile": "bun install && bun run scripts/build-bash-bundle.ts && bun build --compile --splitting --target=bun-windows-x64 server.ts --outfile ../dist/rikkahub-pc.exe && bun run scripts/sync-dist-assets.ts && bun -e \"await Bun.write('../web-ui/src-tauri/binaries/rikkahub-server-x86_64-pc-windows-msvc.exe', Bun.file('../dist/rikkahub-pc.exe'))\"",
-    "compile:linux": "bun install && bun build --compile --splitting --target=bun-linux-x64 server.ts --outfile ../dist/rikkahub-pc"
+    "compile:linux": "bun install && bun run scripts/ensure-bash-bundle-stub.ts && bun build --compile --splitting --target=bun-linux-x64 server.ts --outfile ../dist/rikkahub-pc",
+    "compile:linux:sidecar": "bun install && bun run scripts/ensure-bash-bundle-stub.ts && bun build --compile --splitting --target=bun-linux-x64 server.ts --outfile ../web-ui/src-tauri/binaries/rikkahub-server-x86_64-unknown-linux-gnu && chmod +x ../web-ui/src-tauri/binaries/rikkahub-server-x86_64-unknown-linux-gnu"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
     "typescript": "5.9.3"
   },
   "dependencies": {
+    "@silvia-odwyer/photon-node": "0.3.4",
     "diff": "8.0.4",
     "mupdf": "^1.27.0"
   }

@@ -77,7 +77,7 @@ export function ExpandChevron({ expanded }: { expanded: boolean }) {
     <ChevronDown
       aria-hidden
       className={cn(
-        "size-4 text-[var(--ds-icon)] transition-transform duration-(--ds-duration-fast) ease-(--ds-ease-swift) motion-reduce:transition-none",
+        "size-4 text-[var(--ds-icon)] transition-transform duration-(--ds-duration-base) ease-(--ds-ease-soft) motion-reduce:transition-none",
         expanded && "rotate-180",
       )}
     />
@@ -86,7 +86,10 @@ export function ExpandChevron({ expanded }: { expanded: boolean }) {
 
 export function EditorShell({
   items,
+  loading = false,
   selectedId,
+  flashId,
+  onFlashEnd,
   emptyLabel,
   onSelect,
   onMove,
@@ -98,7 +101,11 @@ export function EditorShell({
   children,
 }: {
   items: Array<Record<string, unknown>>;
+  /** 首屏异步拉取尚未落定:暂不渲染虚线空状态框,避免 15ms 后真实条目到达时虚线框闪现再消失。 */
+  loading?: boolean;
   selectedId: string;
+  flashId?: string | null;
+  onFlashEnd?: () => void;
   emptyLabel: string;
   onSelect: (id: string) => void;
   onMove?: (from: number, to: number) => void | Promise<void>;
@@ -117,6 +124,7 @@ export function EditorShell({
     // scroll:左列表/右详情两栏各自独立滚动(窄容器堆叠时自动退回整页滚动,见 SettingsSplit)。
     <SettingsSplit
       scroll
+      detailKey={selectedId || "empty"}
       list={
       <div>
         {createMenu ? (
@@ -125,7 +133,7 @@ export function EditorShell({
           <SettingsListAddButton label={t("settings:mcp.add_new")} onClick={() => void onCreate?.()} />
         )}
         <div className="space-y-1">
-          {items.length === 0 ? (
+          {items.length === 0 && !loading ? (
             <SettingsEmpty size="md">
               {emptyLabel}
             </SettingsEmpty>
@@ -138,6 +146,8 @@ export function EditorShell({
                 id={rowKey}
                 index={index}
                 active={rowKey === selectedId}
+                flash={flashId != null && rowKey === flashId}
+                onFlashEnd={onFlashEnd}
                 onSelect={() => onSelect(rowKey)}
                 onMove={onMove ? (from, to) => void onMove(from, to) : undefined}
                 actions={rowMenuOf?.(item)}

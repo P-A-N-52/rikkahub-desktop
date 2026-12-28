@@ -47,21 +47,37 @@ function useSegmentIndicator(selectedIndex: number) {
   const itemRefs = React.useRef<(HTMLButtonElement | null)[]>([]);
   const selectedRef = React.useRef(selectedIndex);
   selectedRef.current = selectedIndex;
+  const lastContainerSizeRef = React.useRef<{ w: number; h: number } | null>(null);
   const [indicator, setIndicator] = React.useState<Indicator | null>(null);
 
   const measure = React.useCallback((animate: boolean) => {
+    const container = containerRef.current;
+    if (container) {
+      lastContainerSizeRef.current = { w: container.clientWidth, h: container.clientHeight };
+    }
     const item = itemRefs.current[selectedRef.current];
     if (!item) {
-      setIndicator(null);
+      setIndicator((prev) => (prev === null ? prev : null));
       return;
     }
-    setIndicator((prev) => ({
-      left: item.offsetLeft,
-      top: item.offsetTop,
-      width: item.offsetWidth,
-      height: item.offsetHeight,
-      animated: animate && prev !== null,
-    }));
+    const left = item.offsetLeft;
+    const top = item.offsetTop;
+    const width = item.offsetWidth;
+    const height = item.offsetHeight;
+    setIndicator((prev) => {
+      const animated = animate && prev !== null;
+      if (
+        prev &&
+        prev.left === left &&
+        prev.top === top &&
+        prev.width === width &&
+        prev.height === height &&
+        prev.animated === animated
+      ) {
+        return prev;
+      }
+      return { left, top, width, height, animated };
+    });
   }, []);
 
   React.useLayoutEffect(() => measure(true), [selectedIndex, measure]);
@@ -69,7 +85,13 @@ function useSegmentIndicator(selectedIndex: number) {
   React.useEffect(() => {
     const container = containerRef.current;
     if (!container || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => measure(false));
+    const observer = new ResizeObserver(() => {
+      const prevSize = lastContainerSizeRef.current;
+      if (prevSize && prevSize.w === container.clientWidth && prevSize.h === container.clientHeight) {
+        return;
+      }
+      measure(false);
+    });
     observer.observe(container);
     return () => observer.disconnect();
   }, [measure]);
@@ -106,11 +128,15 @@ function SegmentedTrack({
         <div
           aria-hidden
           className={cn(
-            "pointer-events-none absolute rounded-[var(--ds-radius-pill)] bg-[var(--ds-surface-100)] shadow-[var(--ds-elevation-100)]",
+            "pointer-events-none absolute top-0 left-0 rounded-[var(--ds-radius-pill)] bg-[var(--ds-surface-elevated)] shadow-[var(--ds-elevation-100)]",
             indicator.animated &&
-              "transition-[left,width] duration-(--ds-duration-base) ease-(--ds-ease-soft) motion-reduce:transition-none",
+              "transition-[transform,width] duration-(--ds-duration-base) ease-(--ds-ease-soft) motion-reduce:transition-none",
           )}
-          style={{ left: indicator.left, top: indicator.top, width: indicator.width, height: indicator.height }}
+          style={{
+            transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
+            width: indicator.width,
+            height: indicator.height,
+          }}
         />
       )}
       {children}
@@ -121,7 +147,7 @@ function SegmentedTrack({
 function itemClassName(size: SegmentedSize, stretch: boolean, selected: boolean) {
   return cn(
     "relative z-[1] inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-[var(--ds-radius-pill)] text-xs font-medium leading-none outline-none",
-    "transition-colors duration-(--ds-duration-fast) ease-(--ds-ease-swift) focus-visible:ring-2 focus-visible:ring-ring/50",
+    "transition-[color,opacity] duration-(--ds-duration-fast) ease-(--ds-ease-swift) active:opacity-70 active:duration-0 focus-visible:ring-2 focus-visible:ring-ring/50",
     "disabled:cursor-not-allowed disabled:opacity-40",
     ITEM_SIZE[size],
     stretch && "flex-1",

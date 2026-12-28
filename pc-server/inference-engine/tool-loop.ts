@@ -14,6 +14,10 @@
 //   · R3-4 工具执行 for 循环每迭代查 signal.aborted,三家一致(删除 abortCheckAfterRead
 //     冻结点——此前 Claude/Google 停止后本轮工具仍会执行,违背用户"停止"心智)。
 // 其余仍为纯参数化差异(文案/编码格式等),不做无谓统一。
+import {
+  MODEL_IDLE_TIMEOUT_MS,
+  fetchWithModelWatchdog,
+} from "../foundation/model-timeouts";
 import type { Assistant, Message, Provider } from "../foundation/types";
 import { decideAppToolPermission } from "../tools/approval";
 import { toolExecutionErrorPayload } from "../tools/format";
@@ -56,16 +60,13 @@ export function mergeTokenUsage(prev: Message["usage"], next: Message["usage"]):
 
 export const MAX_TOOL_STEPS = 256;
 
-// R3-1:主对话流的空闲看门狗预算。上游黑洞(TCP 通但永不回头,或流中途静默不断连——
-// 劣质中转站常见)时,若无此上限 reader.read() 永久悬挂,generating 卡死、挡住 working-set
-// 清扫且不可自愈。三家流式 reader 统一走 readWithIdleTimeout 包装(此前仅 OpenAI 有;
-// 包装函数已于专题7下沉到 foundation/net.ts 供全库复用)。
-export const STREAM_IDLE_TIMEOUT_MS = 120_000;
+// R3-1:主对话流的空闲看门狗预算(单源读自 foundation/model-timeouts,对齐 Pi httpIdleTimeoutMs / Codex stream_idle_timeout_ms)。
+// 默认 600s,设为 0(disabled)时关闭看门狗。
+export const STREAM_IDLE_TIMEOUT_MS = MODEL_IDLE_TIMEOUT_MS;
 
-// R3-1:头超时 + 外部 signal 桥接。下沉自 OpenAI adapter 的 fetchRound 包装,现为骨架能力,
-// 三家共用。响应头到达(fetch settle)即 cleanup 清定时器、摘外部 abort 监听——之后的流式
-// 读阶段由各 reader 直接轮询外部 signal 处理用户停止(见 readRound),不依赖本 controller。
-async function fetchRoundWithHeaderTimeout(
+// R3-1:两阶段空闲看门狗 + 外部 signal 桥接（单源委托 foundation/model-timeouts.fetchWithModelWatchdog）。
+// 响应头到达(fetch settle)即清理头定时器;随后对 2xx 响应体挂按需流空闲看门狗(空闲超限联动 abort 底层连接)。
+async function fetchRoundWithWatchdog(
   adapter: ProviderRoundAdapter,
   requestBody: Record<string, unknown>,
   requestText: string,
@@ -74,24 +75,13 @@ async function fetchRoundWithHeaderTimeout(
   nonStream: boolean,
 ): Promise<Response> {
   const timeoutMs = adapter.headerTimeoutMs(requestBody, nonStream);
-  if (timeoutMs <= 0) return adapter.fetchRound(requestBody, round, externalSignal, nonStream, requestText);
-  const controller = new AbortController();
-  let timeout: ReturnType<typeof setTimeout> | null = null;
-  let abortHandler: (() => void) | null = null;
-  const cleanup = () => {
-    if (timeout) clearTimeout(timeout);
-    if (externalSignal && abortHandler) externalSignal.removeEventListener("abort", abortHandler);
-  };
-  if (externalSignal) {
-    abortHandler = () => controller.abort(externalSignal.reason);
-    if (externalSignal.aborted) controller.abort(externalSignal.reason);
-    else externalSignal.addEventListener("abort", abortHandler, { once: true });
-  }
-  timeout = setTimeout(
-    () => controller.abort(new Error(`响应头超时:${Math.round(timeoutMs / 1000)}s 内未收到上游响应`)),
-    timeoutMs,
+  return fetchWithModelWatchdog(
+    ((_input, init) =>
+      adapter.fetchRound(requestBody, round, init?.signal ?? undefined, nonStream, requestText)) as typeof fetch,
+    "https://model-round.local",
+    { signal: externalSignal },
+    { idleTimeoutMs: timeoutMs },
   );
-  return adapter.fetchRound(requestBody, round, controller.signal, nonStream, requestText).finally(cleanup);
 }
 
 export function toolCallContext(hooks?: StreamHooksWithSink): ToolDispatchContext | undefined {
@@ -247,7 +237,7 @@ export async function runStreamingToolLoop(
 
     let response: Response;
     try {
-      response = await fetchRoundWithHeaderTimeout(adapter, requestBody, requestText, round, signal, nonStreamRound);
+      response = await fetchRoundWithWatchdog(adapter, requestBody, requestText, round, signal, nonStreamRound);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       logRound(adapter, round, roundStarted, requestText, { ok: false, status: 0, responseBody: "", error: detail });

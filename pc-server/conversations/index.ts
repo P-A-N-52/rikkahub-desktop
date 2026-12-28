@@ -5,7 +5,7 @@
 import { existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { conversationsDbPath, dataDir } from "../foundation/paths";
-import { checkoutConversation, configureWorkingSet, peekConversation, releaseConversation, startWorkingSetSweep } from "./working-set";
+import { checkoutConversation, configureWorkingSet, peekConversation, releaseConversation, startWorkingSetSweep, workingSetIds } from "./working-set";
 import { hasQueuedMessages } from "./message-queue";
 import { getConversationMeta } from "./read-queries";
 import { generating } from "./generation-state";
@@ -200,6 +200,38 @@ export function parseExtensionSelection(text: string | null | undefined): Conver
   }
 }
 
+/** 技能改名后,把会话里固定过的技能勾选一并改名(D19 起每个会话可以有自己的一份 enabledSkills,
+ *  它优先于助手默认;不改的话技能在这些会话里静默失效)。内存里驻留的实例与库里的行都改;
+ *  LIKE 先粗筛,只解析可能含旧名的行。 */
+export function renameSkillInConversations(previousName: string, nextName: string): number {
+  const rename = (list: unknown): string[] | null =>
+    Array.isArray(list) && list.includes(previousName)
+      ? list.map((name) => (name === previousName ? nextName : name)) as string[]
+      : null;
+  for (const id of workingSetIds()) {
+    const live = peekConversation(id);
+    const renamed = rename(live?.extensionSelection?.enabledSkills);
+    if (live?.extensionSelection && renamed) live.extensionSelection = { ...live.extensionSelection, enabledSkills: renamed };
+  }
+  const db = getConversationsDb();
+  if (!db) return 0;
+  const rows = db
+    .prepare("SELECT id, extension_selection FROM pc_conversation WHERE extension_selection LIKE ?")
+    .all(`%${JSON.stringify(previousName)}%`) as { id: string; extension_selection: string | null }[];
+  const update = db.prepare("UPDATE pc_conversation SET extension_selection = ? WHERE id = ?");
+  let changed = 0;
+  db.transaction(() => {
+    for (const row of rows) {
+      const selection = parseExtensionSelection(row.extension_selection);
+      const renamed = rename(selection?.enabledSkills);
+      if (!selection || !renamed) continue;
+      update.run(JSON.stringify({ ...selection, enabledSkills: renamed }), row.id);
+      changed += 1;
+    }
+  })();
+  return changed;
+}
+
 export function ensureConversationEngineCompactionsColumn(db: InstanceType<typeof Database>): void {
   try {
     const cols = db.prepare("PRAGMA table_info(pc_conversation)").all() as { name: string }[];
@@ -278,9 +310,16 @@ function openConversationsDbUnsafe(): InstanceType<typeof Database> {
 export function loadConversationMetasFromDb(db: InstanceType<typeof Database>): Conversation[] {
   // SELECT *:本函数也服务老 pc_conversations.db dump 的读回(备份 2.0),老 dump 没有
   // 后加的注入绑定列,显式列名会直接查询失败;缺列按空集容错。
-  const convRows = db.prepare(
+  const stmt = db.prepare(
     "SELECT * FROM pc_conversation ORDER BY create_at DESC, id DESC",
-  ).all() as PcConversationRow[];
+  );
+  const convRows = (() => {
+    try {
+      return stmt.all() as PcConversationRow[];
+    } finally {
+      stmt.finalize();
+    }
+  })();
   return convRows.map((row) => ({
     id: row.id,
     assistantId: row.assistant_id,
@@ -314,9 +353,16 @@ export function safeParseJsonArray(text: string | null | undefined): JsonValue[]
 
 /** 读取单个会话的消息树(按 node_index 组装)。懒加载的按需读取原语。 */
 export function loadConversationNodesFromDb(db: InstanceType<typeof Database>, conversationId: string): MessageNode[] {
-  const nodeRows = db.prepare(
+  const stmt = db.prepare(
     "SELECT id, node_index, messages, select_index FROM pc_message_node WHERE conversation_id = ? ORDER BY node_index ASC",
-  ).all(conversationId) as PcMessageNodeRow[];
+  );
+  const nodeRows = (() => {
+    try {
+      return stmt.all(conversationId) as PcMessageNodeRow[];
+    } finally {
+      stmt.finalize();
+    }
+  })();
   return nodeRows.map((nr) => ({
     id: nr.id,
     messages: safeParseMessageArray(nr.messages),
@@ -343,6 +389,20 @@ export function collectConversationReferencedFileIds(db: InstanceType<typeof Dat
     .prepare("SELECT messages FROM pc_message_node WHERE messages LIKE '%/api/files/%'")
     .all() as { messages: string }[];
   for (const row of rows) collectPcFileRefs(row.messages, into);
+}
+
+/** 指定会话(全部分支)引用过的文件 id——删会话前提名孤儿候选用,同样只把命中 LIKE 的节点搬进 JS。 */
+export function collectConversationFileIdsById(
+  db: InstanceType<typeof Database>,
+  conversationIds: Iterable<string>,
+  into: Set<number>,
+): void {
+  const stmt = db.prepare(
+    "SELECT messages FROM pc_message_node WHERE conversation_id = ? AND messages LIKE '%/api/files/%'",
+  );
+  for (const conversationId of conversationIds) {
+    for (const row of stmt.all(conversationId) as { messages: string }[]) collectPcFileRefs(row.messages, into);
+  }
 }
 
 // ----- DB-first:会话运行时权威 = 活库 + working set -----
@@ -842,14 +902,26 @@ export function exportPcConversationsDump(targetPath: string): number {
     // 工作区表在活库懒建(workspace/index.ts 的 db()):用户从未建过工作区时 main 侧该表
     // 不存在,SELECT 会让整个会话备份导出失败。按存在性探测——无则 dump 留空表(恢复侧
     // 重灌 0 行,语义等价"无工作区")。
-    const hasWorkspaceTable = db.prepare(
+    const workspaceCheckStmt = db.prepare(
       "SELECT name FROM main.sqlite_master WHERE type='table' AND name='pc_workspace'",
-    ).get();
+    );
+    const hasWorkspaceTable = (() => {
+      try {
+        return workspaceCheckStmt.get();
+      } finally {
+        workspaceCheckStmt.finalize();
+      }
+    })();
     if (hasWorkspaceTable) {
       db.exec("INSERT INTO pcdump.pc_workspace SELECT id, name, type, root, permission_preset, trusted_at, create_at, update_at, last_access_at FROM main.pc_workspace");
     }
     copyEngineTablesInto(db, "pcdump");
-    return (db.prepare("SELECT COUNT(*) AS n FROM pcdump.pc_conversation").get() as { n: number }).n;
+    const countStmt = db.prepare("SELECT COUNT(*) AS n FROM pcdump.pc_conversation");
+    try {
+      return (countStmt.get() as { n: number }).n;
+    } finally {
+      countStmt.finalize();
+    }
   } finally {
     db.exec("DETACH DATABASE pcdump");
   }

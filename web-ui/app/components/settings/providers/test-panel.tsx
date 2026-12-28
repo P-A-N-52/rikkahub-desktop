@@ -3,12 +3,14 @@
 
 import * as React from "react";
 import { useTranslation } from "react-i18next";
+import i18n from "~/i18n";
 import { CheckCircle2, Database, Loader2, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
 import { Notice } from "~/components/ui/notice";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
 import { getModelDisplayName } from "~/lib/display";
+import { isImageCapableModel } from "@server/media/image-capabilities";
 import api, { appendWebAuthQuery } from "~/services/api";
 import type { ProviderModel, ProviderProfile, Settings } from "~/types";
 import { SettingsGroup, SettingsRow, SettingsRows } from "~/components/settings/shared";
@@ -32,17 +34,40 @@ interface ProviderTestInfo {
   checks?: ProviderTestCheck[];
 }
 
+/** 测试结束的提示按三项检查的真实结果给:全过=成功,部分通过=警告,全挂=错误并带第一条失败原因。
+ *  服务端三项全失败也照常发 done,只看「跑完了」会把写错的 Key 报成「连接测试成功」。 */
+function reportChecks(checks: ProviderTestCheck[], successText: string): void {
+  if (checks.length === 0) {
+    toast.success(successText);
+    return;
+  }
+  const passed = checks.filter((item) => item.ok).length;
+  if (passed === checks.length) {
+    toast.success(successText);
+  } else if (passed > 0) {
+    toast.warning(i18n.t("settings:providers.test_checks_partial", { ok: passed, total: checks.length }));
+  } else {
+    const first = checks.find((item) => !item.ok);
+    toast.error(i18n.t("settings:providers.test_checks_failed"), {
+      description: first?.preview ? first.preview.slice(0, 200) : undefined,
+    });
+  }
+}
+
 export function ProviderTestPanel({
   draft,
   fetchedModels,
   onBeforeTest,
   onSettings,
+  onTestComplete,
 }: {
   draft: ProviderProfile;
   fetchedModels: ProviderModel[];
   /** 测试前确保服务端拿到当前草稿(无条件落一次)。 */
   onBeforeTest: () => Promise<void>;
   onSettings: (settings: Settings) => void;
+  /** 测试完成后通知父组件（供额度条静默补刷或拾取被动响应头）。 */
+  onTestComplete?: () => void;
 }) {
   const { t } = useTranslation();
   const [testing, setTesting] = React.useState(false);
@@ -76,12 +101,11 @@ export function ProviderTestPanel({
       : mergedTestModels[0]?.modelId) || "";
   // The selected test model's persisted record drives whether we run the image-gen test path
   // (and hide the 3-mode chat panel) vs the chat test path.
-  const effectiveTestModelType = (() => {
-    const persisted = (draft.models ?? []).find((item) => item.modelId === effectiveTestModelId);
-    const merged = mergedTestModels.find((item) => item.modelId === effectiveTestModelId);
-    return String(persisted?.type ?? merged?.type ?? "CHAT").toUpperCase();
-  })();
-  const isImageTestMode = effectiveTestModelType === "IMAGE";
+  const selectedTestModelRecord =
+    (draft.models ?? []).find((item) => item.modelId === effectiveTestModelId) ??
+    mergedTestModels.find((item) => item.modelId === effectiveTestModelId) ??
+    null;
+  const isImageTestMode = isImageCapableModel(selectedTestModelRecord, draft);
   const testModeLabels: Record<ProviderTestMode, string> = {
     non_stream: t("settings:providers.mode_non_stream"),
     stream: t("settings:providers.mode_stream"),
@@ -99,7 +123,7 @@ export function ProviderTestPanel({
       (draft.models ?? []).find((item) => item.modelId === requestedModelId) ??
       mergedTestModels.find((item) => item.modelId === requestedModelId) ??
       null;
-    if (selectedTestModel && (selectedTestModel.type as string) === "IMAGE") {
+    if (selectedTestModel && isImageCapableModel(selectedTestModel, draft)) {
       setTestResult(t("settings:providers.test_img_starting"));
       try {
         await onBeforeTest();
@@ -128,6 +152,7 @@ export function ProviderTestPanel({
           }),
         );
         onSettings(await api.get<Settings>("settings"));
+        onTestComplete?.();
         toast.success(t("settings:providers.test_img_ok"));
       } catch (error) {
         const message = error instanceof Error ? error.message : t("settings:providers.test_img_failed");
@@ -176,7 +201,8 @@ export function ProviderTestPanel({
           }),
         );
         onSettings(await api.get<Settings>("settings"));
-        toast.success(t("settings:providers.test_done_ok"));
+        onTestComplete?.();
+        reportChecks(fallback.checks ?? [], t("settings:providers.test_done_ok"));
         return;
       }
       const checks: ProviderTestCheck[] = [];
@@ -246,7 +272,8 @@ export function ProviderTestPanel({
         }
       }
       onSettings(await api.get<Settings>("settings"));
-      toast.success(t("settings:providers.test_success"));
+      onTestComplete?.();
+      reportChecks(checks, t("settings:providers.test_success"));
     } catch (error) {
       const message = error instanceof Error ? error.message : t("settings:providers.test_failed");
       setTestInfo(null);
@@ -258,6 +285,9 @@ export function ProviderTestPanel({
     }
   };
 
+  const [testSelectOpen, setTestSelectOpen] = React.useState(false);
+  const selectedTestModel = mergedTestModels.find((model) => model.modelId === effectiveTestModelId);
+
   return (
     <SettingsGroup title={t("settings:providers.test_title")} fields>
       {/* 先选模型再测:下拉与「测试」同排,顺序即操作顺序。 */}
@@ -266,16 +296,34 @@ export function ProviderTestPanel({
           label={t("settings:providers.test_model")}
           control={
             <>
-              <Select value={effectiveTestModelId} onValueChange={setTestModelId}>
+              <Select
+                open={testSelectOpen}
+                onOpenChange={setTestSelectOpen}
+                value={effectiveTestModelId}
+                onValueChange={setTestModelId}
+              >
                 <SelectTrigger className="w-48 max-w-full" aria-label={t("settings:providers.test_model")}>
-                  <SelectValue placeholder={t("settings:providers.test_model_ph")} />
+                  <SelectValue placeholder={t("settings:providers.test_model_ph")}>
+                    {selectedTestModel
+                      ? getModelDisplayName(selectedTestModel.displayName, selectedTestModel.modelId)
+                      : undefined}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  {mergedTestModels.map((model) => (
-                    <SelectItem key={model.id ?? model.modelId} value={model.modelId}>
-                      {getModelDisplayName(model.displayName, model.modelId)}
-                    </SelectItem>
-                  ))}
+                  {testSelectOpen
+                    ? mergedTestModels.map((model) => (
+                        <SelectItem key={model.id ?? model.modelId} value={model.modelId}>
+                          {getModelDisplayName(model.displayName, model.modelId)}
+                        </SelectItem>
+                      ))
+                    : selectedTestModel ? (
+                        <SelectItem
+                          key={selectedTestModel.id ?? selectedTestModel.modelId}
+                          value={selectedTestModel.modelId}
+                        >
+                          {getModelDisplayName(selectedTestModel.displayName, selectedTestModel.modelId)}
+                        </SelectItem>
+                      ) : null}
                 </SelectContent>
               </Select>
               <Button variant="tertiary" size="compact" onClick={() => void test()} disabled={testing}>

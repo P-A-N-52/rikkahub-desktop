@@ -15,15 +15,18 @@ import {
   type SettingsTabId,
 } from "~/components/settings/settings-nav";
 import {
-  SETTINGS_PAGE_PANEL_ID,
   SettingsPageHeader,
+  SettingsPageViewport,
   useSettingsSnapshot,
 } from "~/components/settings/settings-panel";
 import { SettingsSidebarNav, useSettingsSearchFocus } from "~/components/settings/settings-search";
-import { SETTINGS_PAGES, SETTINGS_DOCKED_PAGES } from "~/components/settings/settings-registry";
+import {
+  prefetchSettingsAsyncData,
+  SETTINGS_DOCKED_PAGES,
+  SETTINGS_PAGES,
+} from "~/components/settings/settings-registry";
 
 import { Button } from "~/components/ui/button";
-import { ScrollArea } from "~/components/ui/scroll-area";
 import { useIsDesktop } from "~/hooks/use-mobile";
 import { cn } from "~/lib/utils";
 import {
@@ -81,7 +84,7 @@ function SettingsRouteHandoff({ search }: { search: string }) {
     // 只在挂载时交接一次;search 随后的变化与本次交接无关。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  return <div className="h-svh bg-background" />;
+  return <div className="h-full bg-background" />;
 }
 
 function SettingsPage({
@@ -110,11 +113,27 @@ function SettingsPage({
     navigate(`/settings${withSettingsLocation("", section, resolved)}`, { replace: true });
   };
   const pageKey = settingsPageKey(location.section, location.sub);
+  const renderedHasSub = pageKey.includes("/");
+  const Page = SETTINGS_PAGES[pageKey];
   useSettingsSearchFocus(pageKey);
+  React.useEffect(() => {
+    prefetchSettingsAsyncData();
+  }, []);
+  const initialPageKeyRef = React.useRef(pageKey);
+  const hasSwitchedPageRef = React.useRef(false);
+  if (initialPageKeyRef.current !== pageKey) {
+    hasSwitchedPageRef.current = true;
+  }
+  const animatePageSwitch = hasSwitchedPageRef.current;
+  // 钻进内容 / 退回导航只换显示的一屏;切二级时内容按页键重新挂载、从顶部开始。
+  const openContent = (section: SettingsTabId, sub: string | null) => {
+    go(section, sub);
+    setContentOpen(true);
+  };
 
   if (!settings) {
     return (
-      <div className="flex h-svh flex-col overflow-hidden bg-background">
+      <div className="relative flex h-full flex-col overflow-clip bg-background">
         <WindowControlsBar className="mt-1.5 mr-2" data-app-titlebar="" />
         <div className="flex min-h-0 flex-1 items-center justify-center text-muted-foreground">
           <Loader2 className="mr-2 size-4 animate-spin" />
@@ -124,17 +143,15 @@ function SettingsPage({
     );
   }
 
-  const Page = SETTINGS_PAGES[pageKey];
-  // 停靠页(双栏独立滚动)判据与模态外壳同源(SETTINGS_DOCKED_PAGES)。
   const docked = SETTINGS_DOCKED_PAGES.has(pageKey);
 
   return (
-    <div className="flex h-svh overflow-hidden bg-background">
+    <div className="relative flex h-full overflow-clip bg-background">
       <aside
         data-sidebar-surface=""
         data-app-titlebar=""
         className={cn(
-          "w-full flex-col bg-sidebar text-sidebar-foreground",
+          "rk-content-enter w-full flex-col bg-sidebar text-sidebar-foreground",
           contentOpen ? "hidden" : "flex",
         )}
       >
@@ -148,20 +165,14 @@ function SettingsPage({
                 <ArrowLeft className="size-4" />
               </Link>
             </Button>
-            <div className="text-sm font-semibold">{t("settings:nav.subtitle")}</div>
+            <div className="text-sm font-medium">{t("settings:nav.subtitle")}</div>
           </div>
         </div>
         <div className="flex min-h-0 flex-1 flex-col pt-2">
           <SettingsSidebarNav
             active={location.section}
-            onSelect={(next) => {
-              go(next, useSettingsDialogStore.getState().subBySection[next] ?? null);
-              setContentOpen(true);
-            }}
-            onLocate={(section, sub) => {
-              go(section, sub);
-              setContentOpen(true);
-            }}
+            onSelect={(next) => openContent(next, useSettingsDialogStore.getState().subBySection[next] ?? null)}
+            onLocate={openContent}
             listClassName="px-2 pb-2"
           />
         </div>
@@ -192,30 +203,16 @@ function SettingsPage({
           }
         />
         <main className="flex min-h-0 flex-1 flex-col">
-          {docked ? (
-            // 停靠页不走 Radix ScrollArea(其 display:table 内容层掐断栏内滚动的高度链),
-            // 定高 + overflow 收口的容器让 Split 栏内滚动接管。窄屏钻取式下 Split 堆叠成
-            // 单栏、栏内滚动类不生效(@2xl 以下),堆叠内容的滚动靠 min-h-0 撑出来的这根
-            // 容器滚动条——双栏宽时 Split 定高占满、容器本身无溢出,滚动条不出现。
-            <div
-              key={pageKey}
-              id={SETTINGS_PAGE_PANEL_ID}
-              role={location.sub ? "tabpanel" : undefined}
-              className="mx-auto min-h-0 w-full max-w-5xl animate-in fade-in-0 overflow-y-auto px-6 pt-1 pb-8 duration-(--ds-duration-fast) ease-(--ds-ease-swift) motion-reduce:animate-none"
-            >
-              <Page settings={settings} onSettings={setSettings} />
-            </div>
-          ) : (
-            <ScrollArea key={pageKey} className="h-full">
-              <div
-                id={SETTINGS_PAGE_PANEL_ID}
-                role={location.sub ? "tabpanel" : undefined}
-                className="mx-auto w-full max-w-5xl px-6 pt-1 pb-8"
-              >
-                <Page settings={settings} onSettings={setSettings} />
-              </div>
-            </ScrollArea>
-          )}
+          <SettingsPageViewport
+            key={pageKey}
+            docked={docked}
+            animate={animatePageSwitch || contentOpen}
+            hasSub={renderedHasSub}
+            className="h-full"
+            panelClassName="mx-auto w-full max-w-5xl"
+          >
+            <Page settings={settings} onSettings={setSettings} />
+          </SettingsPageViewport>
         </main>
       </div>
     </div>

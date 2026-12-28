@@ -31,7 +31,9 @@ export interface OAuthFlowMeta {
    *  (pi api/anthropic-messages.ts 内建),宿主聊天引擎不接:resolve 处闸门拦宿主全路径,
    *  前端据此隐藏聊天选择器入口、登录卡挂「仅工作区 + 合规」提示。
    *  【不变量】工作区引擎经 freshSubscriptionCredential(契约 host.models.credential)取令牌,
-   *  不经 resolveProviderAuthForProvider,故该闸门只护宿主全路径;若将来给聊天引擎加绕过
+   *  不经 resolveProviderAuthForProvider,故该闸门只护宿主全路径;用量探针
+   *  (model-providers/usage/probes/*-oauth-usage)同样经 freshSubscriptionCredential 取令牌
+   *  查各家官方用量端点,也属取令牌通道而非聊天出站,闸门不拦。若将来给聊天引擎加绕过
    *  resolve 的出站路径,或让别的引擎也走取令牌通道,须一并评估此闸门是否仍成立。 */
   chatCapable?: boolean;
   /** 设备码流的 verificationUri 是否已是免输入完整链接(RFC 8628 verification_uri_complete,
@@ -106,11 +108,13 @@ export const OAUTH_FLOWS: Record<OAuthFlowId, OAuthFlowMeta> = {
   },
 };
 
-/** 宿主 provider 行 → 所属 OAuth flow。已登录的行以 oauth.flow 为准;未登录的预置订阅
- *  供应商(还没有 oauth 行)按固定 UUID 反查。非订阅供应商返回 undefined。 */
-export function oauthFlowFor(provider: Pick<Provider, "id" | "oauth">): OAuthFlowMeta | undefined {
+/** 宿主 provider 行 → 所属 OAuth flow。已登录的行以 oauth.flow 为准;未登录时先读显式
+ *  oauthFlow(支持同 flow 多开订阅副本),再按固定 UUID 反查(兼容历史预置行)。非订阅返回 undefined。 */
+export function oauthFlowFor(provider: Pick<Provider, "id" | "oauth" | "oauthFlow">): OAuthFlowMeta | undefined {
   const byRow = provider.oauth?.flow ? OAUTH_FLOWS[provider.oauth.flow] : undefined;
   if (byRow) return byRow;
+  const byField = provider.oauthFlow ? OAUTH_FLOWS[provider.oauthFlow] : undefined;
+  if (byField) return byField;
   return Object.values(OAUTH_FLOWS).find((flow) => flow.presetProviderId === provider.id);
 }
 
@@ -120,15 +124,23 @@ export function isPresetOAuthProviderId(providerId: string): boolean {
 }
 
 const cache = new Map<OAuthFlowId, Promise<PiOAuthAuth>>();
+const overriddenFlows = new Set<OAuthFlowId>();
 
 /** 测试注入点:替换 flow 的 pi-ai 实现(如锁 toAuth 不触网)。生产代码不调。 */
 export function overrideOAuthFlow(flowId: OAuthFlowId, impl: PiOAuthAuth): void {
+  overriddenFlows.add(flowId);
   cache.set(flowId, Promise.resolve(impl));
 }
 
 /** 清除测试注入,恢复懒加载真实实现。生产代码不调。 */
 export function clearOAuthFlowOverride(flowId: OAuthFlowId): void {
+  overriddenFlows.delete(flowId);
   cache.delete(flowId);
+}
+
+/** 当前 flow 是否正处于测试替身注入态(供后台同步区分测试替身与真实登录)。 */
+export function isOAuthFlowOverridden(flowId: OAuthFlowId): boolean {
+  return overriddenFlows.has(flowId);
 }
 
 // 静态 import 所有 loader 与实现文件——bun --compile 只能打包静态引用。

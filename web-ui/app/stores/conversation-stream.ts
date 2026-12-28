@@ -11,8 +11,7 @@
 // (每 33ms 一帧的流式 chunk)不再打到侧边栏,列表重建从 30Hz 降到"开始/结束/
 // 标题生成"各一次。广播携带最新 createAt/updateAt,流式结束帧照常修正排序依据。
 //
-// SSE 消息/错误语义逐条继承自原 routes/conversations.tsx 的 useConversationDetail,
-// 行为保真清单见 tmp_doc/专题1-D族-细粒度订阅store方案。
+// SSE 消息/错误语义逐条继承自原 routes/conversations.tsx 的 useConversationDetail。
 import * as React from "react";
 
 import { toast } from "sonner";
@@ -28,6 +27,7 @@ import {
   applyConversationSnapshot,
   applyConversationSnapshotMeta,
   applyConversationTextDelta,
+  applyFallbackPolledConversationSnapshot,
   applyPolledConversationSnapshot,
   releaseConversationEntry,
   retainConversationEntry,
@@ -141,6 +141,8 @@ interface StreamRecord {
   controller: AbortController | null;
   pollTimer: ReturnType<typeof setInterval> | null;
   closeTimer: ReturnType<typeof setTimeout> | null;
+  /** 最近一次收到活跃 SSE 帧的本地时间戳(ms):SSE 健康推送期间免发冗余 10s HTTP 轮询。 */
+  lastSseAt: number;
   /** 注意力节奏:无人贴底观看时攒批的流式增量帧(见 records 下方注释)。 */
   pendingDeltas: ConversationTextDeltaEventDto[];
   deltaFlushTimer: ReturnType<typeof setTimeout> | null;
@@ -157,14 +159,25 @@ const records = new Map<string, StreamRecord>();
 // 块每 250ms 只重渲一次。正确性锚点:node_update(节点级权威帧)与轮询快照落地前
 // 先 flush 攒批保序;snapshot(连接首帧全量权威)直接作废攒批;重启/关闭清空。
 const UNFOCUSED_DELTA_FLUSH_MS = 250;
-let attentionConversationId: string | null = null;
+const retainedAttentionCounts = new Map<string, number>();
 
-/** 路由上报"贴底观看中"的会话;null = 无人贴底。回到贴底立即补齐攒批。 */
-export function setConversationStreamAttention(id: string | null): void {
-  attentionConversationId = id;
-  if (!id) return;
+function hasConversationStreamAttention(id: string): boolean {
+  return (retainedAttentionCounts.get(id) ?? 0) > 0;
+}
+
+/** 多栏安全的引用计数注意力登记：每列独立持有/释放，副栏离底绝不误清主栏逐帧流。 */
+export function retainConversationStreamAttention(id: string): () => void {
+  retainedAttentionCounts.set(id, (retainedAttentionCounts.get(id) ?? 0) + 1);
   const record = records.get(id);
   if (record) flushPendingDeltas(id, record);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const prev = retainedAttentionCounts.get(id) ?? 0;
+    if (prev <= 1) retainedAttentionCounts.delete(id);
+    else retainedAttentionCounts.set(id, prev - 1);
+  };
 }
 
 function clearPendingDeltas(record: StreamRecord): void {
@@ -219,6 +232,17 @@ function negotiationTokenFor(id: string): string | null {
 }
 
 const RELEASE_GRACE_MS = 50;
+const WARM_HOLD_TTL_MS = 450;
+
+let activeWarm: { id: string; release: () => void; timer: ReturnType<typeof setTimeout> } | null = null;
+
+function clearActiveWarm(): void {
+  if (!activeWarm) return;
+  const current = activeWarm;
+  activeWarm = null;
+  clearTimeout(current.timer);
+  current.release();
+}
 // SSE 是主路径,轮询只是"丢帧兜底"。原 2s 全量快照拉取会与 SSE 增量打架
 // (旧快照可能覆盖新帧,现由 R7-3 单调守卫拦截),且每轮反序列化整个对话在长会话
 // 上开销显著;10s 既保留兜底,又把开销压到可忽略。
@@ -228,27 +252,42 @@ const GENERATING_POLL_INTERVAL_MS = 10_000;
 // 避免污染同进程的其它测试文件)。
 const defaultFetchSnapshot = (id: string): Promise<ConversationDto> =>
   api.get<ConversationDto>(`conversations/${id}`);
+const defaultFetchWindowedSnapshot = (id: string): Promise<ConversationDto> =>
+  api.get<ConversationDto>(`conversations/${id}`, { searchParams: { window: 1 } });
 const defaultFetchNodesPage = (id: string, before: number, beforeId: string, limit?: number): Promise<ConversationNodesPageDto> =>
   api.get<ConversationNodesPageDto>(`conversations/${id}/nodes`, {
     searchParams: limit ? { before, beforeId, limit } : { before, beforeId },
   });
 let transport: typeof sse = sse;
 let fetchConversationSnapshot = defaultFetchSnapshot;
+let fetchWindowedConversationSnapshot = defaultFetchWindowedSnapshot;
 let fetchConversationNodesPage = defaultFetchNodesPage;
 
-/** 流式期间起 10s 轮询兜底;isGenerating 结束或流关闭即停(幂等,可反复调用)。 */
+/** 流式期间起 10s 轮询兜底(仅当 SSE 静默超阈值时触发窗口化拉取);isGenerating 结束或流关闭即停(幂等)。 */
 function syncPolling(id: string, record: StreamRecord): void {
   const generating = record.controller !== null && getDetail(id)?.isGenerating === true;
   if (generating && record.pollTimer === null) {
     record.pollTimer = setInterval(() => {
-      void fetchConversationSnapshot(id)
+      if (
+        record.lastSseAt > 0 &&
+        Date.now() - record.lastSseAt < GENERATING_POLL_INTERVAL_MS * 0.85
+      ) {
+        return;
+      }
+      void fetchWindowedConversationSnapshot(id)
         .then((data) => {
           if (records.get(id) !== record) return;
           // 先补齐攒批:本地 updateAt 才是当前值,R7-3 单调守卫的陈旧判定不失真
           flushPendingDeltas(id, record);
+          let staleRange: { from: number; to: number } | null = null;
           withSummaryBridge(id, () => {
-            applyPolledConversationSnapshot(data);
+            const outcome = applyFallbackPolledConversationSnapshot(data);
+            staleRange = outcome.staleRange;
           });
+          if (staleRange) {
+            const range: { from: number; to: number } = staleRange;
+            void repairStaleNodes(id, range.from, range.to);
+          }
           syncPolling(id, record);
         })
         .catch(() => {
@@ -282,6 +321,7 @@ function openStream(id: string, record: StreamRecord, options?: { negotiate?: bo
     {
       onMessage: ({ event, data }) => {
         if (record.controller !== controller) return;
+        record.lastSseAt = Date.now();
 
         if (event === "error" && data.type === "error") {
           toast.error(data.message);
@@ -334,9 +374,8 @@ function openStream(id: string, record: StreamRecord, options?: { negotiate?: bo
         }
 
         if (event === "text_delta" && data.type === "text_delta") {
-          useAppStore.getState().setClockOffset(data.serverTime);
-          // 注意力节奏:无人贴底观看本会话 -> 只攒批,定时器到点统一按序落地
-          if (attentionConversationId !== id) {
+          // 注意力节奏:无人贴底观看本会话 -> 只攒批,定时器到点统一按序落地(跳过 30Hz 墙钟校准)
+          if (!hasConversationStreamAttention(id)) {
             record.pendingDeltas.push(data);
             if (record.deltaFlushTimer === null) {
               record.deltaFlushTimer = setTimeout(() => {
@@ -436,6 +475,7 @@ function closeStream(id: string, record: StreamRecord): void {
   }
   setConversationEngineStatus(id, { busy: false }); // 无订阅即无来源,不留残影
   setConversationEngineUi(id, null);
+  setConversationSubscribing(id, false);
   releaseConversationEntry(id);
 }
 
@@ -468,6 +508,7 @@ export function acquireConversationStream(id: string): () => void {
       controller: null,
       pollTimer: null,
       closeTimer: null,
+      lastSseAt: 0,
       pendingDeltas: [],
       deltaFlushTimer: null,
     };
@@ -598,11 +639,40 @@ export async function ensureFullConversationDetail(id: string): Promise<Conversa
   return next && (next.nodesOffset ?? 0) === 0 ? next : null;
 }
 
+/**
+ * 指针按下(pointerdown)或快捷键切会话前的预热入口:比 click/useEffect 早 60~120ms 启动流与首帧快照,
+ * 让点击落定帧大概率直接命中 store 缓存。全局最多同时持有 1 条预热引用(严格守护 WebView2 六连接预算),
+ * 若用户拖走未触发点击,450ms 后自动释放。
+ */
+export function warmConversationStream(id: string): void {
+  if (!id) return;
+  if (activeWarm?.id === id) return;
+  // 已有活跃订阅(当前会话或分栏已打开)无需预热,顺手清掉此前悬而未决的旧预热槽
+  const existing = records.get(id);
+  if (existing && existing.refCount > 0 && existing.closeTimer === null) {
+    clearActiveWarm();
+    return;
+  }
+  clearActiveWarm();
+  const release = acquireConversationStream(id);
+  const timer = setTimeout(() => {
+    if (activeWarm?.id === id) {
+      activeWarm = null;
+      release();
+    }
+  }, WARM_HOLD_TTL_MS);
+  activeWarm = { id, release, timer };
+}
+
 /** React 侧订阅:挂载期间持有该会话的流(分栏 = 每窗格各挂一份,同会话自动共享)。 */
 export function useConversationSubscription(id: string | null): void {
   React.useEffect(() => {
     if (!id) return;
-    return acquireConversationStream(id);
+    const release = acquireConversationStream(id);
+    if (activeWarm?.id === id) {
+      clearActiveWarm();
+    }
+    return release;
   }, [id]);
 }
 
@@ -610,15 +680,25 @@ export function useConversationSubscription(id: string | null): void {
 export function installConversationStreamTestSeam(seam: {
   transport?: typeof sse;
   fetchConversationSnapshot?: (id: string) => Promise<ConversationDto>;
+  fetchWindowedConversationSnapshot?: (id: string) => Promise<ConversationDto>;
   fetchConversationNodesPage?: (id: string, before: number, beforeId: string, limit?: number) => Promise<ConversationNodesPageDto>;
 }): void {
   if (seam.transport) transport = seam.transport;
-  if (seam.fetchConversationSnapshot) fetchConversationSnapshot = seam.fetchConversationSnapshot;
+  if (seam.fetchConversationSnapshot) {
+    fetchConversationSnapshot = seam.fetchConversationSnapshot;
+    if (!seam.fetchWindowedConversationSnapshot) {
+      fetchWindowedConversationSnapshot = seam.fetchConversationSnapshot;
+    }
+  }
+  if (seam.fetchWindowedConversationSnapshot) {
+    fetchWindowedConversationSnapshot = seam.fetchWindowedConversationSnapshot;
+  }
   if (seam.fetchConversationNodesPage) fetchConversationNodesPage = seam.fetchConversationNodesPage;
 }
 
 /** 测试专用:关断全部流、清空监听与注入。 */
 export function resetConversationStreamForTest(): void {
+  clearActiveWarm();
   // closeStream 会从 records 删除自身条目,按首元素消费直到清空
   while (records.size > 0) {
     const [id, record] = records.entries().next().value!;
@@ -626,8 +706,9 @@ export function resetConversationStreamForTest(): void {
   }
   summaryListeners.clear();
   negotiationTokens.clear();
-  attentionConversationId = null;
+  retainedAttentionCounts.clear();
   transport = sse;
   fetchConversationSnapshot = defaultFetchSnapshot;
+  fetchWindowedConversationSnapshot = defaultFetchWindowedSnapshot;
   fetchConversationNodesPage = defaultFetchNodesPage;
 }

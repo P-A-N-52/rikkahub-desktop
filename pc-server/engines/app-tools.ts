@@ -23,13 +23,14 @@
 //   content 即全部信息,不带 display(避免大文本在引擎记忆里双写)。
 
 import type { AppToolResult, AppToolSpec, PermissionCheck, PermissionGrant } from "./contract";
+import { sliceCodePoints } from "../foundation/task-notification-format";
 import type { Assistant, Conversation, JsonValue, Model, ToolOutputEntry } from "../foundation/types";
 import type { GenerationEventSink, GenerationTarget } from "../inference-engine/events";
 import { gateToolApproval } from "../inference-engine/approval-flow";
 import { gateAskUser } from "../inference-engine/ask-user-flow";
 import { appToolSessionAllowKey, decideAppToolPermission, decideEngineToolPermission, pluginToolApprovalState, pluginToolSessionKey } from "../tools/approval";
 import { ASK_USER_TOOL_NAME, normalizeAskUserQuestions, serializeAskUserAnswer } from "../tools/ask-user";
-import { openAiLocalTools, openAiMcpTools, openAiSearchTools } from "../tools/bound";
+import { openAiImageTools, openAiLocalTools, openAiMcpTools, openAiSearchTools } from "../tools/bound";
 import { executeToolCall, realizeToolResult, toolResultToParts } from "../tools/execution";
 import { openAiToolOutput } from "../tools/format";
 import { getWorkspace, touchWorkspaceAccess } from "../workspace";
@@ -70,6 +71,7 @@ function specFromDeclaration(fn: Record<string, unknown>): AppToolSpec {
 export function generalToolSpecs(assistant: Assistant, model?: Model | null): AppToolSpec[] {
   const declarations = [
     ...openAiSearchTools(model),
+    ...openAiImageTools({ workspace: true }),
     ...openAiLocalTools(assistant).filter(
       (tool) => tool.function.name === "save_memory" || tool.function.name === ASK_USER_TOOL_NAME,
     ),
@@ -94,13 +96,14 @@ function generalResult(entries: ToolOutputEntry[]): AppToolResult {
 
 /** 审批通知/状态摘要(域4-1):取审批对象本体,截断防爆通知体。 */
 function summaryOf(value: JsonValue | undefined): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim().slice(0, 120) : undefined;
+  return typeof value === "string" && value.trim() ? sliceCodePoints(value.trim(), 120) : undefined;
 }
 
 async function callAskUser(ctx: AppToolsContext, call: AppToolInvocation): Promise<AppToolResult> {
   const normalized = normalizeAskUserQuestions(call.args.questions);
   if ("error" in normalized) throw new Error(normalized.error);
-  const summary = normalized.questions[0]?.question.trim().slice(0, 120);
+  const rawQuestion = normalized.questions[0]?.question.trim();
+  const summary = rawQuestion ? sliceCodePoints(rawQuestion, 120) : undefined;
   const resolution = await gateAskUser({
     conversationId: ctx.conversation.id,
     toolCallId: call.toolCallId,
@@ -117,7 +120,7 @@ async function callGeneralTool(ctx: AppToolsContext, call: AppToolInvocation): P
   const { name, args, toolCallId } = call;
   const argsJson = JSON.stringify(args);
   const approval = decideAppToolPermission(name, ctx.assistant, ctx.conversation, argsJson);
-  const summary = summaryOf(args.url ?? args.query ?? args.content ?? args.path ?? args.command);
+  const summary = summaryOf(args.url ?? args.query ?? args.prompt ?? args.content ?? args.path ?? args.command);
   const sessionAllowKey = appToolSessionAllowKey(name, ctx.conversation);
   await gateToolApproval(approval, {
     conversationId: ctx.conversation.id,
@@ -132,6 +135,8 @@ async function callGeneralTool(ctx: AppToolsContext, call: AppToolInvocation): P
     conversationId: ctx.conversation.id,
     conversationTitle: ctx.conversation.title,
     messageNodeId: ctx.target?.node.id,
+    assistantMessageId: ctx.target?.message.id,
+    activeModelId: ctx.model?.id,
     signal: ctx.signal,
   });
   return generalResult(await realizeToolResult(await toolResultToParts(raw)));

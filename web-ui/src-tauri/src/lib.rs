@@ -1,9 +1,8 @@
 //! Rikkahub desktop shell: application setup and public IPC commands.
-//! Window/menu behavior and owned backend lifecycle each have a single module.
+//! Window/menu, notifications, and owned backend lifecycle each have a single module.
 
-use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager};
 
 mod config;
@@ -12,6 +11,8 @@ mod desktop;
 mod environment;
 #[cfg(target_os = "macos")]
 mod fonts;
+mod linux_desktop;
+mod notifications;
 mod sidecar;
 mod startup;
 #[cfg(target_os = "macos")]
@@ -22,6 +23,25 @@ use config::{
     save_user_config,
 };
 use desktop::minimize_to_tray_enabled;
+
+static STARTUP_EXE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn startup_exe_path() -> PathBuf {
+    STARTUP_EXE_PATH
+        .get_or_init(|| {
+            std::env::current_exe()
+                .map(linux_desktop::sanitize_executable_path)
+                .unwrap_or_else(|_| PathBuf::from("rikkahub"))
+        })
+        .clone()
+}
+
+/// Platform environment setup run before GTK / Tauri initialization.
+pub fn prepare_platform_environment() {
+    let _ = startup_exe_path();
+    #[cfg(target_os = "linux")]
+    linux_desktop::configure_environment();
+}
 
 #[tauri::command]
 fn get_data_dir(app: AppHandle) -> Result<String, String> {
@@ -55,14 +75,36 @@ fn set_minimize_to_tray(app: AppHandle, enabled: bool) -> Result<(), String> {
     save_user_config(&app, &cfg)
 }
 
+#[tauri::command]
+fn is_tray_available() -> bool {
+    desktop::is_tray_available()
+}
+
+/// 统一无损重启命令（跨平台修改端口/数据目录后「立即重启」与 Linux 原地更新后重启共用）：
+///   1. 销毁提醒浮窗并优雅停掉 sidecar，确保 SQLite WAL / state.json 刷盘并释放实例锁与端口；
+///   2. 显式调用 `tauri_plugin_single_instance::destroy(&app)` 同步释放单实例锁，避免新实例撞锁自退；
+///   3. 使用启动期固化的干净路径 `startup_exe_path()` 拉起新进程并退出当前进程。
+#[tauri::command]
+fn restart_app(app: AppHandle) -> Result<(), String> {
+    notifications::destroy_notification_window(&app);
+    if let Err(error) = sidecar::stop_for_restart(&app) {
+        startup::log(&format!("Restart sidecar shutdown warning: {error}"));
+    }
+    tauri_plugin_single_instance::destroy(&app);
+
+    let exe = startup_exe_path();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    std::process::Command::new(&exe)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("Failed to relaunch {}: {e}", exe.display()))?;
+    std::process::exit(0);
+}
+
 /// Launches an installer .exe as a detached process so our shell exiting doesn't take it
 /// down. Used by the in-app update flow: backend downloads to the data directory's cache,
 /// frontend calls this to launch it, then the user is prompted to close Rikkahub so the
 /// NSIS installer's "close target app" check doesn't block.
-///
-/// We don't attach the child to the kill-on-close job object (that's only for the sidecar)
-/// and we drop the `Child` handle without `wait()` so the installer process is fully
-/// independent. After this returns Ok, the caller should immediately exit the app.
 #[tauri::command]
 #[cfg(windows)]
 fn launch_installer(path: String) -> Result<(), String> {
@@ -74,7 +116,6 @@ fn launch_installer(path: String) -> Result<(), String> {
     if !installer_path.exists() {
         return Err(format!("Installer not found: {}", installer_path.display()));
     }
-    // Sanity: only allow .exe so we don't accidentally run scripts the backend handed us.
     let ext_ok = installer_path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -91,16 +132,6 @@ fn launch_installer(path: String) -> Result<(), String> {
         .map_err(|e| format!("Failed to launch installer: {e}"))
 }
 
-/// 启动安装器为独立进程,脱离壳可能所在的 Job Object。
-///
-/// 壳(rikkahub.exe)自己不入它给 sidecar 建的 KILL_ON_JOB_CLOSE job,正常双击启动时安装器
-/// 不会被连坐;但若壳被外部放进 job(从 IDE / 沙箱 / 进程监视器拉起),Windows 会自动把安装器
-/// 加入同一 job,壳退出时 KILL_ON_JOB_CLOSE 会连坐杀掉安装器。CREATE_BREAKAWAY_FROM_JOB 让
-/// 子进程脱离 job;若所处 job 不允许 breakaway,回退普通 spawn 保证安装器至少能启动。
-///
-/// 注意:这里只用 CreateProcess 不用 ShellExecute("runas")——当前 installMode=currentUser,
-/// 安装器 manifest 是 asInvoker,CreateProcess 直接启动不弹 UAC;改 runas 会强制提升、每次
-/// 更新都弹 UAC,是 UX 退化。将来 installMode 改 perMachine/both 再换 ShellExecuteW。
 #[cfg(windows)]
 fn spawn_installer(installer: &Path) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
@@ -149,19 +180,33 @@ pub fn print_system_fonts() -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    let _ = startup_exe_path();
+
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(target_os = "linux")]
+    let register_single_instance = linux_desktop::has_session_dbus();
+    #[cfg(not(target_os = "linux"))]
+    let register_single_instance = true;
+
+    if register_single_instance {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             startup::log("Second launch received; restoring existing window");
             desktop::show_main_window(app);
-        }))
+        }));
+    } else {
+        startup::log("D-Bus session bus unavailable; skipping single-instance plugin");
+    }
+
+    builder
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
+                .with_denylist(&[notifications::WINDOW_LABEL])
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all()
                         & !tauri_plugin_window_state::StateFlags::VISIBLE
@@ -170,6 +215,7 @@ pub fn run() {
                 .build(),
         )
         .manage(sidecar::SidecarState::default())
+        .manage(notifications::NotificationWindowState::default())
         .invoke_handler(tauri::generate_handler![
             get_data_dir,
             set_data_dir,
@@ -177,6 +223,13 @@ pub fn run() {
             open_update_dmg,
             get_minimize_to_tray,
             set_minimize_to_tray,
+            is_tray_available,
+            restart_app,
+            notifications::sync_notification_context,
+            notifications::dismiss_task_notification,
+            notifications::notification_window_ready,
+            notifications::present_notification_window,
+            notifications::activate_task_notification,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -196,6 +249,7 @@ pub fn run() {
                         startup::show_error(&handle, "Rikkahub 启动失败", &error, true);
                         return Ok(());
                     }
+                    sidecar::set_ui_origin(&handle, url.origin().ascii_serialization());
                     startup::log(&format!(
                         "Development backend owned by launcher; WebView: {url}"
                     ));

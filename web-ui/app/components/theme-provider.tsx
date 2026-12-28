@@ -1,28 +1,141 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import i18n from "~/i18n";
+import { persistDisplayPatchSilent } from "~/lib/settings-patch";
 import { getSystemInfoSnapshot, isTauriEnvironment } from "~/lib/system-info";
+import {
+  applyWallpaperVariablesToRoot,
+  clearWallpaperVariablesFromRoot,
+  resolveWallpaperEffectiveDark,
+  sanitizeWallpaperSetting,
+} from "~/lib/wallpaper-engine";
 import api from "~/services/api";
 import { useSettingsStore } from "~/stores/app-store";
-import type { DisplaySetting } from "~/types";
+import type { DisplaySetting, WallpaperMode, WallpaperSetting } from "~/types";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export type ThemeMode = "dark" | "light" | "system";
 export type Theme = ThemeMode;
 
-// 所有内置预置主题的 data-theme 值。新增预置主题时:在 app.css 写对应的
-// :root[data-theme="..."] / :root.dark[data-theme="..."] 变量块,再在这里登记,
-// 然后到 conversation-sidebar 的 COLOR_THEME_OPTIONS 加选项。
-export const BUILTIN_COLOR_THEMES: readonly string[] = [
-  "default",
-  "mono",
-  "claude",
-  "claude-plus",
-  "vermillion",
-  "amber-mono",
-  "mx-brutalist",
-  "tiesen",
-  "vescrow",
+export interface BuiltinColorThemeMeta {
+  readonly id: string;
+  readonly labelKey: string;
+  readonly descKey: string;
+  readonly preview: {
+    readonly light: { readonly bg: string; readonly accent: string };
+    readonly dark: { readonly bg: string; readonly accent: string };
+  };
+}
+
+// 所有内置精调双模主题的单一目录源:CSS 定义在 app.css(default) 与 styles/color-themes.css。
+export const BUILTIN_COLOR_THEME_CATALOG: readonly BuiltinColorThemeMeta[] = [
+  {
+    id: "default",
+    labelKey: "color_default",
+    descKey: "color_default_desc",
+    preview: {
+      light: { bg: "#f5f2eb", accent: "#2d4739" },
+      dark: { bg: "#1e211f", accent: "#78ba98" },
+    },
+  },
+  {
+    id: "claude",
+    labelKey: "color_claude",
+    descKey: "color_claude_desc",
+    preview: {
+      light: { bg: "#f5f3ec", accent: "#d97757" },
+      dark: { bg: "#1d1d1b", accent: "#d97757" },
+    },
+  },
+  {
+    id: "azure",
+    labelKey: "color_azure",
+    descKey: "color_azure_desc",
+    preview: {
+      light: { bg: "#f4f6f9", accent: "#0a64d6" },
+      dark: { bg: "#1b1d21", accent: "#3b8eff" },
+    },
+  },
+  {
+    id: "ocean",
+    labelKey: "color_ocean",
+    descKey: "color_ocean_desc",
+    preview: {
+      light: { bg: "#edf5fa", accent: "#0b6a9e" },
+      dark: { bg: "#0e2230", accent: "#7cb8d4" },
+    },
+  },
+  {
+    id: "nature",
+    labelKey: "color_nature",
+    descKey: "color_nature_desc",
+    preview: {
+      light: { bg: "#f4eee0", accent: "#2d5a27" },
+      dark: { bg: "#191f15", accent: "#82b882" },
+    },
+  },
+  {
+    id: "dusk",
+    labelKey: "color_dusk",
+    descKey: "color_dusk_desc",
+    preview: {
+      light: { bg: "#f1f1ec", accent: "#635e33" },
+      dark: { bg: "#161820", accent: "#cfd0a0" },
+    },
+  },
+  {
+    id: "elegant",
+    labelKey: "color_elegant",
+    descKey: "color_elegant_desc",
+    preview: {
+      light: { bg: "#eff2f6", accent: "#475263" },
+      dark: { bg: "#1b212d", accent: "#d4a64d" },
+    },
+  },
+  {
+    id: "luxury",
+    labelKey: "color_luxury",
+    descKey: "color_luxury_desc",
+    preview: {
+      light: { bg: "#f2f2f2", accent: "#1e1e1e" },
+      dark: { bg: "#1b1b1b", accent: "#c9b56a" },
+    },
+  },
+  {
+    id: "retro",
+    labelKey: "color_retro",
+    descKey: "color_retro_desc",
+    preview: {
+      light: { bg: "#f6efe0", accent: "#9a4a12" },
+      dark: { bg: "#1d1917", accent: "#e4bf6a" },
+    },
+  },
 ];
+
+export const BUILTIN_COLOR_THEMES: readonly string[] = BUILTIN_COLOR_THEME_CATALOG.map((item) => item.id);
+
+// 已汰换的早期预设平滑映射至最接近的新版双模主题，升级后零断档。
+export const LEGACY_BUILTIN_THEME_MAP: Readonly<Record<string, string>> = {
+  "claude-plus": "claude",
+  vermillion: "claude",
+  mono: "luxury",
+  "amber-mono": "retro",
+  tiesen: "azure",
+  vescrow: "ocean",
+  "mx-brutalist": "default",
+  "t3-chat": "default",
+  bubblegum: "default",
+};
 
 // colorTheme 是内置主题名(default/claude/mono)或用户主题的 id("user-xxx"),所以用 string。
 export type ColorTheme = string;
@@ -56,6 +169,10 @@ type ThemeProviderState = {
   addUserTheme: (data: { name: string; css: CustomThemeCss }) => UserTheme;
   updateUserTheme: (id: string, patch: { name?: string; css?: CustomThemeCss }) => void;
   deleteUserTheme: (id: string) => void;
+  wallpaper: WallpaperSetting | null;
+  setWallpaper: (next: WallpaperSetting | null) => void;
+  previewWallpaperPatch: (patch: Partial<WallpaperSetting>) => void;
+  commitWallpaperPatch: (patch: Partial<WallpaperSetting>) => void;
 };
 
 const initialState: ThemeProviderState = {
@@ -67,15 +184,49 @@ const initialState: ThemeProviderState = {
   addUserTheme: () => ({ id: "", name: "", css: { light: "", dark: "" } }),
   updateUserTheme: () => null,
   deleteUserTheme: () => null,
+  wallpaper: null,
+  setWallpaper: () => null,
+  previewWallpaperPatch: () => null,
+  commitWallpaperPatch: () => null,
 };
 
 const ThemeProviderContext = createContext<ThemeProviderState>(initialState);
+const ActiveWallpaperModeContext = createContext<WallpaperMode | null>(null);
 
 const COLOR_THEME_STORAGE_SUFFIX = "-color";
 const USER_THEMES_STORAGE_SUFFIX = "-user-themes";
 const LEGACY_CUSTOM_LIGHT_SUFFIX = "-custom-light";
 const LEGACY_CUSTOM_DARK_SUFFIX = "-custom-dark";
 const CUSTOM_THEME_STYLE_ID = "rikkahub-custom-theme";
+
+let themeSwitchOuterRaf: number | null = null;
+let themeSwitchInnerRaf: number | null = null;
+
+/** 换配色的那一帧关掉全部过渡(next-themes 的 disableTransitionOnChange 同法):否则带
+ *  transition-colors 的元素(按钮、侧栏行、气泡)各自渐变,其余元素瞬切,新旧配色混在一起。
+ *  连续快速切主题时必须先取消上一次未到期的双 rAF,防止前一次恢复定时器在新主题首帧绘制前提前撤掉禁过渡类导致全屏混色闪动。 */
+function withTransitionsSuppressed(root: HTMLElement, apply: () => void): void {
+  if (themeSwitchOuterRaf !== null) {
+    window.cancelAnimationFrame(themeSwitchOuterRaf);
+    themeSwitchOuterRaf = null;
+  }
+  if (themeSwitchInnerRaf !== null) {
+    window.cancelAnimationFrame(themeSwitchInnerRaf);
+    themeSwitchInnerRaf = null;
+  }
+  root.classList.add("rk-theme-switching");
+  apply();
+  const flushTarget = window.document.body ?? root;
+  void window.getComputedStyle(flushTarget).backgroundColor;
+  // 双 rAF 确保新配色已提交并绘制一帧后再恢复过渡。
+  themeSwitchOuterRaf = window.requestAnimationFrame(() => {
+    themeSwitchOuterRaf = null;
+    themeSwitchInnerRaf = window.requestAnimationFrame(() => {
+      themeSwitchInnerRaf = null;
+      root.classList.remove("rk-theme-switching");
+    });
+  });
+}
 
 function isThemeMode(value: unknown): value is ThemeMode {
   return value === "light" || value === "dark" || value === "system";
@@ -134,6 +285,7 @@ type ThemePrefs = {
   mode: ThemeMode;
   colorTheme: ColorTheme;
   userThemes: UserTheme[];
+  wallpaper: WallpaperSetting | null;
 };
 
 function sanitizeUserThemes(raw: unknown): UserTheme[] | null {
@@ -150,13 +302,14 @@ function sanitizeUserThemes(raw: unknown): UserTheme[] | null {
   );
 }
 
-// 归一化 colorTheme:兜底已删除的内置主题、旧版 "custom"、以及指向不存在用户主题的脏值。
-function resolveColorTheme(stored: unknown, userThemes: UserTheme[], fallback: ColorTheme): ColorTheme {
+// 归一化 colorTheme:平滑迁移旧版预设、旧版 "custom"、以及指向不存在用户主题的脏值。
+export function resolveColorTheme(stored: unknown, userThemes: UserTheme[], fallback: ColorTheme): ColorTheme {
   if (typeof stored !== "string" || !stored) return fallback;
   // 旧版固定槽 "custom" → 映射到迁移后的第一条用户主题
   if (stored === "custom") return userThemes[0]?.id ?? fallback;
-  // 已移除的内置主题
-  if (stored === "t3-chat" || stored === "bubblegum") return fallback;
+  // 已升级替换的旧版内置主题 → 自动映射到色相最接近的新版主题
+  const mappedLegacy = LEGACY_BUILTIN_THEME_MAP[stored];
+  if (mappedLegacy) return mappedLegacy;
   // 指向不存在用户主题的脏值
   if (stored.startsWith("user-")) {
     return userThemes.some((u) => u.id === stored) ? stored : fallback;
@@ -164,18 +317,21 @@ function resolveColorTheme(stored: unknown, userThemes: UserTheme[], fallback: C
   return BUILTIN_COLOR_THEMES.includes(stored) ? stored : fallback;
 }
 
-/** displaySetting 里存过主题(三键任一存在)才返回值;全缺 = 后端尚无记录(触发迁移)。 */
+/** displaySetting 里存过主题或壁纸(四键任一存在)才返回值;全缺 = 后端尚无记录(触发迁移)。 */
 function prefsFromDisplaySetting(
   ds: DisplaySetting | undefined,
   defaults: { mode: ThemeMode; colorTheme: ColorTheme },
 ): ThemePrefs | null {
   if (!ds) return null;
-  if (!("themeMode" in ds) && !("colorTheme" in ds) && !("userThemes" in ds)) return null;
+  if (!("themeMode" in ds) && !("colorTheme" in ds) && !("userThemes" in ds) && !("wallpaper" in ds)) {
+    return null;
+  }
   const userThemes = sanitizeUserThemes(ds.userThemes) ?? [];
   return {
     mode: isThemeMode(ds.themeMode) ? ds.themeMode : defaults.mode,
     colorTheme: resolveColorTheme(ds.colorTheme, userThemes, defaults.colorTheme),
     userThemes,
+    wallpaper: sanitizeWallpaperSetting(ds.wallpaper),
   };
 }
 
@@ -218,6 +374,7 @@ function readLegacyPrefs(
     mode: isThemeMode(modeRaw) ? modeRaw : defaults.mode,
     colorTheme: resolveColorTheme(colorRaw, userThemes, defaults.colorTheme),
     userThemes,
+    wallpaper: null,
   };
 }
 
@@ -237,22 +394,11 @@ function clearLegacyPrefs(storageKey: string): void {
   }
 }
 
-/** 乐观更新 store(settings 镜像随之落盘)并 POST 后端;失败静默——本地已生效,
- *  下次改动或权威快照到达后自然校正。返回 POST 是否成功:常规交互路径不关心,
+/** 乐观更新 store(共享 displaySetting 串行合并队列与字段代际守卫)并 POST 后端;失败静默——
+ *  本地已生效,下次改动或权威快照到达后自然校正。返回 POST 是否成功:常规交互路径不关心,
  *  一次性迁移路径(A3)必须确认后端落盘才能清 localStorage 旧键。 */
 async function persistDisplayPatch(patch: Partial<DisplaySetting>): Promise<boolean> {
-  const store = useSettingsStore.getState();
-  const current = store.settings;
-  if (current) {
-    store.setSettings({ ...current, displaySetting: { ...current.displaySetting, ...patch } });
-  }
-  try {
-    await api.post<{ status: string }>("settings/display", patch);
-    return true;
-  } catch {
-    /* 离线/后端重启窗口:本地状态已生效,放弃本次落盘 */
-    return false;
-  }
+  return persistDisplayPatchSilent(patch);
 }
 
 export function ThemeProvider({
@@ -267,10 +413,14 @@ export function ThemeProvider({
     const defaults = { mode: defaultTheme, colorTheme: defaultColorTheme };
     return (
       prefsFromDisplaySetting(useSettingsStore.getState().settings?.displaySetting, defaults) ??
-      readLegacyPrefs(storageKey, defaults) ?? { ...defaults, userThemes: [] }
+      readLegacyPrefs(storageKey, defaults) ?? { ...defaults, userThemes: [], wallpaper: null }
     );
   });
-  const { mode: theme, colorTheme, userThemes } = prefs;
+  const { mode: theme, colorTheme, userThemes, wallpaper } = prefs;
+  const wallpaperRef = useRef<WallpaperSetting | null>(wallpaper);
+  wallpaperRef.current = wallpaper;
+  // 滑杆连续拖拽实时预览窗口内屏蔽在途旧 SSE 快照对 wallpaper 的回弹覆盖;松手 commit 时立即归零解封。
+  const wallpaperPreviewGuardUntilRef = useRef(0);
 
   // 权威快照(或其他窗口的改动)到达 → 跟随。本组件自己的改动经 persistDisplayPatch
   // 乐观写入 store,回到这里是等值 no-op,不会成环。
@@ -278,13 +428,16 @@ export function ThemeProvider({
   useEffect(() => {
     const next = prefsFromDisplaySetting(displaySetting, { mode: defaultTheme, colorTheme: defaultColorTheme });
     if (!next) return;
-    setPrefs((prev) =>
-      prev.mode === next.mode &&
-      prev.colorTheme === next.colorTheme &&
-      JSON.stringify(prev.userThemes) === JSON.stringify(next.userThemes)
+    const preserveLiveWallpaper = Date.now() < wallpaperPreviewGuardUntilRef.current;
+    setPrefs((prev) => {
+      const effectiveWallpaper = preserveLiveWallpaper ? prev.wallpaper : next.wallpaper;
+      return prev.mode === next.mode &&
+        prev.colorTheme === next.colorTheme &&
+        JSON.stringify(prev.userThemes) === JSON.stringify(next.userThemes) &&
+        JSON.stringify(prev.wallpaper) === JSON.stringify(effectiveWallpaper)
         ? prev
-        : next,
-    );
+        : { ...next, wallpaper: effectiveWallpaper };
+    });
   }, [displaySetting, defaultTheme, defaultColorTheme]);
 
   // 一次性迁移:旧版数据还躺在本 origin 的 localStorage 里 → 若后端尚无主题记录,
@@ -329,57 +482,18 @@ export function ThemeProvider({
     };
   }, [storageKey, defaultTheme, defaultColorTheme]);
 
-  useEffect(() => {
-    const root = window.document.documentElement;
-    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-
-    const applyMode = (mode: ThemeMode) => {
-      root.classList.remove("light", "dark");
-      const resolved = mode === "system" ? (mediaQuery.matches ? "dark" : "light") : mode;
-      root.classList.add(resolved);
-      // 【预绘制·写侧】把解析后的明暗值持久化,供 root.tsx <head> 内联脚本
-      // (读侧,搜同键名)在下次启动首帧前重放,消除暗色用户冷启动白闪。
-      try {
-        localStorage.setItem("rikkahub.prepaint.theme.v1", resolved);
-      } catch {
-        /* 配额/隐私模式:缺失仅退化为旧行为(首帧 light) */
-      }
-    };
-
-    applyMode(theme);
-
-    if (theme !== "system") {
-      return;
-    }
-
-    const onSystemThemeChange = () => {
-      applyMode("system");
-    };
-
-    mediaQuery.addEventListener("change", onSystemThemeChange);
-
-    return () => {
-      mediaQuery.removeEventListener("change", onSystemThemeChange);
-    };
-  }, [theme]);
-
+  // 同步 macOS 原生窗口外观；system 必须清除覆盖，否则 WKWebView 的系统主题监听也会被锁定。
   useEffect(() => {
     if (!isTauriEnvironment() || getSystemInfoSnapshot().platform !== "macos") return;
-    // 先订阅上面的媒体查询，再修改 macOS 外观；system 必须清除覆盖，
-    // 不能写入解析后的明暗值，否则 WKWebView 的系统主题监听也会被锁定。
     void getCurrentWindow().setTheme(theme === "system" ? null : theme).catch((error) => {
       console.warn("[theme] Failed to sync the macOS window appearance", error);
     });
   }, [theme]);
-
-  useEffect(() => {
-    const root = window.document.documentElement;
-    root.dataset.theme = colorTheme;
-  }, [colorTheme]);
-
   // 把所有用户主题的 CSS 同时注入到同一个 <style>:每条按自己的 data-theme 作用域隔离,
   // 只有当前 colorTheme 匹配的那条才真正生效,切换主题零延迟、无需重新注入。
-  useEffect(() => {
+  // 置于 data-theme / 明暗类同步之前且统一走 useLayoutEffect(浏览器绘制前同步生效),
+  // 消除 React 选中勾已切到新主题、但 <html data-theme> 滞后一帧才变色造成的桌面 WebView 双帧闪烁。
+  useIsomorphicLayoutEffect(() => {
     const blocks = userThemes
       .map((ut) => {
         const light = scopeCssForTheme(ut.css.light, ut.id, "light");
@@ -405,7 +519,88 @@ export function ThemeProvider({
     }
   }, [userThemes]);
 
+  useIsomorphicLayoutEffect(() => {
+    const root = window.document.documentElement;
+    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+    const applyModeAndWallpaper = (mode: ThemeMode) => {
+      const baseDark = mode === "system" ? mediaQuery.matches : mode === "dark";
+      const activeWallpaper = wallpaper?.enabled ? wallpaper : null;
+      const effectiveDark = activeWallpaper
+        ? resolveWallpaperEffectiveDark(activeWallpaper, baseDark)
+        : baseDark;
+      const resolved = effectiveDark ? "dark" : "light";
+      const classChanged = !root.classList.contains(resolved);
+      const modeChanged = (root.dataset.wallpaperMode ?? null) !== (activeWallpaper?.mode ?? null);
+
+      const syncDom = () => {
+        if (activeWallpaper) {
+          applyWallpaperVariablesToRoot(root, activeWallpaper, baseDark);
+        } else {
+          clearWallpaperVariablesFromRoot(root);
+        }
+        if (classChanged) {
+          root.classList.remove("light", "dark");
+          root.classList.add(resolved);
+        }
+        if (root.style.colorScheme !== resolved) {
+          root.style.colorScheme = resolved;
+        }
+      };
+
+      if (classChanged || modeChanged) {
+        withTransitionsSuppressed(root, syncDom);
+      } else {
+        syncDom();
+      }
+
+      // 【预绘制·写侧】把解析后的明暗值持久化,供 root.tsx <head> 内联脚本
+      // (读侧,搜同键名)在下次启动首帧前重放,消除暗色用户冷启动白闪。
+      try {
+        localStorage.setItem("rikkahub.prepaint.theme.v1", resolved);
+      } catch {
+        /* 配额/隐私模式:缺失仅退化为旧行为(首帧 light) */
+      }
+    };
+
+    applyModeAndWallpaper(theme);
+
+    if (theme !== "system") {
+      return;
+    }
+
+    const onSystemThemeChange = () => {
+      applyModeAndWallpaper("system");
+    };
+
+    mediaQuery.addEventListener("change", onSystemThemeChange);
+
+    return () => {
+      mediaQuery.removeEventListener("change", onSystemThemeChange);
+    };
+  }, [theme, wallpaper]);
+
+  useIsomorphicLayoutEffect(() => {
+    const root = window.document.documentElement;
+    if (root.dataset.theme === colorTheme) return;
+    withTransitionsSuppressed(root, () => {
+      root.dataset.theme = colorTheme;
+    });
+  }, [colorTheme]);
+
   const setTheme = useCallback((next: ThemeMode) => {
+    const currentWallpaper = wallpaperRef.current;
+    if (next !== "system" && currentWallpaper?.enabled && currentWallpaper.autoThemeSync) {
+      const updatedWallpaper = sanitizeWallpaperSetting({
+        ...currentWallpaper,
+        autoThemeSync: false,
+      });
+      wallpaperPreviewGuardUntilRef.current = 0;
+      wallpaperRef.current = updatedWallpaper;
+      setPrefs((prev) => ({ ...prev, mode: next, wallpaper: updatedWallpaper }));
+      void persistDisplayPatch({ themeMode: next, wallpaper: updatedWallpaper });
+      return;
+    }
     setPrefs((prev) => ({ ...prev, mode: next }));
     void persistDisplayPatch({ themeMode: next });
   }, []);
@@ -460,6 +655,35 @@ export function ThemeProvider({
     [userThemes, colorTheme],
   );
 
+  const setWallpaper = useCallback((next: WallpaperSetting | null) => {
+    const sanitized = next ? sanitizeWallpaperSetting(next) : null;
+    wallpaperPreviewGuardUntilRef.current = 0;
+    wallpaperRef.current = sanitized;
+    setPrefs((prev) => ({ ...prev, wallpaper: sanitized }));
+    void persistDisplayPatch({ wallpaper: sanitized });
+  }, []);
+
+  const previewWallpaperPatch = useCallback((patch: Partial<WallpaperSetting>) => {
+    const base = wallpaperRef.current;
+    if (!base) return;
+    const merged = sanitizeWallpaperSetting({ ...base, ...patch });
+    if (!merged) return;
+    wallpaperPreviewGuardUntilRef.current = Date.now() + 1_500;
+    wallpaperRef.current = merged;
+    setPrefs((prev) => ({ ...prev, wallpaper: merged }));
+  }, []);
+
+  const commitWallpaperPatch = useCallback((patch: Partial<WallpaperSetting>) => {
+    const base = wallpaperRef.current;
+    if (!base) return;
+    const merged = sanitizeWallpaperSetting({ ...base, ...patch });
+    if (!merged) return;
+    wallpaperPreviewGuardUntilRef.current = 0;
+    wallpaperRef.current = merged;
+    setPrefs((prev) => ({ ...prev, wallpaper: merged }));
+    void persistDisplayPatch({ wallpaper: merged });
+  }, []);
+
   // value 用 useMemo 聚合稳定的 handler,避免 ThemeProvider 内部 state 变化时
   // 重建 value 对象、导致所有 useTheme() 消费者无差别重渲染。
   const value = useMemo<ThemeProviderState>(
@@ -472,6 +696,10 @@ export function ThemeProvider({
       addUserTheme,
       updateUserTheme,
       deleteUserTheme,
+      wallpaper,
+      setWallpaper,
+      previewWallpaperPatch,
+      commitWallpaperPatch,
     }),
     [
       theme,
@@ -482,12 +710,20 @@ export function ThemeProvider({
       addUserTheme,
       updateUserTheme,
       deleteUserTheme,
+      wallpaper,
+      setWallpaper,
+      previewWallpaperPatch,
+      commitWallpaperPatch,
     ],
   );
 
+  const activeWallpaperMode: WallpaperMode | null = wallpaper?.enabled ? wallpaper.mode : null;
+
   return (
     <ThemeProviderContext.Provider {...props} value={value}>
-      {children}
+      <ActiveWallpaperModeContext.Provider value={activeWallpaperMode}>
+        {children}
+      </ActiveWallpaperModeContext.Provider>
     </ThemeProviderContext.Provider>
   );
 }
@@ -499,3 +735,64 @@ export const useTheme = () => {
 
   return context;
 };
+
+/** 仅订阅壁纸激活范式("glass" | "pane" | null):拖动浸染度/透明度滑块时此值不变,主对话路由与虚拟列表零重渲染。 */
+export function useActiveWallpaperMode(): WallpaperMode | null {
+  return useContext(ActiveWallpaperModeContext);
+}
+
+/** 解析当前实际生效的明暗态("light" | "dark")，供主题色卡双色预览圆实时同步。 */
+export function useResolvedThemeMode(): "light" | "dark" {
+  const { theme, wallpaper } = useTheme();
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (theme !== "system" || typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const sync = () => setSystemDark(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, [theme]);
+
+  const baseDark = theme === "dark" ? true : theme === "light" ? false : systemDark;
+  if (wallpaper?.enabled) {
+    return resolveWallpaperEffectiveDark(wallpaper, baseDark) ? "dark" : "light";
+  }
+  return baseDark ? "dark" : "light";
+}
+
+/** 双色偏心预览圆:外圈承载画布底色，内圆偏心展示品牌/强调色，一眼分辨主题性格。 */
+export function ThemeSwatchCircle({
+  bg,
+  accent,
+  size = "sm",
+  className,
+}: {
+  bg: string;
+  accent: string;
+  size?: "sm" | "md";
+  className?: string;
+}) {
+  const outerClass = size === "md" ? "size-8" : "size-4";
+  const innerClass = size === "md" ? "size-4 right-0.5 bottom-0.5" : "size-2 right-[1px] bottom-[1px]";
+  return (
+    <span
+      aria-hidden="true"
+      className={`relative inline-flex shrink-0 overflow-hidden rounded-full ${outerClass}${className ? ` ${className}` : ""}`}
+      style={{
+        backgroundColor: bg,
+        boxShadow: "inset 0 0 0 1px rgba(128, 128, 128, 0.22)",
+      }}
+    >
+      <span
+        className={`absolute rounded-full ${innerClass}`}
+        style={{ backgroundColor: accent }}
+      />
+    </span>
+  );
+}

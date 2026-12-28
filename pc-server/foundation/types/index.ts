@@ -10,6 +10,18 @@ export * from "./dto";
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue | undefined };
 
+export type ReasoningEffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningSelectionLevel = "off" | "auto" | ReasoningEffortLevel;
+export type ModelReasoningControlMode = "effort" | "budget" | "toggle" | "none";
+
+export interface ModelReasoningOverride {
+  mode: ModelReasoningControlMode;
+  /** 仅 mode === "effort" 时生效：允许选择的显式强度挡位子集（有序、非空）。 */
+  levels?: ReasoningEffortLevel[];
+  /** 是否允许选择「关闭思考」(off)。mode === "toggle" 时恒为 true；mode === "none" 时忽略。 */
+  canDisable?: boolean;
+}
+
 export interface Model {
   id: string;
   modelId: string;
@@ -27,6 +39,15 @@ export interface Model {
   providerOverwrite?: Partial<Provider> | null;
   /** 手动“+”添加的模型(modelId 用户可编辑);获取列表得到的模型无此标记,前端锁定 id。 */
   manuallyAdded?: boolean;
+  /** 用户显式设置的上下文窗口(token)。缺省/undefined = 自动识别(持续跟随目录更新);
+   *  正整数 = 用户手动覆盖(最高优先级)。与 APP 端 Model.contextLength 同名同类型。 */
+  contextLength?: number;
+  /** PC-only:用户显式覆盖的思考控制方式与挡位集。缺省/undefined = 自动识别(跟随 models.dev 与协议方言);
+   *  PC→APP 导出时剥离,PC→PC 备份原样保留。 */
+  reasoningOverride?: ModelReasoningOverride;
+  /** PC-only:用户在设置页显式手动关闭的能力集合(如 ["REASONING"])。
+   *  启动规范化、目录刷新与重拉模型列表时保留该关闭意图,避免自动能力回填违背用户选择;PC→APP 导出剥离。 */
+  disabledAbilities?: string[];
 }
 
 // ── 订阅制供应商登录(OAuth)────────────────────────────────────────────────
@@ -63,6 +84,10 @@ export interface Provider {
   // 订阅制登录:缺省 "apiKey"(老数据零感知);"oauth" 时凭证在 oauth、apiKey 恒为空。
   // Provider.type 枚举不变(跨端共享,备份契约),Codex=openai+useResponseApi、Kimi/Claude=claude。
   authMode?: "apiKey" | "oauth";
+  /** PC-only:所属预置目录项的固定 UUID(用于多开同族识别与删后归位;导出给 APP 时剥离)。 */
+  presetId?: string;
+  /** PC-only:订阅供应商的 OAuth flow 标识(支持同 flow 多账号未登录阶段识别;导出给 APP 时剥离)。 */
+  oauthFlow?: OAuthFlowId;
   oauth?: ProviderOAuth;
   baseUrl: string;
   chatCompletionsPath?: string;
@@ -97,6 +122,29 @@ export interface Provider {
   // CustomHeader 一致,备份互通零超界。
   customHeaders?: JsonValue[];
   models: Model[];
+  // 余额查询专用密钥(可选,PC-only):供应商的余额接口要求与聊天不同的凭据时填这里
+  // (如 OpenRouter 的 Management Key——推理 key 查 /credits 必 403,管理密钥又不能做
+  // 推理,两把钥匙互斥)。空/缺省 = 用主 apiKey,行为与旧版完全一致。中性命名按能力不按
+  // 厂商:MiniMax Admin Key 等同款场景将来复用同一字段。仅余额出线路采用
+  // (checks.ts fetchProviderBalance),模型列表/连通性测试仍用主 apiKey。安卓端
+  // kotlinx ignoreUnknownKeys 对未知键静默忽略,跨端备份零风险(promptCacheWarming 同款)。
+  balanceApiKey?: string;
+  // 套餐额度查询(窗口轴,PC-only,model-providers/usage/ 探针体系):订阅/编程套餐的
+  // 百分比多窗口读数(5h/周/月/模型专属窗)。缺省 = 自动探测到可用探针即启用,
+  // enabled:false 显式关闭;adapter 手动指定探针 id(智谱个人/团队版同址分流);
+  // credentials 存探针声明的附加凭据(如智谱团队 org/project、火山 AK/SK),键集由
+  // 探针元数据(UsageProbeMeta.credentialFields)定义。金额轴余额仍是 balanceOption,
+  // 两轴独立。安卓端 kotlinx ignoreUnknownKeys 忽略,PC→APP 导出剥离(含敏感凭据)。
+  usageOption?: {
+    /** "auto"（缺省）= 全自动识别；"custom" = 用户自定义路径与 JSON 表达式；"off" = 关闭该供应商一切查账。 */
+    mode?: "auto" | "custom" | "off";
+    /** 历史字段兼容：旧版 enabled === false 等价于 mode === "off"。 */
+    enabled?: boolean;
+    /** 历史字段兼容：仅向后兼容旧 state 中手选过 zhipu-coding-plan-team 等探针的行。 */
+    adapter?: string;
+    /** 专属可选附加凭据（火山 AK/SK、智谱团队组织/项目 ID、NewAPI 系统访问令牌/User ID）。 */
+    credentials?: Record<string, string>;
+  };
   balanceOption: {
     enabled: boolean;
     apiPath: string;
@@ -462,6 +510,20 @@ export interface StoredFile {
   backupName?: string;
 }
 
+export interface ImageCreationSession {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GeneratedImageOrigin {
+  surface: "studio" | "chat";
+  conversationId?: string;
+  conversationTitle?: string;
+  messageId?: string;
+}
+
 export interface GeneratedImage {
   id: string;
   prompt: string;
@@ -471,10 +533,31 @@ export interface GeneratedImage {
   mime: string;
   model: string;
   modelId: string;
+  providerId?: string;
+  providerName?: string;
   type: "image_generation" | "image_edit";
   sourceFileIds: number[];
   sourcePaths?: string;
+  maskFileId?: number | null;
+  /** 改图/局部重绘/变体演进时的直接父作品 ID，用于构建无会话束缚的版本血缘链 (原图 → v1 → v2)。 */
+  parentImageId?: string;
+  /** 作品产出入口溯源：区分专业画板工作台 ("studio") 与主对话 ("chat")，支持跨端跳回原对话。 */
+  origin?: GeneratedImageOrigin;
+  sessionId?: string;
+  batchId?: string;
+  aspectRatio?: string;
+  resolution?: string;
+  width?: number;
+  height?: number;
+  quality?: string;
+  background?: string;
+  style?: string;
+  negativePrompt?: string;
+  seed?: number;
+  revisedPrompt?: string;
   createdAt: number;
+  /** 作品库只读投影项(来自存活会话的生成图,非画室账本条目):不可删除,只能跳回来源会话或克隆进画室。 */
+  readonly?: boolean;
 }
 
 export interface State {
@@ -490,6 +573,7 @@ export interface State {
   pcEngineTables?: PcEngineTablesRows;
   files: StoredFile[];
   generatedImages: GeneratedImage[];
+  imageSessions?: ImageCreationSession[];
   logs: RequestLog[];
   stats: RequestStats;
   // 1.3.2 起,记忆由 memoryStore 管理(memory/ 目录),不再落进 state.json。这两个字段

@@ -6,7 +6,8 @@ import type { EngineStatus, StreamHooksWithSink } from "../inference-engine/even
 import { initWorkingSetSseGuard, markConversationRowDirty, markMessageNodeDirty, scheduleThrottledConvFlush } from "../conversations";
 import { initAppErrorBroadcast, reportError } from "../observability/app-errors";
 import { initProviderAuthBroadcast } from "../model-providers/auth";
-import type { Conversation, ConversationListInvalidateEventDto, ConversationNodeUpdateEventDto, ConversationSnapshotEventDto, ConversationTextDeltaEventDto, EngineStatusEventDto, EngineUiNotifyEventDto, EngineUiStateEventDto, JsonValue, MessageNode } from "../foundation/types";
+import { initProviderUsageBroadcast } from "../model-providers/usage/executor";
+import type { Conversation, ConversationListInvalidateEventDto, ConversationNodeUpdateEventDto, ConversationSnapshotEventDto, ConversationTextDeltaEventDto, EngineStatusEventDto, EngineUiNotifyEventDto, EngineUiStateEventDto, JsonValue, MessageNode, TaskNotificationClearEventDto, TaskNotificationEventDto } from "../foundation/types";
 import type { PluginInstallProgressEventDto, PluginReinstallStateEventDto } from "../foundation/types/plugins";
 import { diffFingerprints, fingerprintNode, type NodeBroadcastFingerprint } from "./node-delta";
 import { conversationNegotiationToken } from "./snapshot-negotiation";
@@ -125,6 +126,10 @@ export function initSseWiring(): void {
   initProviderAuthBroadcast((event) => {
     broadcastTo(appClients, sseFrame("provider_auth", event));
   });
+  // 供应商用量/余额快照推送（未来状态栏/侧栏/多窗口共用同一事件流，不另开长连接）。
+  initProviderUsageBroadcast((snapshot) => {
+    broadcastTo(appClients, sseFrame("provider_usage", snapshot));
+  });
 }
 const encoder = new TextEncoder();
 
@@ -234,6 +239,21 @@ export function mcpHealthSnapshotFrame(): [string, JsonValue | object] {
 export function broadcastList() {
   const payload: ConversationListInvalidateEventDto = { type: "invalidate", assistantId: state.settings.assistantId, timestamp: Date.now() };
   broadcastTo(appClients, sseFrame("invalidate", payload));
+}
+
+/** 推送对话/工作区任务完成或待用户反馈提醒事件(走单一 /api/events 通道,非快照类增量事件,重连不重放)。 */
+export function broadcastTaskNotification(payload: TaskNotificationEventDto) {
+  broadcastTo(appClients, sseFrame("task_notification", payload));
+}
+
+/** 推送提醒消解事件(审批已答复/生成已中止/会话已删除时收起对应提醒卡片)。 */
+export function broadcastTaskNotificationClear(conversationId: string) {
+  if (!conversationId) return;
+  const payload: TaskNotificationClearEventDto = {
+    type: "task_notification_clear",
+    conversationId,
+  };
+  broadcastTo(appClients, sseFrame("task_notification_clear", payload));
 }
 
 export function broadcastConversation(conversation: Conversation, event = "snapshot") {

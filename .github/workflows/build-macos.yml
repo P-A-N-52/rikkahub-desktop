@@ -65,10 +65,12 @@ jobs:
         env:
           RIKKAHUB_PC_DATA_DIR: ${{ runner.temp }}/rikkahub-macos-tests
         run: |
+          bun run scripts/ensure-bash-bundle-stub.ts
           bun run typecheck
           bun test
           bun run smoke:request-chain
           bun run smoke:backup-roundtrip
+          bun run smoke:engine-contract
           bun run scripts/check-version-sync.ts
       - name: Check frontend
         working-directory: web-ui

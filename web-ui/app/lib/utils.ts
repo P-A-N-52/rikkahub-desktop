@@ -1,6 +1,7 @@
 import { clsx, type ClassValue } from "clsx";
 import { extendTailwindMerge } from "tailwind-merge";
 
+import { prefersReducedMotion } from "~/lib/motion";
 import { useAppStore } from "~/stores/app-store";
 
 // tailwind-merge 不读我们的 CSS,只认它内置的 Tailwind 默认刻度表。app.css 的 @theme 里
@@ -22,16 +23,27 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/** JS 驱动的平滑滚动用：系统或应用内开启「减少动态效果」时直接跳到位。 */
+export function scrollBehavior(): "auto" | "smooth" {
+  return prefersReducedMotion() ? "auto" : "smooth";
+}
+
 export function serverNow(): number {
   return Date.now() + useAppStore.getState().clockOffset;
 }
 
+/**
+ * 逆向按行扫描最后一条独立加粗标题（`**标题**`），避免超长推理块流式期间每帧 `split(/\r?\n/)` 全文拆行分配。
+ */
 export function extractThinkingTitle(text: string): string | null {
-  const lines = text.split(/\r?\n/);
-
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index]?.trim();
-    if (!line) continue;
+  let end = text.length;
+  while (end > 0) {
+    const nl = text.lastIndexOf("\n", end - 1);
+    const start = nl + 1;
+    const line = text.slice(start, end).trim();
+    end = nl;
+    if (!line || line.length < 5) continue;
+    if (!line.startsWith("**") || !line.endsWith("**")) continue;
 
     const match = line.match(/^\*\*(.+?)\*\*$/);
     const title = match?.[1]?.trim();

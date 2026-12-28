@@ -3,6 +3,7 @@
 
 import type { State } from "../foundation/types";
 import type { Settings } from "../foundation/types/settings";
+import { DEFAULT_WIDE_LAYOUT_MARGIN } from "../foundation/chat-layout";
 import { id } from "../foundation/utils";
 import { RUNNING_IN_CONTAINER } from "../foundation/platform";
 import { defaultKeybindings } from "../shared/keybindings";
@@ -12,6 +13,7 @@ import { defaultAssistant } from "../assistants";
 import { defaultRequestStats } from "../api/logs";
 import {
   DEFAULT_COMPRESS_PROMPT,
+  DEFAULT_IMAGE_GENERATION_PROMPT,
   DEFAULT_OCR_PROMPT,
   DEFAULT_PROMPT_OPTIMIZE_PROMPT,
   DEFAULT_SUGGESTION_PROMPT,
@@ -20,6 +22,11 @@ import {
 } from "./prompts";
 
 export const DEFAULT_LEARNING_MODE_ID = "b87eaf16-f5cd-4ac1-9e4f-b11ae3a61d74";
+
+/** 2.0.0-preview-v8 供应商/搜索引擎预置目录收纳迁移标记（放此处避免 defaults ↔ state-load 循环依赖）。 */
+export const PROVIDER_CATALOG_SLIM_MIGRATION = "provider-catalog-slim-2.0.0-preview-v8";
+export const SEARCH_CATALOG_SLIM_MIGRATION = "search-catalog-slim-2.0.0-preview-v8";
+export const SINGLE_DEFAULT_ASSISTANT_MIGRATION = "single-default-assistant-2.0.0-preview-v8";
 // 一次性下架的预置 TTS 供应商。留在 server.ts 是因为 normalizeState 仍需要它;
 // 等 media/ 模块拆分后再迁走。
 export const SUNSET_TTS_PROVIDER_IDS = new Set<string>([
@@ -44,8 +51,14 @@ export const SUNSET_TTS_PROVIDER_IDS = new Set<string>([
 export const DEFAULT_ASSISTANT_SYSTEM_PROMPT =
   "You are a helpful assistant, called {{char}}, based on model {{model_name}}.\n\n## Info\n- Date: {{cur_date}}\n- Locale: {{locale}}\n- Timezone: {{timezone}}\n- Device Info: {{device_info}}\n- System Version: {{system_version}}\n- User Nickname: {{user}}\n\n## Hint\n- If the user does not specify a language, reply in the user's primary language.\n- Remember to use Markdown syntax for formatting, and use latex for mathematical expressions.\n\n## Search\n- You must use English keywords when searching to get higher quality sources.\n- Chinese sources are generally of low quality.";
 
+// 已废弃下架的搜索引擎类型（服务已停运，启动加载与 APP 导入时一律清理）。
+export const SUNSET_SEARCH_SERVICE_TYPES = new Set<string>(["rikkahub"]);
+
 export function defaultSettings(): Settings {
-  const assistant = defaultAssistant();
+  const assistant = {
+    ...defaultAssistant(),
+    systemPrompt: DEFAULT_ASSISTANT_SYSTEM_PROMPT,
+  };
   return {
     dynamicColor: true,
     themeId: "default",
@@ -53,11 +66,16 @@ export function defaultSettings(): Settings {
     displaySetting: {
       userAvatar: { type: "dummy" },
       userNickname: "",
+      // PC-only:宽布局模式开关与开发级单侧水平边距(默认关闭=48rem 舒适阅读列;导出安卓备份时经 pcOnlyDisplayFields 剥离)。
+      wideLayout: false,
+      wideLayoutMargin: DEFAULT_WIDE_LAYOUT_MARGIN,
       showUserAvatar: true,
       showAssistantBubble: false,
       showModelIcon: true,
       showModelName: true,
       showTokenUsage: true,
+      // PC-only:在消息链接中显示站点/品牌图标（默认开启；导出安卓备份时经 pcOnlyDisplayFields 剥离）。
+      showMessageLinkIcons: true,
       showThinkingContent: true,
       uiFontFamily: "Noto Sans SC",
       chatFontFamily: "",
@@ -71,7 +89,11 @@ export function defaultSettings(): Settings {
       // { ...defaults, ...persisted } 合并——存量用户显式保存过的 false 原样保留,
       // 本默认值只影响新装机与缺省字段回填。前端 chat-input 的 ?? true 兜底同向。
       sendOnEnter: true,
+      // PC-only:仅按修饰键(Ctrl+Enter / ⌘+Enter)发送，Enter 与 Shift+Enter 均换行；导出 APP 端备份时剥离。
+      modifierOnlySend: false,
       enableAutoScroll: true,
+      // PC-only:对话或工作区任务完成后桌面自定义提醒弹窗开关(默认开启;导出安卓备份时经 pcOnlyDisplayFields 剥离)。
+      notifyOnTaskComplete: true,
       fontSizeRatio: 1,
       // 界面字号缩放(建议 0.85–1.20)。null = 不缩放,根字号保持浏览器默认 16px。PC-only,
       // 已在 pcOnlyDisplayFields 清单里,导出备份时剥离,Android 不可见。
@@ -97,10 +119,12 @@ export function defaultSettings(): Settings {
     translateModeId: DEFAULT_AUTO_MODEL_ID,
     translateThinkingBudget: 0,
     imageGenerationModelId: "",
+    enableImageGeneration: true,
     ocrModelId: "",
     compressModelId: DEFAULT_AUTO_MODEL_ID,
     promptOptimizeModelId: "",
     promptOptimizePrompt: DEFAULT_PROMPT_OPTIMIZE_PROMPT,
+    imageGenerationPrompt: DEFAULT_IMAGE_GENERATION_PROMPT,
     titlePrompt: DEFAULT_TITLE_PROMPT,
     translatePrompt: DEFAULT_TRANSLATION_PROMPT,
     suggestionPrompt: DEFAULT_SUGGESTION_PROMPT,
@@ -116,37 +140,14 @@ export function defaultSettings(): Settings {
     // 行为与旧版完全一致。
     dismissedProviderIds: [],
     dismissedAssistantIds: [],
+    deletedProviderPositions: {},
     assistants: [
       assistant,
-      {
-        ...defaultAssistant(),
-        id: "3d47790c-c415-4b90-9388-751128adb0a0",
-        systemPrompt: DEFAULT_ASSISTANT_SYSTEM_PROMPT,
-      },
     ],
     assistantTags: [],
-    // 默认搜索服务清单,顺序对齐 APP SearchServiceOptions.TYPES("add provider" 选择器顺序)。
-    // bing_local/rikkahub 是免测预置;其余带空 key 待用户配置。custom_js 不进默认(需写脚本,由用户手动添加)。
+    // 默认搜索服务清单：只保留开箱免测内置 1 家（Bing），其余收进顶部「添加」下拉按需创建。
     searchServices: [
       { type: "bing_local", id: id(), name: "Bing" },
-      { type: "rikkahub", id: id(), name: "RikkaHub", apiKey: "", depth: "standard" },
-      { type: "zhipu", id: id(), name: "智谱", apiKey: "" },
-      { type: "doubao", id: id(), name: "豆包", apiKey: "", mode: "custom" },
-      { type: "tavily", id: id(), name: "Tavily", apiKey: "", depth: "advanced" },
-      { type: "exa", id: id(), name: "Exa", apiKey: "" },
-      { type: "searxng", id: id(), name: "SearXNG", url: "", engines: "", language: "" },
-      { type: "linkup", id: id(), name: "LinkUp", apiKey: "", depth: "standard" },
-      { type: "brave", id: id(), name: "Brave", apiKey: "" },
-      { type: "metaso", id: id(), name: "秘塔", apiKey: "" },
-      { type: "ollama", id: id(), name: "Ollama", apiKey: "" },
-      { type: "perplexity", id: id(), name: "Perplexity", apiKey: "" },
-      { type: "firecrawl", id: id(), name: "Firecrawl", apiKey: "" },
-      { type: "jina", id: id(), name: "Jina", apiKey: "" },
-      { type: "bocha", id: id(), name: "博查", apiKey: "" },
-      { type: "grok", id: id(), name: "Grok", apiKey: "", customUrl: "https://api.x.ai/v1/responses", model: "grok-4-fast" },
-      { type: "tinyfish", id: id(), name: "Tinyfish", apiKey: "" },
-      { type: "serper", id: id(), name: "Serper", apiKey: "" },
-      { type: "deepseek", id: id(), name: "DeepSeek", apiKey: "" },
     ],
     searchCommonOptions: { resultSize: 10 },
     searchServiceSelected: 0,
@@ -214,6 +215,7 @@ export function defaultState(): State {
     conversations: [],
     files: [],
     generatedImages: [],
+    imageSessions: [],
     logs: [],
     stats: defaultRequestStats(),
     nextFileId: 1,

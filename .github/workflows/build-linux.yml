@@ -1,22 +1,34 @@
-name: Build Linux Binary
+name: Build Linux Desktop & Server Archive
 
-# 产出 Linux x64 可直接运行的 tar.gz 包(二进制 + 前端资源 + mupdf wasm 嵌入)。
-# 前端资源由 routeStatic 在运行时从 exe 同目录的 web-ui/build/client 读取,
-# 不是嵌入二进制的,所以发布包必须把两者一起打包,否则用户解压单文件二进制后
-# 打开页面只会看到 "web-ui is not built"。
+# 产出 Linux x64 自包含双形态 tar.gz 包（rikkahub-app/）与 Debian/Ubuntu 官方 .deb 安装包，
+# 并在正式版发版后自动同步到 Arch Linux AUR（rikkahub-desktop-bin）：
+#   - Rikkahub_<ver>_linux_x64.tar.gz : 通用便携包（rikkahub 桌面 GUI + rikkahub-server 无头后端 + install-desktop.sh）
+#   - Rikkahub_<ver>_amd64.deb        : Debian / Ubuntu / Mint 官方安装包（安装至 /opt/rikkahub-desktop，含菜单图标与命令）
 #
-# 后端 update/check 按 *_linux_x64.tar.gz 命名约定匹配这个 asset,文件名不能改。
+# 后端 update/check 按 *_linux_x64.tar.gz 命名约定匹配 Release asset,文件名不能改。
 #
 # 两种触发:
-#   - tag 推送(v*.*.*):打包并自动附加到对应版本的 Release
-#   - 手动触发(workflow_dispatch):只产出 artifact,从 Actions 页下载后手动上传到 Release
+#   - tag 推送(v*.*.*):打包并自动附加 tar.gz 与 .deb 到对应版本的 Release;若为正式版 tag(不含 `-` 预览后缀)且已配置
+#     AUR_SSH_PRIVATE_KEY Secret,则在 Release 资产就绪后自动推送更新 AUR 软件包 `rikkahub-desktop-bin`。
+#   - 手动触发(workflow_dispatch):默认仅产出 artifact 供下载;勾选 attach_release 可补传产物到指定 v<version> Release;
+#     勾选 publish_aur 可按指定已发布版本号手动初始化/同步 AUR。
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号(用于产物文件名,例如 1.1.0)'
+        description: '版本号(用于产物文件名,例如 2.0.0)'
         required: true
-        default: '1.1.0'
+        default: '2.0.0'
+      attach_release:
+        description: '将产出的 tar.gz 与 .deb 附加到已存在的 v<version> GitHub Release'
+        required: false
+        type: boolean
+        default: false
+      publish_aur:
+        description: '同步推送 PKGBUILD/.SRCINFO 到 Arch Linux AUR (需对应 v<version> Release 已存在且已配置 AUR_SSH_PRIVATE_KEY)'
+        required: false
+        type: boolean
+        default: false
   push:
     tags: ['v*.*.*']
 
@@ -26,9 +38,30 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      sha256: ${{ steps.aur_meta.outputs.sha256 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web-ui/src-tauri
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -43,55 +76,145 @@ jobs:
           if [ -n "${{ github.event.inputs.version }}" ]; then
             echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
           else
-            # tag 触发:从 v1.1.0 这样的 ref name 去掉前导 v
+            # tag 触发:从 v2.0.0 这样的 ref name 去掉前导 v
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           fi
 
-      # ── 构建前端 SPA ──────────────────────────────────────────────────────
-      # Bun 1.4.0 起 react-dom 的 bun 条件导出不再阻断 React Router 的 SSR build
-      # 步骤(缺 renderToPipeableStream 的旧软链 workaround 已删,实测两种形态全绿)。
-      - name: Build web-ui
-        working-directory: web-ui
+      - name: Install workspace dependencies
         run: |
-          bun install --frozen-lockfile
-          bun run build
+          (cd pc-server && bun install --frozen-lockfile)
+          (cd web-ui && bun install --frozen-lockfile)
 
-      # ── 编译后端二进制 ────────────────────────────────────────────────────
-      # mupdf 的 wasm 必须先存在于 node_modules,bun --compile 才能把它作为 asset 嵌入单文件二进制。
-      - name: Compile Linux x64 binary
-        working-directory: pc-server
+      - name: Build and package Linux x64 archive
+        env:
+          RIKKAHUB_RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: bash web-ui/src-tauri/build-linux.sh --skip-install
+
+      - name: Build Debian/Ubuntu .deb package
         run: |
-          bun install --frozen-lockfile
-          mkdir -p /tmp/pkg/rikkahub-pc/web-ui/build
-          bun build --compile --splitting --target=bun-linux-x64 server.ts --outfile /tmp/pkg/rikkahub-pc/rikkahub-pc
-          chmod +x /tmp/pkg/rikkahub-pc/rikkahub-pc
+          bash packaging/deb/build-deb.sh \
+            --app-dir dist/rikkahub-app \
+            --version "${{ steps.ver.outputs.version }}" \
+            --out "dist/Rikkahub_${{ steps.ver.outputs.version }}_amd64.deb"
 
-      # ── 组装可运行目录并打包 tar.gz ──────────────────────────────────────
-      # 解压后得到一个自包含的 rikkahub-pc/ 目录:二进制 + 前端。
-      # 用户解压后直接 ./rikkahub-pc 即可运行(tar 保留了 +x 权限位)。
-      - name: Assemble package
+      - name: Compute SHA-256 and render AUR package metadata
+        id: aur_meta
         run: |
-          cp -r web-ui/build/client /tmp/pkg/rikkahub-pc/web-ui/build/client
-          # 内置字体(若有)随包分发;目录可能只有 README,空拷贝无副作用。
-          cp -r fonts /tmp/pkg/rikkahub-pc/fonts
-          # 8-5:品牌图标随包分发,否则全部降级为灰底首字母
-          cp -r icons /tmp/pkg/rikkahub-pc/icons
-          # sanity:确认 index.html 在位,否则 routeStatic 会回退到 "not built" 提示
-          test -f /tmp/pkg/rikkahub-pc/web-ui/build/client/index.html
-          cd /tmp/pkg
-          tar czf "/tmp/Rikkahub_${{ steps.ver.outputs.version }}_linux_x64.tar.gz" rikkahub-pc/
-          ls -lh "/tmp/Rikkahub_${{ steps.ver.outputs.version }}_linux_x64.tar.gz"
+          TAR_FILE="dist/Rikkahub_${{ steps.ver.outputs.version }}_linux_x64.tar.gz"
+          SHA256="$(sha256sum "$TAR_FILE" | awk '{print $1}')"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          bun run packaging/aur/render-aur.ts \
+            --version "${{ steps.ver.outputs.version }}" \
+            --sha256 "${SHA256}" \
+            --out dist/aur-rikkahub-desktop-bin
 
-      - name: Upload build artifact
+      - name: Upload Linux archive artifact
         uses: actions/upload-artifact@v7
         with:
           name: Rikkahub_${{ steps.ver.outputs.version }}_linux_x64
-          path: /tmp/Rikkahub_${{ steps.ver.outputs.version }}_linux_x64.tar.gz
+          path: dist/Rikkahub_${{ steps.ver.outputs.version }}_linux_x64.tar.gz
           retention-days: 30
 
-      # tag 触发时自动附加到对应版本的 GitHub Release;手动触发只产出 artifact 供下载。
+      - name: Upload Debian .deb artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Rikkahub_${{ steps.ver.outputs.version }}_amd64_deb
+          path: dist/Rikkahub_${{ steps.ver.outputs.version }}_amd64.deb
+          retention-days: 30
+
+      - name: Upload generated AUR package metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: aur-rikkahub-desktop-bin_${{ steps.ver.outputs.version }}
+          path: dist/aur-rikkahub-desktop-bin/
+          include-hidden-files: true
+          retention-days: 30
+
+      # tag 触发（或手动勾选 attach_release）时自动附加 tar.gz 与 .deb 到对应版本的 GitHub Release。
       - name: Attach to Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.attach_release == true
         uses: softprops/action-gh-release@v2
         with:
-          files: /tmp/Rikkahub_${{ steps.ver.outputs.version }}_linux_x64.tar.gz
+          tag_name: v${{ steps.ver.outputs.version }}
+          files: |
+            dist/Rikkahub_${{ steps.ver.outputs.version }}_linux_x64.tar.gz
+            dist/Rikkahub_${{ steps.ver.outputs.version }}_amd64.deb
+
+  publish-aur:
+    name: Publish to Arch Linux AUR (rikkahub-desktop-bin)
+    needs: build
+    runs-on: ubuntu-latest
+    # 正式版 tag(不含 `-` 预览后缀)在 GitHub Release 资产上传完毕后自动推送 AUR;
+    # 手动触发时若显式勾选 publish_aur 也执行推送。
+    if: (startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')) || inputs.publish_aur == true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Push PKGBUILD & .SRCINFO to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ secrets.AUR_GIT_NAME }}
+          AUR_GIT_EMAIL: ${{ secrets.AUR_GIT_EMAIL }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY}" ]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY Secret 尚未配置，已跳过自动推送 AUR（配置步骤见 packaging/aur/README.md）。"
+            exit 0
+          fi
+
+          # 安全门禁：在向 AUR 推送前先做一次 1 字节 GET 探活（GitHub Release 302 签名跳转目标仅签 GET 动词，不用 HEAD），
+          # 确认对应 tar.gz 已公开可下载，绝不把指向 404 或草稿 Release 的 PKGBUILD 推给 Arch 用户。
+          RELEASE_URL="https://github.com/yuh-G/rikkahub-desktop/releases/download/v${RELEASE_VERSION}/Rikkahub_${RELEASE_VERSION}_linux_x64.tar.gz"
+          if ! curl -fsSL --range 0-0 -o /dev/null "${RELEASE_URL}"; then
+            echo "::error::GitHub Release 资产尚未就绪或不可公开访问: ${RELEASE_URL}"
+            exit 1
+          fi
+
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > ~/.ssh/aur_ed25519
+          chmod 600 ~/.ssh/aur_ed25519
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+
+          cat > ~/.ssh/config <<'EOF'
+          Host aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/aur_ed25519
+            IdentitiesOnly yes
+          EOF
+          chmod 600 ~/.ssh/config
+
+          rm -rf /tmp/aur-repo /tmp/aur-rendered
+          git clone ssh://aur@aur.archlinux.org/rikkahub-desktop-bin.git /tmp/aur-repo
+          bun run packaging/aur/render-aur.ts \
+            --version "${RELEASE_VERSION}" \
+            --sha256 "${RELEASE_SHA256}" \
+            --out /tmp/aur-rendered
+
+          cd /tmp/aur-repo
+          # AUR pre-receive 钩子强制只接受 master 分支(首次初始化空库时 Ubuntu git 默认分支可能是 main)
+          git checkout -B master
+          cp -f /tmp/aur-rendered/PKGBUILD \
+                /tmp/aur-rendered/.SRCINFO \
+                /tmp/aur-rendered/rikkahub.sh \
+                /tmp/aur-rendered/rikkahub-server.sh \
+                /tmp/aur-rendered/rikkahub.desktop \
+                ./
+
+          git config user.name "${AUR_GIT_NAME:-yuh-G}"
+          git config user.email "${AUR_GIT_EMAIL:-yuh-G@users.noreply.github.com}"
+          git add PKGBUILD .SRCINFO rikkahub.sh rikkahub-server.sh rikkahub.desktop
+
+          if git diff --cached --quiet; then
+            echo "AUR package rikkahub-desktop-bin is already up to date at ${RELEASE_VERSION}."
+            exit 0
+          fi
+
+          git commit -m "Update to ${RELEASE_VERSION}"
+          git push -u origin master

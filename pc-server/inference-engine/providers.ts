@@ -6,7 +6,7 @@ import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "n
 import type { Assistant, JsonValue, Message, Provider, ApiMessage, ClaudeStreamRoundResult, GoogleStreamRoundResult, ToolPart } from "../foundation/types";
 import { id, isRecord, reasoningFromParts, safeJsonParse, visibleReasoningFromMessage, visibleTextFromMessage } from "../foundation/utils";
 import { MODELS_DEV_CACHE_PATH } from "../foundation/paths";
-import { fetchWithTimeout, readWithIdleTimeout } from "../foundation/net";
+import { MODEL_IDLE_TIMEOUT_MS, fetchWithModelWatchdog, wrapResponseBodyWithIdleTimeout } from "../foundation/model-timeouts";
 import { decideAppToolPermission } from "../tools/approval";
 import { toolArgumentsJson, toolExecutionErrorPayload, toolResultTextForApi } from "../tools/format";
 import {
@@ -19,6 +19,17 @@ import {
   textBody,
 } from "../model-providers";
 import { contextWindowFor } from "../model-providers/model-limits";
+import {
+  resolveModelSpec,
+  setActiveModelsCatalog,
+  withReasoningParamFallback,
+} from "../model-providers/model-spec";
+import { fetchClaudeMessagesWithBearerFallback } from "../model-providers/claude-auth";
+
+const llmFetch = withReasoningParamFallback();
+const llmFetchWithWatchdog = (url: string, init?: RequestInit): Promise<Response> =>
+  fetchWithModelWatchdog(llmFetch, url, init);
+import { capturePassiveProviderUsageHeaders } from "../model-providers/usage/passive-headers";
 import { addLog } from "../api/logs";
 import { touchStream } from "../api/sse";
 import { MAX_TOOL_STEPS, mergeTokenUsage, runStreamingToolLoop, toolCallContext, STREAM_IDLE_TIMEOUT_MS, type ProviderRoundAdapter, type NormalizedToolCall } from "./tool-loop";
@@ -53,18 +64,58 @@ export function upstreamHttpError(providerItem: Provider, url: string, status: n
 // 策略参考 opencode 的 models-dev.ts:磁盘缓存 + 原子写(tmp→rename)+ 失败用旧缓存。
 const MODELS_DEV_URL = "https://models.dev/api.json";
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000; // 1 天
-// 6-2:辅助流(标题/翻译/建议/压缩)总时长硬上限。任务输出可长(压缩长会话分钟级),
-// 给 10 分钟余量——目的只是防上游黑洞导致 promise 永挂,不是节奏控制。
-const AUX_STREAM_TIMEOUT_MS = 600_000;
+// 离线/无代理拉取失败后的冷却窗口:不再把 `{}` 永久锁死在内存,冷却后或用户切代理/强刷可重试。
+const MODELS_DEV_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 export let modelsDevCache: Record<string, any> | null = null;
 let modelsDevLoading: Promise<void> | null = null;
+let modelsDevLastFailedAt = 0;
+let modelsDevDiskStale = false;
 
-// 启动时 fire-and-forget 触发(见文件末尾),之后内存命中。失败只打日志,绝不抛。
-// force=true 时跳过磁盘 TTL 检查、总是拉最新(用于"获取模型列表"等用户主动想试新模型的场景)。
+/** 代理配置变化后清除失败冷却,让后续查询可立刻重新拉取 models.dev。 */
+export function resetModelsDevRetryCooldown(): void {
+  modelsDevLastFailedAt = 0;
+}
+
+/** 启动早期（`loadState` / `normalizeState` 之前）同步从本地磁盘缓存预热 `activeModelsCatalog`：
+ *  零网络阻塞（纯本地 JSON 读取 ~10ms），保证首帧 `enrichModel` 与 `/api/model-spec` 立即可用全量目录能力；
+ *  即使磁盘缓存超过 1 天 TTL，也先注入 `modelsDevCache` 并标记 `modelsDevDiskStale = true`，
+ *  让后续 `loadModelsDev()` 走真正非阻塞 SWR（立刻 0ms 返回旧快照，后台异步刷新最新目录），
+ *  彻底杜绝无代理环境下 `models.dev` 10s 超时卡死首屏 `/api/model-spec`。 */
+export function primeModelsDevFromDiskSync(): void {
+  try {
+    const stat = statSync(MODELS_DEV_CACHE_PATH);
+    const parsed = JSON.parse(readFileSync(MODELS_DEV_CACHE_PATH, "utf8")) as Record<string, any>;
+    if (!parsed || typeof parsed !== "object") return;
+    setActiveModelsCatalog(parsed);
+    modelsDevCache = parsed;
+    modelsDevDiskStale = Date.now() - stat.mtimeMs >= MODELS_DEV_TTL_MS;
+    if (!modelsDevDiskStale) {
+      modelsDevLastFailedAt = 0;
+    }
+  } catch {
+    // 首次安装尚无磁盘缓存或缓存损坏：静默跳过，交由启动完成后的异步 loadModelsDev() 拉取并回填。
+  }
+}
+
+// 启动时 fire-and-forget 触发(见 server-main.ts),之后内存命中。失败只打日志,绝不抛。
+// SWR 语义:非强制调用只要内存已有缓存就 0ms 立即返回(若来自过期的磁盘缓存则在后台静默启动一次异步刷新,
+// 绝不让用户打开会话或模型编辑弹窗被 10s 网络超时卡住)。
 export async function loadModelsDev(force = false): Promise<void> {
-  // 正在加载 → 复用(避免并发 fetch);非强制且内存已有 → 复用。
+  if (!force && modelsDevCache !== null) {
+    if (
+      modelsDevDiskStale &&
+      !modelsDevLoading &&
+      (modelsDevLastFailedAt === 0 || Date.now() - modelsDevLastFailedAt >= MODELS_DEV_RETRY_COOLDOWN_MS)
+    ) {
+      modelsDevDiskStale = false;
+      void loadModelsDev(true);
+    }
+    return Promise.resolve();
+  }
   if (modelsDevLoading) return modelsDevLoading;
-  if (!force && modelsDevCache !== null) return Promise.resolve();
+  if (!force && modelsDevLastFailedAt > 0 && Date.now() - modelsDevLastFailedAt < MODELS_DEV_RETRY_COOLDOWN_MS) {
+    return Promise.resolve();
+  }
   modelsDevLoading = (async () => {
     // 1. 磁盘缓存未过期且非强制 → 直接用(force 时跳过,总是拉最新)
     if (!force) {
@@ -72,6 +123,8 @@ export async function loadModelsDev(force = false): Promise<void> {
         const stat = statSync(MODELS_DEV_CACHE_PATH);
         if (Date.now() - stat.mtimeMs < MODELS_DEV_TTL_MS) {
           modelsDevCache = JSON.parse(readFileSync(MODELS_DEV_CACHE_PATH, "utf8"));
+          setActiveModelsCatalog(modelsDevCache);
+          modelsDevLastFailedAt = 0;
           return;
         }
       } catch {
@@ -93,15 +146,23 @@ export async function loadModelsDev(force = false): Promise<void> {
         try { unlinkSync(tmp); } catch { /* best-effort */ }
       }
       modelsDevCache = parsed;
+      modelsDevDiskStale = false;
+      setActiveModelsCatalog(modelsDevCache);
+      modelsDevLastFailedAt = 0;
     } catch (err) {
       console.warn(
-        "[models-dev] fetch failed, falling back to stale cache or empty:",
+        "[models-dev] fetch failed, falling back to stale cache or bundled catalog:",
         err instanceof Error ? err.message : err,
       );
-      try {
-        modelsDevCache = JSON.parse(readFileSync(MODELS_DEV_CACHE_PATH, "utf8"));
-      } catch {
-        modelsDevCache = {};
+      modelsDevLastFailedAt = Date.now();
+      if (modelsDevCache === null) {
+        try {
+          modelsDevCache = JSON.parse(readFileSync(MODELS_DEV_CACHE_PATH, "utf8"));
+          setActiveModelsCatalog(modelsDevCache);
+        } catch {
+          // 保持 null(不再锁死 `{}`):让 contextWindowFor 透明走 pi 内建离线目录保底,
+          // 且冷却期满或用户调整代理后可自动重试。
+        }
       }
     } finally {
       modelsDevLoading = null;
@@ -115,13 +176,13 @@ export async function loadModelsDev(force = false): Promise<void> {
 // 成为出站 max_tokens 来源后就是硬 400 的来源(2026-09-09 智谱 GLM-5.3 报障)。
 // 本文件保留 fillContextLimit —— 它是 usage 回填,依赖 findModel/modelsDevCache。
 
-// 给 message.usage 填充 contextLimit(基于 msg.modelId 查 models.dev)。cache 未加载或
+// 给 message.usage 填充 contextLimit(单源 resolveContextWindow:用户配置 > models.dev > 随包 pi 目录)。
 // 匹配不到时填 null(降级:前端只显示分子)。已填则跳过,避免重复 findModel。
 export function fillContextLimit(msg: Message) {
   if (!msg.usage || typeof msg.usage !== "object") return;
   const usage = msg.usage as Record<string, unknown>;
   if (usage.contextLimit !== undefined) return;
-  if (!msg.modelId || !modelsDevCache) {
+  if (!msg.modelId) {
     usage.contextLimit = null;
     return;
   }
@@ -130,7 +191,7 @@ export function fillContextLimit(msg: Message) {
     usage.contextLimit = null;
     return;
   }
-  usage.contextLimit = contextWindowFor(modelsDevCache, found.provider, found.model.modelId);
+  usage.contextLimit = contextWindowFor(modelsDevCache, found.provider, found.model);
 }
 
 export function appendUsageFromRaw(msg: Message | undefined, raw: any) {
@@ -169,7 +230,12 @@ export async function fetchText(
   const started = Date.now();
   // 日志与请求共用发出去的这份字符串:长会话的请求体随上下文变长,不为日志再序列化一遍
   const requestText = JSON.stringify(body);
-  const response = await fetch(url, { method: "POST", headers, body: requestText, signal });
+  const { response, usedHeaders } =
+    providerItem.type === "claude"
+      ? await fetchClaudeMessagesWithBearerFallback(providerItem, headers, (effectiveHeaders) =>
+          llmFetchWithWatchdog(url, { method: "POST", headers: effectiveHeaders, body: requestText, signal }),
+        )
+      : { response: await llmFetchWithWatchdog(url, { method: "POST", headers, body: requestText, signal }), usedHeaders: headers };
   const rawText = await response.text();
   let raw: any = {};
   try {
@@ -186,7 +252,7 @@ export async function fetchText(
     kind: "provider:chat",
     durationMs: Date.now() - started,
     method: "POST",
-    requestHeaders: headers,
+    requestHeaders: usedHeaders,
     responseHeaders: Object.fromEntries(response.headers.entries()),
     requestBody: requestText,
     responseBody: textBody(rawText),
@@ -245,7 +311,8 @@ export async function readClaudeStreamingRound(
   assistant: Assistant,
   signal?: AbortSignal,
 ): Promise<ClaudeStreamRoundResult> {
-  const reader = response.body?.getReader();
+  const watched = wrapResponseBodyWithIdleTimeout(response, STREAM_IDLE_TIMEOUT_MS);
+  const reader = watched.body?.getReader();
   if (!reader) {
     return { blocks: [], textOut: "", thinkingOut: "", stopReason: null, usage: undefined, raw: "" };
   }
@@ -309,7 +376,12 @@ export async function readClaudeStreamingRound(
         hooks.sink?.({ kind: "text_delta", text: String(block.text) });
       } else if (type === "thinking" && block.thinking) {
         thinkingOut += block.thinking;
-        hooks.sink?.({ kind: "reasoning_delta", text: String(block.thinking) });
+        const sig = typeof block.signature === "string" && block.signature ? block.signature : undefined;
+        hooks.sink?.({
+          kind: "reasoning_delta",
+          text: String(block.thinking),
+          ...(sig ? { metadata: { signature: sig } } : {}),
+        });
       }
       return;
     }
@@ -319,9 +391,13 @@ export async function readClaudeStreamingRound(
       const block = blocks.get(index) ?? {};
       if (dtype === "text_delta" && typeof delta.text === "string") {
         textOut += delta.text;
+        block.text = String(block.text ?? "") + delta.text;
+        blocks.set(index, block);
         hooks.sink?.({ kind: "text_delta", text: delta.text });
       } else if (dtype === "thinking_delta" && typeof delta.thinking === "string") {
         thinkingOut += delta.thinking;
+        block.thinking = String(block.thinking ?? "") + delta.thinking;
+        blocks.set(index, block);
         hooks.sink?.({ kind: "reasoning_delta", text: delta.thinking });
       } else if (dtype === "signature_delta" && typeof delta.signature === "string") {
         block.signature = String(block.signature ?? "") + delta.signature;
@@ -357,6 +433,18 @@ export async function readClaudeStreamingRound(
         } catch {
           block.input = block._inputBuffer;
         }
+      } else if (
+        block.type === "thinking" &&
+        typeof block.thinking === "string" &&
+        block.thinking.length > 0 &&
+        typeof block.signature === "string" &&
+        block.signature.length > 0
+      ) {
+        hooks.sink?.({
+          kind: "reasoning_delta",
+          text: "",
+          metadata: { signature: block.signature },
+        });
       }
       delete block._inputBuffer;
       blocks.set(index, block);
@@ -365,8 +453,7 @@ export async function readClaudeStreamingRound(
   };
   for (;;) {
     if (signal?.aborted) throw new DOMException("Generation stopped", "AbortError");
-    // R3-1:空闲看门狗(此前仅 OpenAI 有),防上游黑洞导致 reader.read() 永久悬挂。
-    const { done, value } = await readWithIdleTimeout(() => reader.read(), STREAM_IDLE_TIMEOUT_MS);
+    const { done, value } = await reader.read();
     if (done) break;
     const chunk = decoder.decode(value, { stream: true });
     raw += chunk;
@@ -439,7 +526,12 @@ export async function readClaudeJsonRound(
     const type = String(block.type ?? "");
     if (type === "thinking" && typeof block.thinking === "string" && block.thinking) {
       thinkingOut += block.thinking;
-      hooks.sink?.({ kind: "reasoning_delta", text: block.thinking });
+      const sig = typeof block.signature === "string" && block.signature ? block.signature : undefined;
+      hooks.sink?.({
+        kind: "reasoning_delta",
+        text: block.thinking,
+        ...(sig ? { metadata: { signature: sig } } : {}),
+      });
     } else if (type === "text" && typeof block.text === "string" && block.text) {
       textOut += block.text;
       hooks.sink?.({ kind: "text_delta", text: block.text });
@@ -484,17 +576,23 @@ export async function streamClaudeChatWithTools(
     providerItem,
     logUrl: url,
     logHeaders: headers,
-    fetchRound: (_requestBody, _round, sig, nonStream, bodyText) => fetch(url, {
-      method: "POST",
-      headers: nonStream ? headers : { ...headers, Accept: "text/event-stream" },
-      body: bodyText,
-      signal: sig,
-      // 注意:无需在此传 Bun timeout 键。net.ts 的 fetch 拦截器已对所有走 globalThis.fetch
-      // 的调用统一注入 timeout:0(禁用 Bun 300s socket 空闲定时器),计时权归 headerTimeoutMs。
-    }),
-    // R3-1:头超时统一 600s(流式/非流式同值,用户需求 2026-08-01:非流式对齐流式——
+    fetchRound: (_requestBody, _round, sig, nonStream, bodyText) =>
+      fetchClaudeMessagesWithBearerFallback(
+        providerItem,
+        nonStream ? headers : { ...headers, Accept: "text/event-stream" },
+        (effectiveHeaders) =>
+          llmFetch(url, {
+            method: "POST",
+            headers: effectiveHeaders,
+            body: bodyText,
+            signal: sig,
+            // 注意:无需在此传 Bun timeout 键。net.ts 的 fetch 拦截器已对所有走 globalThis.fetch
+            // 的调用统一注入 timeout:0(禁用 Bun 300s socket 空闲定时器),计时权归 headerTimeoutMs。
+          }),
+      ).then((outcome) => outcome.response),
+    // R3-1:头超时默认 600s(流式/非流式同值,用户需求 2026-08-01:非流式对齐流式——
     // 非流式响应头要等全文生成完,长思考模型 5 分钟以上很常见,300s 会误杀)。
-    headerTimeoutMs: () => 600_000,
+    headerTimeoutMs: () => MODEL_IDLE_TIMEOUT_MS,
     makeNonStreamBody: (requestBody) => ({ ...requestBody, stream: false }),
     async readRound(response, sig, nonStream) {
       const round = nonStream
@@ -525,17 +623,29 @@ export async function streamClaudeChatWithTools(
       // tool_use entries) before sending the tool_result user turn. Strip our internal markers
       // and pass the rest through.
       const assistantBlocksForReplay = round.blocks
-        .filter((block) => block && (block.type === "text" || block.type === "thinking" || block.type === "tool_use"))
+        .filter((block) => {
+          if (!block) return false;
+          if (block.type === "tool_use" || block.type === "thinking" || block.type === "redacted_thinking") {
+            return true;
+          }
+          if (block.type === "text") {
+            return String(block.text ?? "").trim().length > 0;
+          }
+          return false;
+        })
         .map((block) => {
           if (block.type === "tool_use") {
             return { type: "tool_use", id: block.id, name: block.name, input: block.input ?? {} };
           }
           if (block.type === "thinking") {
             return block.signature
-              ? { type: "thinking", thinking: block.thinking ?? "", signature: block.signature }
-              : { type: "thinking", thinking: block.thinking ?? "" };
+              ? { type: "thinking", thinking: String(block.thinking ?? ""), signature: String(block.signature) }
+              : { type: "thinking", thinking: String(block.thinking ?? "") };
           }
-          return { type: "text", text: block.text ?? "" };
+          if (block.type === "redacted_thinking") {
+            return { type: "redacted_thinking", data: String(block.data ?? "") };
+          }
+          return { type: "text", text: String(block.text ?? "") };
         });
       // 最终轮 steer 续采样(无工具结果)只回放 assistant 轮:Anthropic 拒收空 content 的
       // user turn,补发文本由 appendSteeringUserTurns 自成一条 user turn。
@@ -593,7 +703,11 @@ export async function fetchClaudeTextWithTools(
     if (signal?.aborted) throw new DOMException("Generation stopped", "AbortError");
     const started = Date.now();
     const requestText = JSON.stringify(currentBody);
-    const response = await fetch(url, { method: "POST", headers, body: requestText, signal });
+    const { response, usedHeaders } = await fetchClaudeMessagesWithBearerFallback(
+      providerItem,
+      headers,
+      (effectiveHeaders) => llmFetchWithWatchdog(url, { method: "POST", headers: effectiveHeaders, body: requestText, signal }),
+    );
     const rawText = await response.text();
     let raw: any = {};
     try {
@@ -610,13 +724,14 @@ export async function fetchClaudeTextWithTools(
       kind: round === 0 ? "provider:chat" : "provider:chat:tool_result",
       durationMs: Date.now() - started,
       method: "POST",
-      requestHeaders: headers,
+      requestHeaders: usedHeaders,
       responseHeaders: Object.fromEntries(response.headers.entries()),
       requestBody: requestText,
       responseBody: textBody(rawText),
       error: response.ok ? undefined : textBody(rawText),
     });
     if (!response.ok) throw upstreamHttpError(providerItem, url, response.status, rawText);
+    capturePassiveProviderUsageHeaders(providerItem, response.headers);
 
     const content: JsonValue[] = Array.isArray(raw.content) ? raw.content : [];
     const text = claudeTextFromContent(content);
@@ -776,6 +891,7 @@ function applyGoogleRoundChunk(
           input: JSON.stringify(args),
           // Gemini 函数调用整体到达，建卡即参数齐备的终局审批态
           approvalState: decideAppToolPermission(name, assistant, hooks.conversation, JSON.stringify(args)),
+          ...(thoughtSignature ? { metadata: { thoughtSignature } } : {}),
         });
         touchStream(hooks);
       }
@@ -815,7 +931,8 @@ export async function readGoogleStreamingRound(
   assistant: Assistant,
   signal?: AbortSignal,
 ): Promise<GoogleStreamRoundResult> {
-  const reader = response.body?.getReader();
+  const watched = wrapResponseBodyWithIdleTimeout(response, STREAM_IDLE_TIMEOUT_MS);
+  const reader = watched.body?.getReader();
   const result: GoogleStreamRoundResult = {
     textOut: "",
     thinkingOut: "",
@@ -832,8 +949,7 @@ export async function readGoogleStreamingRound(
 
   for (;;) {
     if (signal?.aborted) throw new DOMException("Generation stopped", "AbortError");
-    // R3-1:空闲看门狗(此前仅 OpenAI 有),防上游黑洞导致 reader.read() 永久悬挂。
-    const { done, value } = await readWithIdleTimeout(() => reader.read(), STREAM_IDLE_TIMEOUT_MS);
+    const { done, value } = await reader.read();
     if (done) break;
     const chunk = decoder.decode(value, { stream: true });
     result.raw += chunk;
@@ -892,16 +1008,16 @@ export async function streamGoogleChatWithTools(
     providerItem,
     logUrl: streamUrl,
     logHeaders: headers,
-    fetchRound: (_requestBody, _round, sig, nonStream, bodyText) => fetch(nonStream ? jsonUrl : streamUrl, {
+    fetchRound: (_requestBody, _round, sig, nonStream, bodyText) => llmFetch(nonStream ? jsonUrl : streamUrl, {
       method: "POST",
       headers: nonStream ? headers : { ...headers, Accept: "text/event-stream" },
       body: bodyText,
       signal: sig,
       // Bun timeout 由 net.ts fetch 拦截器统一注入 timeout:0(见 Claude 适配器处注释)。
     }),
-    // R3-1:头超时统一 600s(流式/非流式同值,用户需求 2026-08-01:非流式对齐流式,
+    // R3-1:头超时默认 600s(流式/非流式同值,用户需求 2026-08-01:非流式对齐流式,
     // 理由同 Claude/OpenAI 适配器处注释)。
-    headerTimeoutMs: () => 600_000,
+    headerTimeoutMs: () => MODEL_IDLE_TIMEOUT_MS,
     makeNonStreamBody: (requestBody) => requestBody,
     async readRound(response, sig, nonStream) {
       const round = nonStream
@@ -977,7 +1093,11 @@ export async function fetchOpenAiText(
     if (signal?.aborted) throw new DOMException("Generation stopped", "AbortError");
     const started = Date.now();
     const requestText = JSON.stringify(currentBody);
-    const response = await fetch(url, { method: "POST", headers, body: requestText, signal });
+    const { response, usedHeaders } = await fetchClaudeMessagesWithBearerFallback(
+      providerItem,
+      headers,
+      (effectiveHeaders) => llmFetchWithWatchdog(url, { method: "POST", headers: effectiveHeaders, body: requestText, signal }),
+    );
     const rawText = await response.text();
     let raw: any = {};
     try {
@@ -994,13 +1114,14 @@ export async function fetchOpenAiText(
       kind: round === 0 ? "provider:chat" : "provider:chat:tool_result",
       durationMs: Date.now() - started,
       method: "POST",
-      requestHeaders: headers,
+      requestHeaders: usedHeaders,
       responseHeaders: Object.fromEntries(response.headers.entries()),
       requestBody: requestText,
       responseBody: textBody(rawText),
       error: response.ok ? undefined : textBody(rawText),
     });
     if (!response.ok) throw upstreamHttpError(providerItem, url, response.status, rawText);
+    capturePassiveProviderUsageHeaders(providerItem, response.headers);
 
     const assistantMessage = raw.choices?.[0]?.message ?? {};
     const content = completionMessageText(raw);
@@ -1068,12 +1189,19 @@ export async function fetchOpenAiText(
     if (hasPendingInBatch) {
       return allContent.trim() || "";
     }
+    const replaySpec = resolveModelSpec(modelsDevCache, providerItem, String(body.model ?? ""));
+    const requireEmptyReasoning =
+      replaySpec.replay.requireEmptyReasoningOnToolCall &&
+      !(isRecord(body.thinking) && body.thinking.type === "disabled") &&
+      body.reasoning_effort !== "none" &&
+      body.enable_thinking !== false;
     messages = [
       ...messages,
       compactAssistantToolMessage(
         content,
         toolCalls,
         String(assistantMessage.reasoning_content ?? assistantMessage.reasoning ?? ""),
+        requireEmptyReasoning,
       ),
       ...toolMessages,
     ];
@@ -1289,15 +1417,15 @@ export async function readOpenAiStream(
   onDelta: (delta: any, raw?: any) => { content?: string } | void,
   signal?: AbortSignal,
 ) {
-  const reader = response.body?.getReader();
+  const watched = wrapResponseBodyWithIdleTimeout(response, STREAM_IDLE_TIMEOUT_MS);
+  const reader = watched.body?.getReader();
   if (!reader) return "";
   const decoder = new TextDecoder();
   let buffer = "";
   let full = "";
   for (;;) {
     if (signal?.aborted) throw new DOMException("Generation stopped", "AbortError");
-    // R3-1/R3-5:空闲看门狗改用统一 helper(三家一致);原文案写死"10min"与实际 120s 自相矛盾。
-    const { done, value } = await readWithIdleTimeout(() => reader.read(), STREAM_IDLE_TIMEOUT_MS);
+    const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     // 内测反馈(Kimi 流式卡顿排查):事件分隔统一认 CRLF——HTTP/SSE 规范允许 \r\n,上游或
@@ -1428,7 +1556,7 @@ export async function fetchOpenAiAuxiliaryStream(
 ) {
   const started = Date.now();
   const requestText = JSON.stringify(body);
-  const response = await fetchWithTimeout(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: requestText, timeoutMs: AUX_STREAM_TIMEOUT_MS, signal });
+  const response = await llmFetchWithWatchdog(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: requestText, signal });
   let text = "";
   if (response.ok) {
     text = await readOpenAiStream(response, (delta) => {
@@ -1468,7 +1596,17 @@ export async function fetchClaudeAuxiliaryStream(
 ) {
   const started = Date.now();
   const requestText = JSON.stringify(body);
-  const response = await fetchWithTimeout(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: requestText, timeoutMs: AUX_STREAM_TIMEOUT_MS, signal });
+  const { response, usedHeaders } = await fetchClaudeMessagesWithBearerFallback(
+    providerItem,
+    { ...headers, Accept: "text/event-stream" },
+    (effectiveHeaders) =>
+      llmFetchWithWatchdog(url, {
+        method: "POST",
+        headers: effectiveHeaders,
+        body: requestText,
+        signal,
+      }),
+  );
   if (!response.ok) {
     const text = await response.text();
     addLog({
@@ -1480,7 +1618,7 @@ export async function fetchClaudeAuxiliaryStream(
       kind: "provider:aux:stream",
       durationMs: Date.now() - started,
       method: "POST",
-      requestHeaders: headers,
+      requestHeaders: usedHeaders,
       responseHeaders: Object.fromEntries(response.headers.entries()),
       requestBody: requestText,
       responseBody: textBody(text),
@@ -1500,7 +1638,7 @@ export async function fetchClaudeAuxiliaryStream(
     kind: "provider:aux:stream",
     durationMs: Date.now() - started,
     method: "POST",
-    requestHeaders: headers,
+    requestHeaders: usedHeaders,
     responseHeaders: Object.fromEntries(response.headers.entries()),
     requestBody: requestText,
     responseBody: textBody(text),
@@ -1524,7 +1662,8 @@ export function claudeEventText(raw: any) {
 }
 
 export async function readClaudeStream(response: Response, onDelta: (text: string, raw?: any) => void, signal?: AbortSignal) {
-  const reader = response.body?.getReader();
+  const watched = wrapResponseBodyWithIdleTimeout(response, STREAM_IDLE_TIMEOUT_MS);
+  const reader = watched.body?.getReader();
   if (!reader) return "";
   const decoder = new TextDecoder();
   let buffer = "";
@@ -1575,7 +1714,7 @@ export async function fetchGoogleAuxiliaryStream(
 ) {
   const started = Date.now();
   const requestText = JSON.stringify(body);
-  const response = await fetchWithTimeout(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: requestText, timeoutMs: AUX_STREAM_TIMEOUT_MS, signal });
+  const response = await llmFetchWithWatchdog(url, { method: "POST", headers: { ...headers, Accept: "text/event-stream" }, body: requestText, signal });
   const rawText = await response.text();
   addLog({
     providerId: providerItem.id,
@@ -1637,7 +1776,12 @@ export function readOpenAiSseTextIntoMessage(rawText: string, hooks: StreamHooks
   return { content, reasoning };
 }
 
-export function compactAssistantToolMessage(content: string, toolCalls: any[], reasoningContent = "") {
+export function compactAssistantToolMessage(
+  content: string,
+  toolCalls: any[],
+  reasoningContent = "",
+  requireEmptyReasoning = false,
+) {
   const payload: ApiMessage = {
     role: "assistant",
     content: content || "",
@@ -1645,7 +1789,10 @@ export function compactAssistantToolMessage(content: string, toolCalls: any[], r
     // "array too short" 拒收。
     ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
   };
-  if (reasoningContent.trim()) payload.reasoning_content = reasoningContent.trim();
+  const trimmedReasoning = reasoningContent.trim();
+  if (trimmedReasoning || (requireEmptyReasoning && toolCalls.length > 0)) {
+    payload.reasoning_content = trimmedReasoning;
+  }
   return payload;
 }
 
@@ -1826,17 +1973,18 @@ export async function fetchOpenAiTextStreaming(
     providerItem,
     logUrl: url,
     logHeaders: headers,
-    fetchRound: (requestBody, _round, sig, _nonStream, bodyText) => fetch(url, {
+    fetchRound: (requestBody, _round, sig, _nonStream, bodyText) => llmFetch(url, {
       method: "POST",
       headers: requestBody.stream === false ? headers : { ...headers, Accept: "text/event-stream" },
       body: bodyText,
       signal: sig,
       // Bun timeout 由 net.ts fetch 拦截器统一注入 timeout:0(见 Claude 适配器处注释)。
     }),
-    // R3-1:头超时统一 600s(原 OpenAI 自建包装,现下沉为骨架能力;用户需求 2026-08-01:
+    // R3-1:头超时默认 600s(原 OpenAI 自建包装,现下沉为骨架能力;用户需求 2026-08-01:
     // 非流式从 300s 对齐流式 600s——非流式响应头要等全文生成完,长思考模型误杀风险更高)。
-    headerTimeoutMs: () => 600_000,
+    headerTimeoutMs: () => MODEL_IDLE_TIMEOUT_MS,
     async readRound(response, sig) {
+      capturePassiveProviderUsageHeaders(providerItem, response.headers);
       const r = await readOpenAiResponseIntoMessage(response, hooks, sig, assistant);
       // 稀疏数组洞与无名条目过滤:Responses API 流按 output_index 建槽,function_call 与
       // web_search_call 混发时索引不连续产生 undefined 洞(gpt-5.5 + web_search 崩溃 bug);
@@ -1885,11 +2033,22 @@ export async function fetchOpenAiTextStreaming(
         messages = [...messages, ...assistantItems, ...responseApiToolCallItems(result.toolCalls), ...toolMessages];
         return { ...body, input: messages, stream: true };
       }
+      const replaySpec = resolveModelSpec(modelsDevCache, providerItem, String(body.model ?? ""));
+      const requireEmptyReasoning =
+        replaySpec.replay.requireEmptyReasoningOnToolCall &&
+        !(isRecord(body.thinking) && body.thinking.type === "disabled") &&
+        body.reasoning_effort !== "none" &&
+        body.enable_thinking !== false;
       messages = [
         ...messages,
         // 同 responses 分支纪律:用归一化密集数组(见回放纪律节注),不规范中转跳号
         // 建槽的洞不得进 tool_calls。
-        compactAssistantToolMessage(r.content, chatToolCallsFromNormalized(result.toolCalls), r.reasoning || reasoningFromParts(hooks.message?.parts ?? [])),
+        compactAssistantToolMessage(
+          r.content,
+          chatToolCallsFromNormalized(result.toolCalls),
+          r.reasoning || reasoningFromParts(hooks.message?.parts ?? []),
+          requireEmptyReasoning,
+        ),
         ...toolMessages,
       ];
       return { ...body, messages, stream: true };

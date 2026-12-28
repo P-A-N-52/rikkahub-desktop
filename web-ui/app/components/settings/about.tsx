@@ -11,12 +11,19 @@ import {
   RefreshCw,
   Settings2,
   Smartphone,
+  Star,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  fetchGitHubStarStatus,
+  previewGitHubStarPrompt,
+  triggerDirectGitHubStar,
+} from "~/components/github-star-prompt";
+import { AppBrandIcon } from "~/components/logo";
 import { Button } from "~/components/ui/button";
 import { UpdateDialog, type UpdateInfo } from "~/components/update-dialog";
 import api from "~/services/api";
-import { getSystemInfo } from "~/lib/system-info";
+import { getCachedSystemSummary, getSystemInfo } from "~/lib/system-info";
 import { openExternal } from "~/lib/external-link";
 import { cn } from "~/lib/utils";
 import { SettingsRows, SettingsStack } from "~/components/settings/shared";
@@ -33,14 +40,6 @@ function AfdianIcon({ className }: { className?: string }) {
 // 外链行与静态行共用同一水平内边距:列表里两种行交错出现,左缘与分隔线才对得齐。
 const STATIC_ROW = "flex w-full items-center px-3 py-3.5";
 const LINK_ROW = `${STATIC_ROW} rounded-[var(--ds-radius-md)] text-left transition-colors hover:bg-[var(--ds-on-surface)]`;
-
-// 赞助者数据结构(预留)。赞助用户列表上线后由 /api/sponsors 返回此结构;
-// 接入方案见后端该接口注释。
-interface Sponsor {
-  userName: string;
-  avatar: string;
-  amount?: string;
-}
 
 export function DonateSection() {
   const { t } = useTranslation();
@@ -80,22 +79,68 @@ export function AboutSection() {
   const { t } = useTranslation();
   // 版本号由 pc-server/scripts/bump-version.ts 统一改写(四处之一),
   // 勿手改;CI 的 check-version-sync.ts 校验四处一致。
-  const APP_VERSION = "2.0.0-preview-v6";
+  const APP_VERSION = "2.0.0-preview-v9";
 
   const [checking, setChecking] = React.useState(false);
   const [updateInfo, setUpdateInfo] = React.useState<UpdateInfo | null>(null);
-  // 真实系统版本(走 Tauri OS 插件),异步加载。
-  const [systemSummary, setSystemSummary] = React.useState("");
+  const [updateOpen, setUpdateOpen] = React.useState(false);
+  const [isStarred, setIsStarred] = React.useState(false);
+  const [starring, setStarring] = React.useState(false);
+  const logoClickRef = React.useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
+  // 真实系统版本(走 Tauri OS 插件),优先读已预热的同步缓存避免切页文字跳变。
+  const [systemSummary, setSystemSummary] = React.useState(() => getCachedSystemSummary());
 
   React.useEffect(() => {
     void getSystemInfo().then((info) => setSystemSummary(info.summary));
   }, []);
 
+  React.useEffect(() => {
+    let cancelled = false;
+    void fetchGitHubStarStatus({ fresh: true }).then((result) => {
+      if (!cancelled && result === true) {
+        setIsStarred(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleStarClick = async () => {
+    if (starring) return;
+    setStarring(true);
+    try {
+      const outcome = await triggerDirectGitHubStar();
+      if (outcome === "starred") {
+        setIsStarred(true);
+      }
+    } finally {
+      setStarring(false);
+    }
+  };
+
+  const handleLogoPreviewClick = () => {
+    const now = Date.now();
+    const prev = logoClickRef.current;
+    const count = now - prev.lastAt <= 2_000 ? prev.count + 1 : 1;
+    logoClickRef.current = { count, lastAt: now };
+    if (count >= 5) {
+      logoClickRef.current = { count: 0, lastAt: 0 };
+      previewGitHubStarPrompt();
+    }
+  };
+
   const checkForUpdate = async () => {
     setChecking(true);
     try {
       const info = await api.get<UpdateInfo>("update/check");
+      if (!info.isNewer) {
+        // 已是最新不弹模态打断,用轻量 toast 告知即可。
+        toast.success(t("common:update.title_latest"));
+        return;
+      }
       setUpdateInfo(info);
+      setUpdateOpen(true);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("settings:about.check_failed"));
     } finally {
@@ -134,7 +179,7 @@ export function AboutSection() {
       value: "https://github.com/yuh-G/rikkahub-desktop",
       icon: Github,
       onClick: () => void openExternal("https://github.com/yuh-G/rikkahub-desktop/"),
-      action: undefined,
+      action: "star" as const,
     },
     {
       key: "license",
@@ -150,8 +195,13 @@ export function AboutSection() {
     <>
       <SettingsStack>
         <div className="flex flex-col items-center gap-3 py-4 text-center">
-          <img src="/app-icon.png" alt="RikkaHub" className="size-24 rounded-full shadow-sm" />
-          <div className="text-2xl font-semibold tracking-normal">RikkaHub</div>
+          <AppBrandIcon
+            role="img"
+            aria-label="RikkaHub"
+            onClick={handleLogoPreviewClick}
+            className="size-24 shrink-0 select-none"
+          />
+          <div className="text-xl font-medium tracking-[-0.03em]">RikkaHub</div>
         </div>
         <SettingsRows>
           {aboutRows.map((row) => {
@@ -183,12 +233,66 @@ export function AboutSection() {
                       )}
                       {t("settings:about.check_update")}
                     </Button>
+                  ) : row.action === "star" ? (
+                    <>
+                      {isStarred ? (
+                        <span
+                          role="status"
+                          aria-live="polite"
+                          className="ml-2 inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-[var(--ds-warning-bg)] px-2.5 text-xs font-medium text-warning"
+                        >
+                          <Star className="size-3.5 fill-current" aria-hidden="true" />
+                          {t("settings:about.starred")}
+                        </span>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="tertiary"
+                          size="compact"
+                          className="ml-2 shrink-0"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleStarClick();
+                          }}
+                          disabled={starring}
+                        >
+                          {starring ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <Star className="size-3.5" />
+                          )}
+                          {t("settings:about.star")}
+                        </Button>
+                      )}
+                      <ExternalLink className="size-3.5 shrink-0" />
+                    </>
                   ) : row.onClick ? (
                     <ExternalLink className="size-3.5 shrink-0" />
                   ) : null}
                 </div>
               </>
             );
+            if (row.onClick && row.action === "star") {
+              const activateRow = row.onClick;
+              return (
+                <div
+                  key={row.key}
+                  role="link"
+                  tabIndex={0}
+                  data-settings-item=""
+                  className={cn(LINK_ROW, "cursor-pointer justify-between gap-4 outline-none focus-visible:ring-2 focus-visible:ring-ring/40")}
+                  onClick={activateRow}
+                  onKeyDown={(event) => {
+                    if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                      event.preventDefault();
+                      activateRow();
+                    }
+                  }}
+                >
+                  {content}
+                </div>
+              );
+            }
             return (
               row.onClick ? (
                 <button
@@ -210,7 +314,7 @@ export function AboutSection() {
         </SettingsRows>
       </SettingsStack>
       {updateInfo && (
-        <UpdateDialog info={updateInfo} open={true} onClose={() => setUpdateInfo(null)} />
+        <UpdateDialog info={updateInfo} open={updateOpen} onClose={() => setUpdateOpen(false)} />
       )}
     </>
   );

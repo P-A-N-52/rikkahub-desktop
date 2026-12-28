@@ -108,11 +108,28 @@ pub(crate) fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to resolve macOS application data directory: {e}"))?
         .join("pc-data");
     #[cfg(not(target_os = "macos"))]
-    let default = std::env::current_exe()
-        .map_err(|e| format!("Failed to resolve executable: {e}"))?
-        .parent()
-        .ok_or("Executable has no parent directory")?
-        .join("pc-data");
+    let default = {
+        let exe_dir = std::env::current_exe()
+            .map_err(|e| format!("Failed to resolve executable: {e}"))?
+            .parent()
+            .ok_or("Executable has no parent directory")?
+            .to_path_buf();
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux_desktop::resolve_linux_system_data_dir(
+                &exe_dir,
+                std::env::var("RIKKAHUB_PACKAGE_MANAGED").ok().as_deref(),
+                std::env::var("XDG_DATA_HOME").ok().as_deref(),
+                std::env::var("HOME").ok().as_deref(),
+                |p| p.exists(),
+            )
+            .unwrap_or_else(|| exe_dir.join("pc-data"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            exe_dir.join("pc-data")
+        }
+    };
     select_data_dir(
         std::env::var_os("RIKKAHUB_PC_DATA_DIR"),
         cfg.data_dir.as_deref(),

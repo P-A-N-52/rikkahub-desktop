@@ -19,7 +19,7 @@
 
 import { constants } from "node:fs";
 import { access as fsAccess, mkdir as fsMkdir, readdir as fsReaddir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
-import { basename } from "node:path";
+import { basename, relative } from "node:path";
 import { isWindowsReservedName } from "../foundation/windows-names";
 import { isPathWithin, resolvePathIdentity } from "./path-identity";
 import type {
@@ -66,6 +66,21 @@ export function assertInsideWorkspace(absolutePath: string, root: string): strin
     throw new WorkspaceBoundaryError(absolutePath, root);
   }
   return targetIdentity.path;
+}
+
+/**
+ * 断言绝对路径在工作区边界内，并在同一真实路径空间计算它相对于工作区根的相对路径。
+ * 避免工作区根包含符号链接前缀（如 macOS `/var` -> `/private/var`）时，直接对未规范化根
+ * 与 realpath 目标调用 `relative()` 产生 `../../private/...` 越界表象。
+ */
+export function relativeInsideWorkspace(absolutePath: string, root: string): string {
+  if (absolutePath.includes("\0")) throw new WorkspaceBoundaryError(absolutePath, root);
+  const rootIdentity = resolvePathIdentity(root);
+  const targetIdentity = resolvePathIdentity(absolutePath);
+  if (!isPathWithin(targetIdentity, rootIdentity)) {
+    throw new WorkspaceBoundaryError(absolutePath, root);
+  }
+  return relative(rootIdentity.path, targetIdentity.path);
 }
 
 /** 读取前的体积闸门:超限抛错引导模型分段处理(bash sed/head),防整读进内存。 */

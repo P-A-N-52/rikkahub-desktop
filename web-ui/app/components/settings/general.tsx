@@ -2,15 +2,38 @@
 // 四页共用 displaySetting,全部经 lib/settings-patch 只提交自己改动的字段。
 
 import * as React from "react";
+import { Check, Monitor, Moon, Palette, Pencil, Plus, Sun, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AvatarCropper } from "~/components/avatar-cropper";
+import { CustomThemeDialog } from "~/components/custom-theme-dialog";
 import { FontPickerPair } from "~/components/font-picker";
+import { MarkdownEntityLink, parseEntityLink } from "~/components/markdown/entity-link";
+import { WallpaperSettingsPanel } from "~/components/wallpaper-settings";
 import { CHAT_CJK_OVERRIDE_FAMILY, UI_CJK_OVERRIDE_FAMILY } from "~/lib/font-chain";
 import { KeybindingSettings } from "~/components/keybinding-settings";
+import {
+  BUILTIN_COLOR_THEME_CATALOG,
+  ThemeSwatchCircle,
+  useResolvedThemeMode,
+  useTheme,
+  type CustomThemeCss,
+  type ThemeMode,
+  type UserTheme,
+} from "~/components/theme-provider";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { SegmentedControl, type SegmentedItem } from "~/components/ui/segmented-tabs";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
 import { Slider } from "~/components/ui/slider";
+import {
+  SEND_SHORTCUT_MODES,
+  formatSendShortcutLabel,
+  resolveSendShortcutMode,
+  toSendShortcutDisplayPatch,
+  type SendShortcutMode,
+} from "~/lib/send-shortcut";
+import { cn } from "~/lib/utils";
 import { patchDisplay, patchSettingsLocal, saveDisplayPatch } from "~/lib/settings-patch";
 import api from "~/services/api";
 import type { AssistantAvatar, Settings } from "~/types";
@@ -18,6 +41,7 @@ import {
   InlineEditText,
   SettingsField,
   SettingsGroup,
+  SettingsRow,
   SettingsRows,
   SettingsStack,
   SettingsSwitchRow,
@@ -40,9 +64,44 @@ const DISPLAY_TOGGLES = [
   ["showAssistantBubble", "settings:general.opt.show_assistant_bubble"],
   ["showTokenUsage", "settings:general.opt.show_token_usage"],
   ["enableAutoScroll", "settings:general.opt.auto_scroll"],
+  ["notifyOnTaskComplete", "settings:general.opt.notify_on_task_complete"],
 ] as const;
 
 const FONT_PREVIEW_FALLBACK = '"Noto Sans SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif';
+
+const PREVIEW_SITE_URL = "https://rikkahub-desktop.pages.dev/";
+const PREVIEW_REPO_URL = "https://github.com/yuh-G/rikkahub-desktop";
+const PREVIEW_SITE_ENTITY = parseEntityLink(PREVIEW_SITE_URL)!;
+const PREVIEW_REPO_ENTITY = parseEntityLink(PREVIEW_REPO_URL)!;
+
+function MessageLinkIconPreview({ showIcon }: { showIcon: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <div className="mt-1.5 inline-block rounded-[var(--ds-radius-md)] bg-[var(--ds-on-surface)] px-3 py-1.5 text-xs leading-relaxed text-[var(--ds-text-primary)]">
+      {t("settings:general.opt.link_icon_preview_prefix")}
+      <MarkdownEntityLink
+        href={PREVIEW_SITE_URL}
+        parsed={PREVIEW_SITE_ENTITY}
+        childText={PREVIEW_SITE_URL}
+        showIcon={showIcon}
+        onClick={(event) => event.stopPropagation()}
+      >
+        {PREVIEW_SITE_URL}
+      </MarkdownEntityLink>
+      {t("settings:general.opt.link_icon_preview_middle")}
+      <MarkdownEntityLink
+        href={PREVIEW_REPO_URL}
+        parsed={PREVIEW_REPO_ENTITY}
+        childText={PREVIEW_REPO_URL}
+        showIcon={showIcon}
+        onClick={(event) => event.stopPropagation()}
+      >
+        {PREVIEW_REPO_URL}
+      </MarkdownEntityLink>
+      {t("settings:general.opt.link_icon_preview_suffix")}
+    </div>
+  );
+}
 
 /** 通用 › 个人资料:头像 + 昵称。分节纵排(标题在上、内容在下),头像点按即换,
  *  昵称行内编辑(显式提交,不走防抖自动保存)。不用 SettingsRow 的左右分栏——
@@ -65,6 +124,7 @@ export function ProfileSection({ settings }: PageProps) {
       <SettingsGroup title={t("settings:general.avatar")}>
         <div className="flex items-center gap-4 pt-1">
           <AvatarCropper
+            role="user"
             value={display.userAvatar ?? { type: "dummy" }}
             fallbackName={nickname || t("settings:general.nickname")}
             onChange={(avatar: AssistantAvatar) => saveDisplayPatch({ userAvatar: avatar })}
@@ -88,11 +148,31 @@ export function ProfileSection({ settings }: PageProps) {
   );
 }
 
+let cachedMinimizeToTray: boolean | null = null;
+let cachedTrayAvailable: boolean | null = null;
+
+export async function prefetchMinimizeToTray(): Promise<void> {
+  if (!isTauriEnvironment() || (cachedMinimizeToTray !== null && cachedTrayAvailable !== null)) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const [minimized, available] = await Promise.all([
+      invoke<boolean>("get_minimize_to_tray"),
+      invoke<boolean>("is_tray_available").catch(() => true),
+    ]);
+    cachedMinimizeToTray = minimized;
+    cachedTrayAvailable = available;
+  } catch {
+    // 桌面壳外的单元测试或早期未就绪环境静默忽略
+  }
+}
+
 /** 通用 › 应用:对话显示、终端(Bash,仅 Windows)、应用窗口(仅桌面壳)。 */
 export function AppSection({ settings }: PageProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const shellPathId = React.useId();
+  const languageId = React.useId();
   const display = settings.displaySetting;
+  const currentLanguage = (i18n.resolvedLanguage ?? i18n.language).startsWith("zh") ? "zh-CN" : "en-US";
 
   // --- 关闭时最小化到托盘 —— 仅桌面壳渲染 ---
   // 该设置存在 Rust 侧的 user-config.json(跟数据目录同处),不走后端 API/SSE,
@@ -100,15 +180,24 @@ export function AppSection({ settings }: PageProps) {
   // 是否桌面壳同步可知,首帧即决定板块在不在;开关真值异步读,读到之前禁用、不显示勾选态
   // (否则关过托盘的用户会先看到 ON 再跳 OFF)。
   const tauri = isTauriEnvironment();
-  const [minimizeToTray, setMinimizeToTray] = React.useState<boolean | null>(null);
+  const [minimizeToTray, setMinimizeToTray] = React.useState<boolean | null>(cachedMinimizeToTray);
+  const [trayAvailable, setTrayAvailable] = React.useState<boolean>(cachedTrayAvailable ?? true);
   React.useEffect(() => {
     if (!tauri) return;
     let cancelled = false;
     void (async () => {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
-        const value = await invoke<boolean>("get_minimize_to_tray");
-        if (!cancelled) setMinimizeToTray(value);
+        const [value, available] = await Promise.all([
+          invoke<boolean>("get_minimize_to_tray"),
+          invoke<boolean>("is_tray_available").catch(() => true),
+        ]);
+        cachedMinimizeToTray = value;
+        cachedTrayAvailable = available;
+        if (!cancelled) {
+          setMinimizeToTray(value);
+          setTrayAvailable(available);
+        }
       } catch (err) {
         console.warn("[tray] get_minimize_to_tray failed", err);
       }
@@ -156,8 +245,32 @@ export function AppSection({ settings }: PageProps) {
 
   return (
     <SettingsStack>
+      <SettingsRows>
+        <SettingsRow
+          label={t("settings:general.language")}
+          description={t("settings:general.language_desc")}
+          htmlFor={languageId}
+          control={
+            <Select value={currentLanguage} onValueChange={(lng) => void i18n.changeLanguage(lng)}>
+              <SelectTrigger id={languageId} className="w-40">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="zh-CN">{t("common:conversation_sidebar.language_zh_cn")}</SelectItem>
+                <SelectItem value="en-US">{t("common:conversation_sidebar.language_en_us")}</SelectItem>
+              </SelectContent>
+            </Select>
+          }
+        />
+      </SettingsRows>
+
       <SettingsGroup title={t("settings:general.display_title")}>
         <SettingsRows>
+          <SettingsSwitchRow
+            label={t("settings:general.opt.wide_layout")}
+            checked={display.wideLayout === true}
+            onCheckedChange={(checked) => patchDisplay({ wideLayout: checked })}
+          />
           {DISPLAY_TOGGLES.map(([key, labelKey]) => (
             <SettingsSwitchRow
               key={key}
@@ -166,6 +279,12 @@ export function AppSection({ settings }: PageProps) {
               onCheckedChange={(checked) => patchDisplay({ [key]: checked })}
             />
           ))}
+          <SettingsSwitchRow
+            label={t("settings:general.opt.show_message_link_icons")}
+            description={<MessageLinkIconPreview showIcon={display.showMessageLinkIcons !== false} />}
+            checked={display.showMessageLinkIcons !== false}
+            onCheckedChange={(checked) => patchDisplay({ showMessageLinkIcons: checked })}
+          />
         </SettingsRows>
       </SettingsGroup>
 
@@ -209,17 +328,23 @@ export function AppSection({ settings }: PageProps) {
           <SettingsRows>
             <SettingsSwitchRow
               label={t("settings:general.minimize_to_tray")}
-              description={t("settings:general.minimize_to_tray_hint")}
-              checked={minimizeToTray === true}
-              disabled={minimizeToTray === null}
+              description={
+                trayAvailable
+                  ? t("settings:general.minimize_to_tray_hint")
+                  : t("settings:general.tray_unavailable_hint")
+              }
+              checked={trayAvailable && minimizeToTray === true}
+              disabled={!trayAvailable || minimizeToTray === null}
               onCheckedChange={async (checked) => {
                 // 乐观更新:先改 UI,失败回滚。invoke 走 Tauri command 写 user-config.json。
                 const prev = minimizeToTray;
+                cachedMinimizeToTray = checked;
                 setMinimizeToTray(checked);
                 try {
                   const { invoke } = await import("@tauri-apps/api/core");
                   await invoke("set_minimize_to_tray", { enabled: checked });
                 } catch (err) {
+                  cachedMinimizeToTray = prev;
                   setMinimizeToTray(prev);
                   toast.error(t("settings:common.save_failed"));
                   console.warn("[tray] set_minimize_to_tray failed", err);
@@ -233,10 +358,98 @@ export function AppSection({ settings }: PageProps) {
   );
 }
 
-/** 个性化 › 外观:字体与字号。 */
+/** 个性化 › 外观:主题与配色 + 字体与字号。 */
 export function AppearanceSection({ settings }: PageProps) {
   const { t } = useTranslation();
   const display = settings.displaySetting;
+  const {
+    theme,
+    setTheme,
+    colorTheme,
+    setColorTheme,
+    userThemes,
+    addUserTheme,
+    updateUserTheme,
+    deleteUserTheme,
+  } = useTheme();
+  const resolvedThemeMode = useResolvedThemeMode();
+
+  const [themeEditor, setThemeEditor] = React.useState<{
+    open: boolean;
+    mode: "create" | "edit";
+    editing: UserTheme | null;
+  }>({
+    open: false,
+    mode: "create",
+    editing: null,
+  });
+
+  const themeModeItems = React.useMemo<SegmentedItem<ThemeMode>[]>(
+    () => [
+      {
+        value: "light",
+        label: (
+          <span className="inline-flex items-center gap-1.5">
+            <Sun className="size-3.5" />
+            <span>{t("conversation_sidebar.theme_light")}</span>
+          </span>
+        ),
+      },
+      {
+        value: "dark",
+        label: (
+          <span className="inline-flex items-center gap-1.5">
+            <Moon className="size-3.5" />
+            <span>{t("conversation_sidebar.theme_dark")}</span>
+          </span>
+        ),
+      },
+      {
+        value: "system",
+        label: (
+          <span className="inline-flex items-center gap-1.5">
+            <Monitor className="size-3.5" />
+            <span>{t("conversation_sidebar.theme_system")}</span>
+          </span>
+        ),
+      },
+    ],
+    [t],
+  );
+
+  const handleThemeEditorSave = React.useCallback(
+    ({ name, css }: { name: string; css: CustomThemeCss }) => {
+      if (themeEditor.mode === "edit" && themeEditor.editing) {
+        updateUserTheme(themeEditor.editing.id, { name, css });
+        toast.success(t("conversation_sidebar.theme_updated"));
+      } else {
+        const created = addUserTheme({ name, css });
+        setColorTheme(created.id);
+        toast.success(t("conversation_sidebar.theme_created"));
+      }
+    },
+    [addUserTheme, setColorTheme, t, themeEditor.editing, themeEditor.mode, updateUserTheme],
+  );
+
+  const handleDeleteUserTheme = React.useCallback(
+    (id: string) => {
+      const target = userThemes.find((ut) => ut.id === id);
+      const wasActive = colorTheme === id;
+      deleteUserTheme(id);
+      toast.success(t("conversation_sidebar.theme_deleted"), {
+        action: target
+          ? {
+              label: t("conversation_sidebar.undo"),
+              onClick: () => {
+                const restored = addUserTheme({ name: target.name, css: target.css });
+                if (wasActive) setColorTheme(restored.id);
+              },
+            }
+          : undefined,
+      });
+    },
+    [addUserTheme, colorTheme, deleteUserTheme, setColorTheme, t, userThemes],
+  );
 
   // 界面字号滑块的本地镜像值。受控 Slider 的 value 若等 POST→SSE 往返才更新,松手时 thumb 会
   // 被旧 value 弹回(用户体验为"拖过去又弹回来")。改用:onValueChange 只动本地(立即跟随),
@@ -249,6 +462,150 @@ export function AppearanceSection({ settings }: PageProps) {
 
   return (
     <SettingsStack>
+      <SettingsGroup title={t("settings:general.theme_title")} fields>
+        <SettingsField label={t("settings:general.theme_mode")}>
+          <div>
+            <SegmentedControl
+              aria-label={t("settings:general.theme_mode")}
+              items={themeModeItems}
+              value={theme}
+              onChange={setTheme}
+            />
+          </div>
+        </SettingsField>
+
+        <SettingsField
+          label={t("settings:general.theme_color")}
+          trailing={
+            <Button
+              type="button"
+              variant="ghost"
+              size="compact"
+              onClick={() => setThemeEditor({ open: true, mode: "create", editing: null })}
+            >
+              <Plus className="size-3.5" />
+              <span>{t("conversation_sidebar.new_custom_theme")}</span>
+            </Button>
+          }
+        >
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {BUILTIN_COLOR_THEME_CATALOG.map((option) => {
+              const selected = option.id === colorTheme;
+              const swatch = option.preview[resolvedThemeMode];
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setColorTheme(option.id)}
+                  className={cn(
+                    "group flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-[background-color,box-shadow] duration-150",
+                    selected
+                      ? "bg-[var(--ds-surface-elevated)] shadow-[var(--ds-elevation-100)]"
+                      : "bg-[var(--ds-on-surface)]/55 hover:bg-[var(--ds-on-surface)]",
+                  )}
+                >
+                  <ThemeSwatchCircle
+                    bg={swatch.bg}
+                    accent={swatch.accent}
+                    size="md"
+                    className="transition-transform duration-(--ds-duration-base) ease-(--ds-ease-spring) group-hover:scale-105 group-active:scale-95"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[0.8125rem] font-medium leading-tight text-[var(--ds-text-primary)]">
+                      {t(`conversation_sidebar.${option.labelKey}`)}
+                    </div>
+                    <div className="mt-0.5 truncate text-[0.6875rem] leading-tight text-[var(--ds-text-secondary)]">
+                      {t(`conversation_sidebar.${option.descKey}`)}
+                    </div>
+                  </div>
+                  <Check
+                    className={cn(
+                      "size-4 shrink-0 text-[var(--ds-accent)] transition-opacity",
+                      selected ? "opacity-100" : "opacity-0",
+                    )}
+                  />
+                </button>
+              );
+            })}
+
+            {userThemes.map((ut) => {
+              const selected = ut.id === colorTheme;
+              return (
+                <div
+                  key={ut.id}
+                  className={cn(
+                    "group relative flex items-center gap-3 rounded-xl px-3 py-2.5 transition-[background-color,box-shadow] duration-150",
+                    selected
+                      ? "bg-[var(--ds-surface-elevated)] shadow-[var(--ds-elevation-100)]"
+                      : "bg-[var(--ds-on-surface)]/55 hover:bg-[var(--ds-on-surface)]",
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setColorTheme(ut.id)}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                  >
+                    <span
+                      className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--ds-on-surface)] text-[var(--ds-icon)]"
+                    >
+                      <Palette className="size-4" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[0.8125rem] font-medium leading-tight text-[var(--ds-text-primary)]">
+                        {ut.name}
+                      </div>
+                      <div className="mt-0.5 truncate text-[0.6875rem] leading-tight text-[var(--ds-text-secondary)]">
+                        {t("conversation_sidebar.user_themes")}
+                      </div>
+                    </div>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button
+                      type="button"
+                      className="rounded-md p-1 text-[var(--ds-icon)] opacity-0 transition-opacity hover:bg-[var(--ds-on-surface)] hover:text-[var(--ds-text-primary)] group-hover:opacity-100 focus-visible:opacity-100"
+                      title={t("conversation_sidebar.edit_theme")}
+                      aria-label={t("conversation_sidebar.edit_theme")}
+                      onClick={() => setThemeEditor({ open: true, mode: "edit", editing: ut })}
+                    >
+                      <Pencil className="size-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded-md p-1 text-[var(--ds-icon)] opacity-0 transition-opacity hover:bg-[var(--ds-on-surface)] hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100"
+                      title={t("conversation_sidebar.delete_theme")}
+                      aria-label={t("conversation_sidebar.delete_theme")}
+                      onClick={() => handleDeleteUserTheme(ut.id)}
+                    >
+                      <Trash2 className="size-3.5" />
+                    </button>
+                    <Check
+                      className={cn(
+                        "size-4 shrink-0 text-[var(--ds-accent)] transition-opacity",
+                        selected ? "opacity-100" : "opacity-0",
+                      )}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </SettingsField>
+
+        <SettingsField label={t("settings:general.wallpaper_label")}>
+          <WallpaperSettingsPanel />
+        </SettingsField>
+      </SettingsGroup>
+
+      <CustomThemeDialog
+        open={themeEditor.open}
+        onOpenChange={(open) => setThemeEditor((prev) => ({ ...prev, open }))}
+        mode={themeEditor.mode}
+        editing={themeEditor.editing}
+        onSave={handleThemeEditorSave}
+      />
+
       <SettingsGroup title={t("settings:general.font_title")} fields>
         <div className="grid gap-5 md:grid-cols-2">
           <FontPickerPair
@@ -299,6 +656,7 @@ export function AppearanceSection({ settings }: PageProps) {
             min={0.85}
             max={1.8}
             step={0.01}
+            formatValue={(v) => `${Math.round(v * 100)}%`}
             aria-label={t("settings:general.ui_font_size")}
             onValueChange={(value) => setUiFontSlider(value[0])}
             onValueCommit={(value) => {
@@ -315,17 +673,39 @@ export function AppearanceSection({ settings }: PageProps) {
   );
 }
 
-/** 个性化 › 快捷键:Enter 发送 + 快捷键表。 */
+/** 个性化 › 快捷键:发送快捷键 + 快捷键表。 */
 export function ShortcutsSection({ settings }: PageProps) {
   const { t } = useTranslation();
+  const currentSendMode = resolveSendShortcutMode(settings.displaySetting);
   return (
     <KeybindingSettings
       leading={
-        <SettingsSwitchRow
+        <SettingsRow
           label={t("settings:general.opt.send_on_enter")}
-          description={t("settings:hotkeys.send_on_enter_desc")}
-          checked={settings.displaySetting.sendOnEnter !== false}
-          onCheckedChange={(checked) => patchDisplay({ sendOnEnter: checked })}
+          description={t("settings:hotkeys.send_on_enter_desc", {
+            mod: formatSendShortcutLabel("mod_enter"),
+          })}
+          htmlFor="send-shortcut-mode"
+          control={
+            <Select
+              value={currentSendMode}
+              onValueChange={(value) => {
+                if (!SEND_SHORTCUT_MODES.includes(value as SendShortcutMode)) return;
+                patchDisplay(toSendShortcutDisplayPatch(value as SendShortcutMode));
+              }}
+            >
+              <SelectTrigger id="send-shortcut-mode" className="w-44">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {SEND_SHORTCUT_MODES.map((mode) => (
+                  <SelectItem key={mode} value={mode}>
+                    {formatSendShortcutLabel(mode)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          }
         />
       }
     />

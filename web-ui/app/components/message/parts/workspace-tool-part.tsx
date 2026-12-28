@@ -24,7 +24,9 @@ import { HighlightedCode } from "~/components/markdown/code-block";
 import { languageForPath } from "~/components/markdown/code-language";
 import { DiffView, parseDiffStats } from "~/components/workspace/diff-view";
 import { TerminalOutput } from "~/components/workspace/terminal-output";
+import { useClickActivatedScroll } from "~/hooks/use-click-activated-scroll";
 import { useToolElapsedSeconds } from "~/hooks/use-elapsed-since";
+import { Collapse } from "~/components/ui/collapse";
 import { cn } from "~/lib/utils";
 import {
   buildWorkspaceActionModel,
@@ -112,6 +114,7 @@ interface WorkspaceActionView {
   /** 插件的工具调用钩子否决了这次调用(D14):正文写「被插件 X 拒绝」,不显示引擎的原始报错。 */
   veto: ToolCardAttribution["blockedBy"] | null;
   running: boolean;
+  userExpanded: boolean | null;
   elapsedSeconds: number | null;
   expanded: boolean;
   setUserExpanded: (next: boolean) => void;
@@ -143,12 +146,14 @@ function useWorkspaceActionView(
   // 整条消息的流式墙钟涨),无戳的历史数据回退消息级 createdAt→finishedAt 旧口径。
   // live=running(消息级 loading,不带 output 门——bash 流式中已有输出仍在跑)。
   const elapsedSeconds = useToolElapsedSeconds(tool, messageCreatedAt, messageFinishedAt, running);
-  // 自动折叠(2.0.0 内测,与思维链一致):执行中保持展开,终局后自动收起,压住长会话
-  // 纵向空间;历史消息挂载时 running=false 直接收起。用户点过 chevron 后(userExpanded
-  // 非 null)以用户选择为准,不再自动干预。
+
+  // 工作区动作卡片沉稳契约：
+  // - 例行 bash / edit / write 全程默认保持单行安静摘要（标题已含命令/路径、+N -M / 字节数与实时秒表），
+  //   彻底杜绝高频多步循环中「自动弹框又猛收」的视觉打扰；
+  // - 插件否决（veto）维持默认展开；用户手动点按后（userExpanded !== null）展开态主权永久归用户所有。
   const [userExpanded, setUserExpanded] = React.useState<boolean | null>(null);
-  // 被插件否决的那一行很短,默认展开,不点开就能看到是谁拒的。
-  const expanded = userExpanded ?? (running || veto !== null);
+  const autoExpanded = veto !== null;
+  const expanded = userExpanded ?? autoExpanded;
 
   const path = str(model.args, "path") ?? "";
   const command = str(model.args, "command") ?? "";
@@ -185,6 +190,7 @@ function useWorkspaceActionView(
     model,
     veto,
     running,
+    userExpanded,
     elapsedSeconds,
     expanded,
     setUserExpanded,
@@ -313,7 +319,7 @@ function OpenDetailsButton({ view }: { view: WorkspaceActionView }) {
         event.stopPropagation();
         view.setDrawerOpen(true);
       }}
-      className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/70 transition-colors duration-150 hover:bg-muted hover:text-foreground"
+      className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
     >
       <Maximize2 className="size-3" />
     </span>
@@ -375,12 +381,15 @@ export function WorkspaceActionCard({
   const view = useWorkspaceActionView(tool, loading, messageCreatedAt, messageFinishedAt);
   const { t, model, running, expanded, setUserExpanded, title, TitleIcon } = view;
 
+  const sawRunningRef = React.useRef(false);
+  if (running) sawRunningRef.current = true;
+  const settledClass = !running && sawRunningRef.current ? "rikkahub-icon-in" : undefined;
   const statusIcon = running ? (
-    <Loader2 className="size-4 animate-spin text-primary" />
+    <Loader2 key="running" className="size-4 animate-spin text-primary" />
   ) : model.failed ? (
-    <CircleX className="size-4 text-[oklch(0.55_0.18_25)] dark:text-[oklch(0.7_0.16_25)]" />
+    <CircleX className={cn("size-4 text-[oklch(0.55_0.18_25)] dark:text-[oklch(0.7_0.16_25)]", settledClass)} />
   ) : (
-    <CircleCheck className="size-4 text-[oklch(0.55_0.14_150)] dark:text-[oklch(0.72_0.13_150)]" />
+    <CircleCheck className={cn("size-4 text-[oklch(0.55_0.14_150)] dark:text-[oklch(0.72_0.13_150)]", settledClass)} />
   );
 
   return (
@@ -391,7 +400,7 @@ export function WorkspaceActionCard({
         <button
           type="button"
           onClick={() => setUserExpanded(!expanded)}
-          className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors duration-150 hover:bg-muted/40"
+          className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/40"
         >
           <span className="shrink-0">{statusIcon}</span>
           <TitleIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
@@ -421,17 +430,18 @@ export function WorkspaceActionCard({
           <OpenDetailsButton view={view} />
           <ChevronDown
             className={cn(
-              "size-3.5 shrink-0 text-muted-foreground/70 transition-transform duration-200",
+              "size-3.5 shrink-0 text-muted-foreground/70 transition-transform duration-(--ds-duration-base) ease-(--ds-ease-soft)",
               !expanded && "-rotate-90",
             )}
           />
         </button>
 
-        {expanded ? (
+        {/* 执行结束自动收起时整段输出不再瞬间消失、下方内容不再上跳:高度收拢后才卸载。 */}
+        <Collapse open={expanded}>
           <div className="border-t border-border/50">
             <WorkspaceActionBody view={view} />
           </div>
-        ) : null}
+        </Collapse>
       </div>
 
       <WorkspaceActionDrawer view={view} toolName={tool.toolName} />
@@ -442,9 +452,9 @@ export function WorkspaceActionCard({
 // ===== 思维链折叠组内的动作步骤(运行中/成功;失败由分组层抽出成顶层卡) =====
 
 /** 与动作卡同一视图模型:行=类型图标+标题+diff/bytes 徽标+详情入口;行点击开合
- *  内容区(edit=DiffView/bash=实时终端/write=正文预览)。自动开合与动作卡一致:
- *  运行中展开(链尾实时可见),终局自动收起,用户点过以用户选择为准。 */
-export function WorkspaceActionStep({
+ *  内容区(edit=DiffView/bash=实时终端/write=正文预览)。例行动作默认保持单行安静摘要,
+ *  用户点击后以用户选择为准。 */
+export const WorkspaceActionStep = React.memo(function WorkspaceActionStep({
   tool,
   loading,
   messageCreatedAt,
@@ -459,21 +469,28 @@ export function WorkspaceActionStep({
   isFirst?: boolean;
   isLast?: boolean;
 }) {
-  const view = useWorkspaceActionView(tool, loading, messageCreatedAt, messageFinishedAt);
+  const view = useWorkspaceActionView(
+    tool,
+    loading,
+    messageCreatedAt,
+    messageFinishedAt,
+  );
   const { t, model, running, expanded, setUserExpanded, title, TitleIcon } = view;
 
   const hasBody =
-    model.kind === "bash"
-      ? Boolean(model.text) || running
+    view.veto !== null ||
+    (model.kind === "bash"
+      ? Boolean(model.text) || running || view.userExpanded !== null
       : model.kind === "edit"
         ? Boolean(view.diff)
-        : Boolean(str(model.args, "content"));
+        : Boolean(str(model.args, "content")));
 
   return (
     <>
       <ControlledChainOfThoughtStep
         expanded={expanded}
         onExpandedChange={setUserExpanded}
+        animateContentOnMount={running}
         isFirst={isFirst}
         isLast={isLast}
         active={running}
@@ -511,9 +528,10 @@ export function WorkspaceActionStep({
       <WorkspaceActionDrawer view={view} toolName={tool.toolName} />
     </>
   );
-}
+});
 
 function WriteBodyPreview({ content, path, t }: { content: string; path: string; t: TFunction }) {
+  const { scrollActive, containerProps, bodyActivateProps } = useClickActivatedScroll();
   const { preview, hidden } = React.useMemo(() => {
     const lines = content.split("\n");
     if (lines.length <= WRITE_PREVIEW_LINES) return { preview: content, hidden: 0 };
@@ -521,17 +539,25 @@ function WriteBodyPreview({ content, path, t }: { content: string; path: string;
   }, [content]);
   if (!content) return <div className="px-3 py-2 text-xs text-muted-foreground">{t("workspace_tool.no_output")}</div>;
   return (
-    <div>
+    <div {...containerProps} className="min-w-0 max-w-full">
       {/* 写入正文按路径推断语言走 shiki 高亮(字体/配色与正文代码块同源),但工具卡
           不套正文代码块的卡片外壳/头部/按钮——布局保持工具卡自己的紧凑形态
           (px-3 py-2 / 12px,字号内边距经 preClassName 落在 pre 本体)。 */}
-      <HighlightedCode
-        code={preview}
-        language={languageForPath(path)}
-        wrapLines
-        className="max-h-64"
-        preClassName="!px-3 !py-2 !text-xs !leading-5"
-      />
+      <div
+        {...bodyActivateProps}
+        className={cn(
+          "max-h-64 [scrollbar-gutter:stable]",
+          scrollActive ? "styled-scrollbar overflow-y-auto overscroll-contain" : "overflow-hidden",
+        )}
+      >
+        <HighlightedCode
+          code={preview}
+          language={languageForPath(path)}
+          wrapLines
+          scrollable={false}
+          preClassName="!px-3 !py-2 !text-xs !leading-5"
+        />
+      </div>
       {hidden > 0 ? (
         <div className="border-t border-border/40 bg-muted/30 px-3 py-1 text-mini text-muted-foreground">
           {t("workspace_tool.write_preview_more", { count: hidden })}

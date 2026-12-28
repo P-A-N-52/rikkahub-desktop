@@ -35,7 +35,7 @@
       "plugins": "plugin,extension,addon,marketplace",
       "injection": "prompt,context injection",
       "quick": "canned reply,snippet,template",
-      "appearance": "theme,font,color",
+      "appearance": "theme,font,color,wallpaper,background",
       "shortcuts": "hotkey,keyboard,key binding",
       "tts": "read aloud,speech synthesis,voice",
       "asr": "voice input,dictation,transcription,microphone",
@@ -45,6 +45,7 @@
       "logs": "request log,debug,error",
       "donate": "support,sponsor,tip",
       "nickname": "username,name",
+      "language": "language,Chinese,English,locale,i18n",
       "shell": "bash,git,terminal,command line",
       "tray": "system tray,background,close window",
       "assistant_extensions": "MCP,skills,prompt injection,quick messages,default extensions,bind",
@@ -54,13 +55,17 @@
       "base_url": "endpoint,API address,domain,relay",
       "api_key": "secret,token,key",
       "balance": "quota,credit,account",
+      "usage": "usage,plan,limit,subscription",
       "fast_model": "title generation,suggestion",
       "bypass": "direct,whitelist,no proxy",
       "port": "port,listen",
       "user_agent": "UA,browser identifier",
       "lorebook": "knowledge base,world info",
       "font_size": "zoom,scale,text size,font size",
-      "send_on_enter": "enter to send,newline",
+      "send_on_enter": "send shortcut,enter to send,newline,Ctrl+Enter,Shift+Enter,Cmd+Enter",
+      "wide_layout": "widescreen,full width,chat width,horizontal margin,reading width",
+      "task_notify": "desktop notification,completion alert,background task,popup,toast",
+      "link_icon": "favicon,url,hyperlink,website,domain",
       "tts_test": "preview,listen",
       "import_backup": "restore,migrate,mobile app backup",
       "webdav": "cloud drive,cloud backup,sync",
@@ -148,7 +153,14 @@
     "global_agents_create_hint": "Creates the global instruction file, applied to every workspace session.",
     "global_agents_edit_hint": "Edit the global instructions. The next workspace session reads the new content.",
     "global_agents_saved": "Global instructions saved",
-    "global_agents_failed": "Save failed, please try again"
+    "global_agents_failed": "Save failed, please try again",
+    "edit": "Edit memory",
+    "delete": "Delete memory",
+    "save_hint": "Save (Ctrl+Enter)",
+    "cancel_hint": "Cancel (Esc)",
+    "save_failed": "Save failed",
+    "deleted": "Memory deleted",
+    "delete_failed": "Failed to delete memory"
   },
   "donate": {
     "subtitle": "If this app helps you, consider supporting it to keep it going.",
@@ -168,6 +180,8 @@
     "website": "Website",
     "check_update": "Check for updates",
     "check_failed": "Failed to check for updates",
+    "star": "Star",
+    "starred": "Starred",
     "license": "License"
   },
   "common": {
@@ -191,11 +205,14 @@
     "show_key": "Show API Key",
     "advanced": "Advanced settings",
     "advanced_attention": "Some advanced settings need attention",
-    "none_dash": "—"
+    "none_dash": "—",
+    "item_deleted": "Deleted"
   },
   "general": {
     "nickname": "Nickname",
     "nickname_unset": "Not set",
+    "language": "Language",
+    "language_desc": "Switch the display language of the app interface.",
     "ui_font": "UI font",
     "chat_font": "Chat font",
     "ui_font_size": "UI font size",
@@ -205,6 +222,7 @@
     "tray_desc": "What happens when you close the main window.",
     "minimize_to_tray": "Minimize to tray on close",
     "minimize_to_tray_hint": "Hides the window to the system tray on close; background tasks keep running. Click the tray icon to restore. Quit completely from the tray menu.",
+    "tray_unavailable_hint": "System tray support was not detected in this Linux desktop environment (libayatana-appindicator missing). Closing the window will quit the app directly.",
     "shell_title": "Terminal (Bash)",
     "shell_path": "Custom bash path",
     "shell_path_placeholder": "Leave empty to auto-detect (system Git Bash or built-in terminal)",
@@ -213,20 +231,51 @@
     "shell_recheck": "Re-check",
     "shell_recheck_ok": "bash detected and ready",
     "opt": {
+      "wide_layout": "Wide layout mode",
       "show_user_avatar": "Show user avatar",
       "show_assistant_bubble": "Show assistant bubble",
       "show_model_icon": "Show model icon",
       "show_model_name": "Show model name",
       "show_token_usage": "Show token usage",
-      "send_on_enter": "Send on Enter",
-      "auto_scroll": "Auto-scroll"
+      "show_message_link_icons": "Show icons in message links",
+      "link_icon_preview_prefix": "Check out ",
+      "link_icon_preview_middle": " and ",
+      "link_icon_preview_suffix": " for more details.",
+      "send_on_enter": "Send message",
+      "auto_scroll": "Auto-scroll",
+      "notify_on_task_complete": "Popup alert when task completes"
     },
     "font_title": "Fonts",
+    "theme_title": "Theme & palette",
+    "theme_mode": "Color mode",
+    "theme_color": "Color theme",
+    "wallpaper_label": "Background wallpaper",
+    "wallpaper_dialog_title": "Wallpaper & material",
+    "wallpaper_dialog_desc": "Pre-bakes blurred underlays once on upload with zero runtime filter overhead during streaming.",
+    "wallpaper_upload": "Upload image",
+    "wallpaper_uploading": "Baking material…",
+    "wallpaper_replace": "Replace",
+    "wallpaper_clear": "Remove",
+    "wallpaper_reset_params": "Reset tuning",
+    "wallpaper_empty_title": "Upload custom app background",
+    "wallpaper_empty_hint": "Supports PNG, JPG, and WebP (drop or click). Extracts OKLCH palette harmony with WCAG contrast lock.",
+    "wallpaper_mode": "Paradigm",
+    "wallpaper_mode_pane": "Clear Stage",
+    "wallpaper_mode_glass": "Satin Glass",
+    "wallpaper_tint_strength": "Hue infusion",
+    "wallpaper_card_opacity": "Glass density",
+    "wallpaper_reading_scrim": "Reading veil",
+    "wallpaper_auto_theme": "Smart tone sync",
+    "wallpaper_auto_theme_desc": "Automatically match glass polarity and text contrast to wallpaper luminance",
+    "wallpaper_uploaded": "Wallpaper applied",
+    "wallpaper_upload_failed": "Failed to process or upload wallpaper",
+    "wallpaper_cleared": "Custom wallpaper removed",
+    "wallpaper_invalid_file": "Please choose a PNG, JPG, or WebP image under 25 MB",
     "display_title": "Chat display",
     "avatar": "Avatar"
   },
   "providers": {
-    "add": "Add provider",
+    "add": "Add provider / subscription",
     "name": "Provider name",
     "type": "API format",
     "enabled_label": "Enabled",
@@ -284,12 +333,61 @@
     "test_model": "Test model",
     "test_model_ph": "Fetch the model list or pick an enabled model first",
     "test": "Test",
-    "balance_title": "Balance query",
-    "balance_desc": "GETs the balance at the path below and reads the value from the specified JSON path.",
-    "query": "Query",
+    "quota_title": "Quota & balance",
+    "quota_desc": "Automatically detects official quota APIs or common relay endpoints from Base URL; you can also switch to a custom JSON path or turn it off.",
+    "quota_mode_auto": "Auto",
+    "quota_mode_custom": "Custom API",
+    "quota_mode_off": "Off",
+    "quota_refresh": "Refresh quota",
+    "quota_refresh_failed": "Quota query failed",
+    "quota_unlimited_token_hint": "Unlimited-quota token detected; enable \"Allow querying user quota\" on the site or add a system access token in Advanced settings to view account balance",
+    "quota_volcengine_title": "Plan quota credentials (optional)",
+    "quota_volcengine_desc": "Add Volcengine IAM AccessKey credentials to show Ark plan usage in the connection card automatically; leaving empty does not affect chat.",
+    "quota_zhipu_team_title": "Team plan credentials (optional)",
+    "quota_zhipu_team_desc": "Personal plan and wallet balance are detected automatically; fill in Organization ID and Project ID only for Zhipu team plans.",
+    "quota_openrouter_key_desc": "Leave empty to read key limits and spend with your API key; enter an OpenRouter Management Key to view total account balance.",
+    "quota_newapi_creds_hint": "NewAPI-compatible site detected: for unlimited tokens, you can optionally provide a system access token and User ID to query account wallet balance.",
+    "query": "Test query",
     "balance_api_path": "Balance API Path",
     "balance_result_path": "Balance result path",
     "balance_result_path_invalid": "Invalid expression. Supports paths (e.g. data.total_credits, list[0]) and + - * / ++ operators.",
+    "balance_api_key": "Balance API key (optional)",
+    "balance_api_key_hint": "Fill in when the provider's balance API requires a different credential than chat (e.g. an OpenRouter management key). Used for balance queries only; leave empty to reuse the API key.",
+    "balance_api_key_placeholder": "Empty = API key",
+    "usage_stale_notice": "Showing cached reading ({{message}})",
+    "usage_plan": "Plan: {{plan}}",
+    "usage_window_session": "5-hour",
+    "usage_window_weekly": "Weekly limit",
+    "usage_window_monthly": "Monthly limit",
+    "usage_window_scoped": "Scoped",
+    "usage_window_pool": "Pool",
+    "usage_window_label": {
+      "monthly_code": "Monthly coding",
+      "token_plan": "Token Plan"
+    },
+    "usage_amount_label": {
+      "overage": "Extra usage",
+      "wallet": "Wallet balance",
+      "token_quota": "Token quota",
+      "key_usage": "Key usage"
+    },
+    "usage_remaining_pct": "{{percent}}% left",
+    "usage_reset_in": "resets in {{time}}",
+    "usage_duration_d": "{{days}}d",
+    "usage_duration_dh": "{{days}}d {{hours}}h",
+    "usage_duration_h": "{{hours}}h",
+    "usage_duration_hm": "{{hours}}h {{minutes}}m",
+    "usage_duration_m": "{{minutes}}m",
+    "usage_amount_credits": "Credits: {{balance}}",
+    "usage_partial_failure": "Partial failure: {{message}}",
+    "usage_field": {
+      "zhipu_organization_id": "Organization ID",
+      "zhipu_project_id": "Project ID",
+      "volcengine_access_key_id": "Volcengine AccessKey ID",
+      "volcengine_secret_access_key": "Volcengine Secret AccessKey",
+      "newapi_access_token": "System access token (optional)",
+      "newapi_user_id": "User ID (optional)"
+    },
     "test_summary": "Test summary",
     "test_summary_model": "Model: {{model}}",
     "testing": "Testing...",
@@ -332,10 +430,6 @@
     "no_models_enable": "No models returned — can't enable. Check the provider config.",
     "enabled_models": "Fetched {{count}} models and enabled",
     "enable_fetch_failed": "Failed to fetch models, not enabled",
-    "balance_querying": "Querying balance...",
-    "balance_done": "Balance: {{value}}\nEndpoint: {{endpoint}}\n\n{{preview}}",
-    "balance_ok": "Balance: {{value}}",
-    "balance_failed": "Balance query failed",
     "model_id_exists": "A model with modelId \"{{id}}\" already exists — pick a different ID",
     "model_added": "Model added",
     "model_saved": "Model saved",
@@ -393,13 +487,27 @@
       "responses": "OpenAI Response API"
     },
     "path_reset_on_kind": "The endpoint path was also reset to its default.",
-    "clear_search": "Clear search"
+    "clear_search": "Clear search",
+    "test_checks_partial": "{{ok}}/{{total}} checks passed",
+    "test_checks_failed": "Connection test failed",
+    "models_disabled_undo": "Disabled {{count}} models",
+    "catalog": {
+      "search_placeholder": "Search provider name or domain…",
+      "no_match": "No matching providers",
+      "tier_custom": "Custom configuration",
+      "custom_title": "Custom configuration",
+      "tier_oauth": "Account subscriptions",
+      "badge_workspace_only": "⚠️Workspace only",
+      "badge_legacy": "Legacy",
+      "tier_official": "More preset providers",
+      "tier_cloud": "Cloud providers"
+    }
   },
   "assistants": {
     "add": "Add assistant",
     "delete": "Delete",
     "new_assistant_name": "New assistant",
-    "default_name": "Default assistant",
+    "default_name": "Rikka",
     "name": "Assistant name",
     "system_prompt": "System prompt",
     "system_prompt_cache_hint": "Note: the cur_time / cur_datetime / time variables are second-precision and change on every request, which prevents prompt cache hits. Prefer the day-level cur_date unless needed.",
@@ -582,6 +690,7 @@
     "day_count": "{{date}}: {{count}} messages",
     "heatmap_empty": "No chat data yet. The heatmap appears once you start chatting.",
     "model_usage": "Model usage",
+    "deleted_model": "Deleted model (…{{shortId}})",
     "no_models": "No model usage yet",
     "request_groups": "Request groups",
     "ok_failed": "{{ok}} ok / {{failed}} failed",
@@ -678,7 +787,8 @@
       "depth_standard": "Standard",
       "depth_advanced": "Advanced",
       "depth_deep": "Deep"
-    }
+    },
+    "needs_test_hint": "This engine shows up in the chat's search picker after a test passes. Changing the key or address needs a new test."
   },
   "models": {
     "note": "Lists the available models from enabled providers. Pick a model for each scene; for scenes with a prompt, use the button on the right to view or restore the default.",
@@ -705,7 +815,11 @@
       "suggestion": "Chat Suggestions",
       "ocr": "OCR prompt",
       "compress": "Context compression prompt",
-      "optimize": "Prompt optimization prompt"
+      "optimize": "Prompt optimization prompt",
+      "image": "Image generation prompt"
+    },
+    "prompt_note": {
+      "image": "Injected into chat and workspace models as the generate_image tool description to guide when to call image generation versus code or diagrams."
     },
     "vars": {
       "title": "{locale}, {content}",
@@ -742,9 +856,10 @@
       },
       "image": {
         "title": "Image generation",
-        "desc": "Entry point for models with image generation capability. Image generation is unavailable until a model is set."
+        "desc": "Default model used by the conversation image tool and Studio. When unset, follows the active chat model if it natively supports image generation."
       }
-    }
+    },
+    "reset_default_done": "Restored the default prompt"
   },
   "mcp": {
     "connection_title": "Connection",
@@ -901,7 +1016,8 @@
     "param_required": "(required)",
     "from_plugin": "From plugin {{name}}",
     "from_plugin_disabled": "From plugin {{name}} · plugin disabled",
-    "from_plugin_open": "Open plugin details"
+    "from_plugin_open": "Open plugin details",
+    "skill_name_taken": "A skill named \"{{name}}\" already exists. Pick another name to save."
   },
   "speech": {
     "tts_delete_confirm": "Delete the TTS provider \"{{name}}\"?",
@@ -1125,7 +1241,8 @@
     },
     "progress_mb": "{{loaded}} / {{total}} MB · {{percent}}%",
     "progress_percent": "{{percent}}%",
-    "delete_backup": "Delete this backup"
+    "delete_backup": "Delete this backup",
+    "remote_not_loaded": "The remote folder hasn't been read yet."
   },
   "hotkeys": {
     "reset_all": "Reset all to defaults",
@@ -1144,9 +1261,9 @@
       "openImageGeneration": "Image generation",
       "zoomInOut": "Zoom in / out"
     },
-    "send_on_enter_desc": "On: Enter sends, Shift+Enter adds a line. Off: the reverse.",
+    "send_on_enter_desc": "{{mod}} always sends in any mode; when set to {{mod}}, both Enter and Shift + Enter insert newlines.",
     "reset_all_confirm_title": "Reset all shortcuts to defaults?",
-    "reset_all_confirm_desc": "All shortcuts and Send on Enter will be restored to their defaults."
+    "reset_all_confirm_desc": "All shortcuts will be restored to their defaults."
   },
   "app_errors": {
     "severity_error": "Error",
@@ -1231,8 +1348,6 @@
     "ability_reasoning_hint": "When enabled, requests include thinking/reasoning fields",
     "tool_search": "Web search",
     "tool_search_hint": "Google: googleSearch; OpenAI Responses: web_search",
-    "tool_image_generation": "Image generation",
-    "tool_image_generation_hint": "OpenAI Responses injects the image_generation tool",
     "tab_basic": "Basic",
     "tab_advanced": "Advanced",
     "tab_tools": "Built-in tools",
@@ -1263,6 +1378,15 @@
     "output_modalities": "Output modalities",
     "output_modalities_hint": "With IMAGE checked, the OpenRouter path adds modalities=['image','text'] to the request body.",
     "abilities": "Abilities",
+    "context_length": "Context window",
+    "context_length_auto": "Auto",
+    "context_length_custom": "Custom",
+    "context_length_placeholder": "e.g. 512000",
+    "context_length_hint_auto_loading": "Detecting context window for this model…",
+    "context_length_hint_auto_detected": "Auto-detected: {{short}} tokens ({{exact}}). Automatically follows catalog updates.",
+    "context_length_hint_auto_unknown": "Context window not detected automatically. Workspace falls back to 256K; you can set it manually.",
+    "context_length_hint_manual": "Manually set. Overrides auto-detection for chat usage gauge and workspace auto-compaction.",
+    "error_context_length_invalid": "Context window must be a positive integer.",
     "not_chat_image": "Image generation models do not use modality/ability fields.",
     "not_chat_embedding": "Embedding models do not use modality/ability fields.",
     "custom_headers": "Custom headers",
@@ -1287,7 +1411,22 @@
     "json_parse_error": "Not valid JSON; kept as a string. For objects/arrays, check the syntax.",
     "body_key_placeholder": "key (a.b.c nesting supported)",
     "body_value_placeholder": "JSON value, e.g. true, 42, \"hello\", {\"foo\":1}",
-    "tools_chat_only": "Built-in tools only apply to CHAT models."
+    "tools_chat_only": "Built-in tools only apply to CHAT models.",
+    "reasoning_control": "Reasoning control",
+    "reasoning_control_auto": "Auto",
+    "reasoning_control_effort": "Effort levels",
+    "reasoning_control_budget": "Token budget",
+    "reasoning_control_toggle": "Toggle only",
+    "reasoning_control_none": "Omit params",
+    "reasoning_control_hint_loading": "Detecting reasoning protocol and supported levels…",
+    "reasoning_control_hint_fallback": "Auto-detected: adapts reasoning parameters from protocol and model catalog.",
+    "reasoning_control_hint_auto_effort": "Auto-detected: Effort levels ({{levels}}). Follows catalog updates automatically.",
+    "reasoning_control_hint_auto_budget": "Auto-detected: Token budget mode. Follows catalog updates automatically.",
+    "reasoning_control_hint_auto_toggle": "Auto-detected: Toggle only (Auto / Off). Follows catalog updates automatically.",
+    "reasoning_control_hint_auto_none": "Auto-detected: Fixed reasoning or omits reasoning control parameters.",
+    "reasoning_control_hint_manual": "Manually overridden. Takes precedence over auto-detected reasoning levels and parameters.",
+    "reasoning_effort_levels": "Supported effort levels",
+    "reasoning_can_disable": "Allow turning off thinking (show \"Off\" option)"
   },
   "font_picker": {
     "follow_system": "System default",

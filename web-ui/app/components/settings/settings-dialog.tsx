@@ -7,21 +7,25 @@ import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 
 import { settingsPageKey } from "~/components/settings/settings-nav";
-import { SETTINGS_DOCKED_PAGES, SETTINGS_PAGES } from "~/components/settings/settings-registry";
 import {
-  SETTINGS_PAGE_PANEL_ID,
+  prefetchSettingsAsyncData,
+  SETTINGS_DOCKED_PAGES,
+  SETTINGS_PAGES,
+} from "~/components/settings/settings-registry";
+import {
   SettingsPageHeader,
+  SettingsPageViewport,
   useSettingsSnapshot,
 } from "~/components/settings/settings-panel";
 import { SettingsSidebarNav, useSettingsSearchFocus } from "~/components/settings/settings-search";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "~/components/ui/dialog";
 import { Kbd } from "~/components/ui/kbd";
-import { ScrollArea } from "~/components/ui/scroll-area";
 import { windowDragRegionProps } from "~/components/window-controls";
 import { useIsDesktop } from "~/hooks/use-mobile";
 import { areHotkeysPaused } from "~/lib/hotkey-events";
 import { defaultKeybindings, formatToken, normalizeTokens } from "~/lib/hotkeys";
+import { prefersReducedMotion } from "~/lib/motion";
 import { getSystemInfoSnapshot } from "~/lib/system-info";
 import { onStartupPending, onWebAuthRequired } from "~/services/api";
 import { useSettingsStore } from "~/stores/app-store";
@@ -69,8 +73,8 @@ export function SettingsDialog() {
       <DialogContent
         showCloseButton={false}
         overlayClassName="backdrop-blur-sm"
-        // 顶带毛玻璃方案:遮罩改为覆盖整屏,让真实顶带(品牌行 + [-口×])随内容一起
-        // backdrop-blur;清晰可点的顶带由替身层复刻(见 titlebar-overlay.tsx 头注)。
+        // 顶带毛玻璃方案(v6 同款):遮罩覆盖整屏,以 --ds-overlay + backdrop-blur-sm 压暗虚化主界面,
+        // 让真实顶带(品牌行 + [-口×])随内容一起毛玻璃;清晰可点的顶带由 z-[90] 替身层复刻(见 titlebar-overlay.tsx 头注)。
         // 替身与真实顶带逐字同源(共享 SidebarBrandRow / WindowControlsBar),模态开合
         // 无缝衔接——打开时顶带不变色、不位移,只是从「原生 chrome」换成「替身」。
         overlayProps={{
@@ -79,6 +83,11 @@ export function SettingsDialog() {
         // 快捷键录制中 Esc 是"取消录制",由录制按钮自己消费;此时不能顺带关掉整个设置。
         // 侧栏搜索有输入时 Esc 先清空搜索,再按一次才关闭。
         onEscapeKeyDown={(event) => {
+          // 行内编辑(记忆编辑框等)自己处理 Esc = 取消编辑;Radix 在捕获阶段先拿到 Esc,这里放行给它。
+          if (event.target instanceof Element && event.target.closest("[data-local-escape]")) {
+            event.preventDefault();
+            return;
+          }
           if (areHotkeysPaused()) {
             event.preventDefault();
             return;
@@ -98,13 +107,13 @@ export function SettingsDialog() {
           event.preventDefault();
           active.focus({ preventScroll: true });
         }}
-        className="flex h-[min(720px,calc(100svh-48px))] w-[min(1060px,calc(100vw-32px))] max-w-none gap-0 overflow-hidden bg-[var(--ds-surface-200)] p-0 duration-(--ds-duration-fast) ease-(--ds-ease-swift) data-[state=closed]:zoom-out-[0.985] data-[state=open]:zoom-in-[0.985] sm:max-w-none motion-reduce:animate-none"
-        style={{
-          // 居中基准 = 整视口(遮罩全屏覆盖后,面板不再从顶带下缘起算,回到标准视口居中)。
-          // 居中偏移交给基础类的 translate-x/y-[-50%](tailwind v4 是独立 translate 属性,
-          // 这里若再写 transform 会与之叠加成双重 -50%)。
-          top: "50%",
-        }}
+        // 与主窗口同向等比缩放(约 3:2 黄金比例)，不提供手动拖拽手柄：
+        // - 默认窗口(1280×840)下约 1056×714，与原 1060×720 基准观感对齐；
+        // - 窗口缩小时平滑同向收束并留足双侧毛玻璃呼吸边，且外层 5.5rem(= 2*--app-band-h + 1.5rem)
+        //   垂直净空确保弹窗上沿在任何字号缩放比例下均与 z-[90] 顶带 Logo / [-口×] 保持安全间距；
+        // - 大屏最大化时平滑生长至 78rem×52rem(1248×832)封顶，兼顾双栏信息密度与单列阅读舒适度，不撑满全屏；
+        // - 居中由 DialogContent 基础类的 fixed inset-0 m-auto 布局级像素对齐承接，零 translate 亚像素偏移。
+        className="flex h-[min(clamp(30rem,10rem+66svh,52rem),calc(100svh-5.5rem))] w-[min(clamp(46rem,18rem+60vw,78rem),calc(100vw-4rem))] max-w-none gap-0 overflow-hidden bg-[var(--ds-surface-200)] p-0 sm:max-w-none"
       >
         <SettingsDialogBody />
       </DialogContent>
@@ -117,14 +126,42 @@ function SettingsDialogBody() {
   const section = useSettingsDialogStore((state) => state.section);
   const sub = useSettingsDialogStore(currentSettingsSub);
   const { settings, setSettings } = useSettingsSnapshot();
+  // 各重型子页(场景模型、供应商列表)首屏挂载均已压至 <5ms:不再走 useDeferredValue 拆成两帧提交,
+  // 从而保证左栏高亮、页头高度/分段滑块与新页面内容在同一帧原子切换——零新旧错位、零二次降透明度闪动。
   const pageKey = settingsPageKey(section, sub);
-  const Page = SETTINGS_PAGES[pageKey];
   const docked = SETTINGS_DOCKED_PAGES.has(pageKey);
+  const renderedHasSub = pageKey.includes("/");
+  const Page = SETTINGS_PAGES[pageKey];
   useSettingsSearchFocus(pageKey);
+
+  // 首开帧把模态壳体(毛玻璃遮罩 + 左栏 + 页头)优先交由 GPU 合成线程启动进场动画,
+  // 下一帧再并发挂载右侧设置分页,避免首帧同步挂载吃掉 ease-out 前半程;
+  // 同时首开帧不叠内层 .rk-content-enter,消除外层模态与内层内容的双重淡入割裂感。
+  const [pageMounted, setPageMounted] = React.useState(() => prefersReducedMotion());
+  React.useEffect(() => {
+    if (pageMounted) {
+      prefetchSettingsAsyncData();
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      React.startTransition(() => setPageMounted(true));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [pageMounted]);
+
+  const initialPageKeyRef = React.useRef(pageKey);
+  const hasSwitchedPageRef = React.useRef(false);
+  if (initialPageKeyRef.current !== pageKey) {
+    hasSwitchedPageRef.current = true;
+  }
+  const animatePageSwitch = hasSwitchedPageRef.current;
 
   return (
     <>
-      <aside className="flex w-56 shrink-0 flex-col bg-[var(--ds-surface-300)]">
+      <aside
+        data-sidebar-surface=""
+        className="flex w-56 shrink-0 flex-col border-r border-[var(--ds-divider)] bg-[var(--ds-surface-300)]"
+      >
         <div
           className="flex shrink-0 select-none items-center gap-1.5 px-4 pt-4 pb-2"
           {...windowDragRegionProps()}
@@ -155,7 +192,7 @@ function SettingsDialogBody() {
             <Button
               variant="ghost"
               size="icon-sm"
-              className="-mr-2 text-muted-foreground hover:text-foreground"
+              className="-mr-2 rounded-full text-[var(--ds-icon)] hover:text-[var(--ds-text-primary)]"
               aria-label={t("settings:nav.close")}
               title={t("settings:nav.close")}
               onClick={closeSettingsDialog}
@@ -164,33 +201,17 @@ function SettingsDialogBody() {
             </Button>
           }
         />
-        {settings ? (
-          // key=页键:切一级或二级时滚动位置归零并重放淡入,"新页从顶部开始"。
-          // 停靠页(SETTINGS_DOCKED_PAGES,双栏各自内滚)不走 Radix ScrollArea:其内容
-          // 包裹层是 display:table(table 的子元素拿不到受约束高度,栏内滚动链必断),
-          // 改用普通定高容器,栏内滚动自己管;普通页维持 Radix 整页滚动。overflow-y-auto
-          // 双栏形态下无溢出(栏内精确占满),仅堆叠形态(面板主区 <42rem,Split 退单栏时)
-          // 接管滚动——与窄屏整页外壳的停靠分支同款,否则堆叠内容会被 hidden 裁死滚不动。
-          docked ? (
-            <div
-              key={pageKey}
-              id={SETTINGS_PAGE_PANEL_ID}
-              role={sub ? "tabpanel" : undefined}
-              className="flex min-h-0 flex-1 animate-in fade-in-0 flex-col overflow-x-hidden overflow-y-auto px-6 pt-1 pb-8 duration-(--ds-duration-fast) ease-(--ds-ease-swift) motion-reduce:animate-none"
-            >
-              <Page settings={settings} onSettings={setSettings} />
-            </div>
-          ) : (
-            <ScrollArea key={pageKey} className="min-h-0 flex-1">
-              <div
-                id={SETTINGS_PAGE_PANEL_ID}
-                role={sub ? "tabpanel" : undefined}
-                className="min-h-full px-6 pt-1 pb-8 animate-in fade-in-0 duration-(--ds-duration-fast) ease-(--ds-ease-swift) motion-reduce:animate-none"
-              >
-                <Page settings={settings} onSettings={setSettings} />
-              </div>
-            </ScrollArea>
-          )
+        {!pageMounted ? (
+          <div className="min-h-0 flex-1" />
+        ) : settings ? (
+          <SettingsPageViewport
+            key={pageKey}
+            docked={docked}
+            animate={animatePageSwitch}
+            hasSub={renderedHasSub}
+          >
+            <Page settings={settings} onSettings={setSettings} />
+          </SettingsPageViewport>
         ) : (
           <div className="flex min-h-0 flex-1 items-center justify-center text-sm text-muted-foreground">
             <Loader2 className="mr-2 size-4 animate-spin" />

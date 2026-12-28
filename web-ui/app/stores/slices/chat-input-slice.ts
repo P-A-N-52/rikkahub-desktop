@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand";
 
-import type { AppStoreState, ChatInputSlice, Draft } from "~/stores/slices/types";
+import type { ChatInputSlice, Draft } from "~/stores/slices/types";
 import type { UIMessagePart } from "~/types";
 
 const EMPTY_DRAFT: Draft = {
@@ -12,7 +12,7 @@ function getDraft(drafts: Record<string, Draft>, conversationId: string): Draft 
   return drafts[conversationId] ?? EMPTY_DRAFT;
 }
 
-export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInputSlice> = (
+export const createChatInputSlice: StateCreator<ChatInputSlice, [], [], ChatInputSlice> = (
   set,
   get,
 ) => ({
@@ -69,6 +69,23 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
           [conversationId]: {
             ...draft,
             parts: [...draft.parts, ...parts],
+          },
+        },
+      };
+    });
+  },
+  replacePartAt: (conversationId, index, part) => {
+    set((state) => {
+      const draft = state.drafts[conversationId];
+      if (!draft || index < 0 || index >= draft.parts.length) return state;
+      const nextParts = draft.parts.slice();
+      nextParts[index] = part;
+      return {
+        drafts: {
+          ...state.drafts,
+          [conversationId]: {
+            ...draft,
+            parts: nextParts,
           },
         },
       };

@@ -8,6 +8,7 @@ import { useAutosaveDraft } from "~/hooks/use-autosave-draft";
 import { AutosaveStatusRow } from "~/components/settings/autosave-status";
 import { copyItemName } from "~/lib/copy-name";
 import { createId } from "~/lib/id";
+import { patchSettingsLocal } from "~/lib/settings-patch";
 import api from "~/services/api";
 import { confirmDialog } from "~/stores/confirm-store";
 import type { Settings } from "~/types";
@@ -22,22 +23,27 @@ import {
   SettingsGroup,
   SettingsStack,
   textValue,
+  useListReveal,
 } from "~/components/settings/shared";
-import { EditorShell, pullSettings, type SectionProps } from "~/components/settings/extensions/common";
+import { EditorShell, type SectionProps } from "~/components/settings/extensions/common";
 
 /** 拓展 › 快捷消息模板。 */
 export function QuickMessagesSection({ settings, onSettings }: SectionProps) {
   const { t } = useTranslation();
   const items = (settings.quickMessages ?? []) as unknown as Array<Record<string, unknown>>;
   const [selectedId, setSelectedId] = React.useState(textValue(items[0]?.id));
+  const { flashId, reveal, clearFlash } = useListReveal();
   const selected = items.find((item) => String(item.id) === selectedId) ??
     items[0] ?? { id: createId(), title: "", content: "" };
-  const [draft, setDraft] = React.useState<Record<string, unknown>>(clone(selected));
+  const [draft, setDraft] = React.useState<Record<string, unknown>>(() => clone(selected));
   // R8-2:防抖自动保存统一走共享三件套 hook(保存窗口内键击不丢,语义见 hook 文件头)。
   const autosave = useAutosaveDraft(
     async () => {
-      await api.post("settings/quick-message/detail", draft);
-      await pullSettings(onSettings);
+      const result = await api.post<{ quickMessages?: Settings["quickMessages"] }>(
+        "settings/quick-message/detail",
+        draft,
+      );
+      if (result.quickMessages) patchSettingsLocal({ quickMessages: result.quickMessages });
     },
     { errorLabel: t("settings:mcp.tab.quick") },
   );
@@ -45,7 +51,10 @@ export function QuickMessagesSection({ settings, onSettings }: SectionProps) {
   // (would overwrite mid-flight keystrokes). See McpServerEditor for rationale.
   const itemsRef = React.useRef(items);
   itemsRef.current = items;
+  const lastSelectedRef = React.useRef(selectedId);
   React.useEffect(() => {
+    if (lastSelectedRef.current === selectedId) return;
+    lastSelectedRef.current = selectedId;
     const next = itemsRef.current.find((item) => String(item.id) === selectedId) ?? itemsRef.current[0];
     if (next) {
       setSelectedId(String(next.id));
@@ -57,7 +66,7 @@ export function QuickMessagesSection({ settings, onSettings }: SectionProps) {
     autosave.markDirty();
     setDraft({ ...draft, ...patch });
   };
-  // 复制快捷消息:克隆配置(新 id、「原名 (N)」),落盘后选中新副本。
+  // 复制快捷消息:克隆配置(新 id、「原名-N」),落盘后选中新副本。
   const copyById = async (targetId: string) => {
     const target = items.find((item) => String(item.id) === targetId);
     if (!target) return;
@@ -67,11 +76,15 @@ export function QuickMessagesSection({ settings, onSettings }: SectionProps) {
       title: copyItemName(textValue(target.title) || t("settings:mcp.tab.quick"), new Set(items.map((item) => textValue(item.title)))),
     } as Record<string, unknown>;
     try {
-      await api.post("settings/quick-message/detail", next);
-      await pullSettings(onSettings);
+      const result = await api.post<{ quickMessages?: Settings["quickMessages"] }>(
+        "settings/quick-message/detail",
+        { ...next, insertAfterId: targetId },
+      );
+      if (result.quickMessages) patchSettingsLocal({ quickMessages: result.quickMessages });
       setSelectedId(String(next.id));
       setDraft(clone(next));
       autosave.reset();
+      reveal(String(next.id));
       toast.success(t("settings:mcp.copied", { name: textValue(next.title) || t("settings:mcp.tab.quick") }));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("settings:mcp.copy_failed"));
@@ -81,13 +94,15 @@ export function QuickMessagesSection({ settings, onSettings }: SectionProps) {
   const removeById = async (targetId: string) => {
     const target = items.find((item) => String(item.id) === targetId);
     if (!target) return;
-    if (!(await confirmDialog({ title: t("settings:mcp.quick.delete_confirm", { name: textValue(target.title) }), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:mcp.quick.delete_confirm", { name: textValue(target.title) }), danger: true, action: "delete" }))) return;
     // 防复活:仅当删的是正在编辑的那条才 discard;删除后显式选中下一条(复审 F1/F2)
     const removingActive = String(draft.id) === targetId;
     if (removingActive) await autosave.discard();
     const remaining = items.filter((item) => String(item.id) !== targetId);
     await api.delete(`settings/quick-message/${targetId}`);
-    await pullSettings(onSettings);
+    patchSettingsLocal((current) => ({
+      quickMessages: current.quickMessages.filter((item) => String(item.id) !== targetId),
+    }));
     if (removingActive) {
       if (remaining.length) setSelectedId(String(remaining[0].id));
       else setDraft({ id: createId(), title: "", content: "" });
@@ -97,6 +112,8 @@ export function QuickMessagesSection({ settings, onSettings }: SectionProps) {
     <EditorShell
       items={items}
       selectedId={selectedId}
+      flashId={flashId}
+      onFlashEnd={() => clearFlash()}
       emptyLabel={t("settings:mcp.quick.empty")}
       onSelect={setSelectedId}
       titleOf={(item) => textValue(item.title) || t("settings:mcp.tab.quick")}
@@ -120,11 +137,15 @@ export function QuickMessagesSection({ settings, onSettings }: SectionProps) {
         // 里找不到新 id,会把选中跳回第一条,新建的模板随之丢失。
         const next = { id: createId(), title: t("settings:mcp.tab.quick"), content: "" };
         try {
-          await api.post("settings/quick-message/detail", next);
-          await pullSettings(onSettings);
+          const result = await api.post<{ quickMessages?: Settings["quickMessages"] }>(
+            "settings/quick-message/detail",
+            next,
+          );
+          if (result.quickMessages) patchSettingsLocal({ quickMessages: result.quickMessages });
           setSelectedId(String(next.id));
           setDraft(next);
           autosave.reset();
+          reveal(String(next.id));
         } catch (error) {
           toast.error(
             error instanceof Error

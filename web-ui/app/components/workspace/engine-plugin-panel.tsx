@@ -16,7 +16,7 @@ import type { EngineUiResponseDto, EngineUiStateEventDto } from "~/types";
 type DialogItem = EngineUiStateEventDto["dialogs"][number];
 type Answer = { cancelled: true } | { value: string | boolean };
 
-const ENTER_IN = "animate-in fade-in-0 slide-in-from-bottom-1 duration-200 motion-reduce:animate-none";
+const ENTER_IN = "animate-in fade-in-0 slide-in-from-bottom-1 duration-(--ds-duration-fast) ease-(--ds-ease-soft) motion-reduce:animate-none";
 const SAVE_SHORTCUT = formatBinding([IS_MAC_PLATFORM ? "Meta" : "Ctrl", "Enter"]);
 
 // 插件界面(P5.5 起,P6.3 完整呈现):输入框上方的对话框卡、挂件、状态条目与进行中提示。
@@ -27,7 +27,7 @@ export function EnginePluginPanel({ conversationId }: { conversationId: string |
   const [dialog, ...queued] = ui.dialogs;
   const hasInfo = ui.statuses.length > 0 || ui.widgets.length > 0 || ui.working !== null;
   return (
-    <div className="mx-auto mb-2 flex w-full max-w-3xl flex-col gap-2 px-4">
+    <div className="rk-chat-column mb-2 flex flex-col gap-2 px-4">
       {hasInfo ? <PluginInfo ui={ui} /> : null}
       {dialog ? (
         <PluginDialogCard key={dialog.requestId} conversationId={conversationId} dialog={dialog} queued={queued.length} />
@@ -136,7 +136,7 @@ function PluginDialogCard({ conversationId, dialog, queued }: { conversationId: 
         </div>
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex items-start gap-2">
-            <span className="min-w-0 whitespace-pre-wrap break-words text-sm font-semibold text-foreground">{request.title}</span>
+            <span className="min-w-0 whitespace-pre-wrap break-words text-sm font-medium text-foreground">{request.title}</span>
             <span className="mt-2 size-1.5 shrink-0 animate-pulse rounded-full bg-primary" aria-hidden />
             {queued > 0 ? (
               <span className="mt-0.5 ml-auto shrink-0 rounded-full bg-primary/10 px-1.5 py-0.5 text-mini tabular-nums text-primary">
@@ -196,6 +196,7 @@ function PluginDialogCard({ conversationId, dialog, queued }: { conversationId: 
         ) : null}
         {request.kind === "editor" ? (
           <Textarea
+            autoSize
             value={text}
             autoFocus
             disabled={busy}

@@ -1,9 +1,11 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { Check, ChevronDown, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
 import { toast } from "sonner";
 
+import { PermissionShieldIcon } from "~/components/ui/app-icons";
 import { Button } from "~/components/ui/button";
+import { IconSwap } from "~/components/ui/motion";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -14,6 +16,7 @@ import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import api from "~/services/api";
 import { usePaneContainer } from "~/components/workspace/pane-container-context";
+import { confirmDialog } from "~/stores/confirm-store";
 import { CHAT_CONTAINER } from "~/stores/container-tabs-store";
 import { useWorkspaceStore } from "~/stores/workspace-store";
 import type { WorkspaceDto } from "~/types";
@@ -28,13 +31,13 @@ import type { WorkspaceDto } from "~/types";
 
 type Preset = WorkspaceDto["permissionPreset"];
 
-const PRESETS: Array<{ value: Preset; icon: typeof Shield }> = [
-  { value: "confirm_each", icon: ShieldAlert },
-  { value: "balanced", icon: Shield },
-  { value: "full_access", icon: ShieldCheck },
-];
+const PRESETS: Preset[] = ["confirm_each", "balanced", "full_access"];
 
-export function WorkspacePermissionPicker({ className }: { className?: string }) {
+export const WorkspacePermissionPicker = React.memo(function WorkspacePermissionPicker({
+  className,
+}: {
+  className?: string;
+}) {
   const { t } = useTranslation("input");
   const container = usePaneContainer();
   const workspace = useWorkspaceStore((state) =>
@@ -47,11 +50,25 @@ export function WorkspacePermissionPicker({ className }: { className?: string })
 
   if (!workspace) return null;
 
-  const current = PRESETS.find((preset) => preset.value === workspace.permissionPreset) ?? PRESETS[1]!;
-  const CurrentIcon = current.icon;
+  const currentValue: Preset = PRESETS.includes(workspace.permissionPreset)
+    ? workspace.permissionPreset
+    : "balanced";
+  const isFullAccess = currentValue === "full_access";
 
   const applyPreset = async (preset: Preset) => {
     if (preset === workspace.permissionPreset || saving) return;
+    // 升到完全访问是唯一需要拦一下的方向(下拉里一次误点,AI 就能动整台电脑);降级不问。
+    if (
+      preset === "full_access" &&
+      !(await confirmDialog({
+        title: t("workspace_permission.full_access_confirm_title"),
+        description: t("workspace_permission.full_access_confirm_desc"),
+        confirmLabel: t("workspace_permission.full_access_confirm"),
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     setSaving(true);
     try {
       await api.patch<{ workspace: WorkspaceDto }>(`workspaces/${workspace.id}`, { permissionPreset: preset });
@@ -70,34 +87,60 @@ export function WorkspacePermissionPicker({ className }: { className?: string })
           type="button"
           variant="ghost"
           size="sm"
-          // 权限模式胶囊:pill-bg 底 + 品牌色文字(skill-pill 类提供 hover 加深)。
-          // 窄容器(分栏)下收起文字与箭头,只留盾牌图标——档位靠图形区分(ShieldAlert/
-          // Shield/ShieldCheck),信息不丢;文字标签在窄栏里会把工具条挤到元素重叠。
+          // 权限模式胶囊:常规态静息透明无底色(与右侧模型胶囊及左侧工具钮一致,仅悬停显柔和洗层);
+          // 唯独完全访问(全机免审)采用危险语义色,一眼可辨防误放行。
           className={cn(
-            "skill-pill h-8 shrink gap-1.5 whitespace-nowrap rounded-full bg-[var(--ds-pill-bg)] px-2.5 !text-[var(--ds-brand-primary)] @max-2xl/composer:size-8 @max-2xl/composer:gap-0 @max-2xl/composer:px-0",
+            "group/perm h-8 shrink gap-1.5 whitespace-nowrap rounded-full px-2 @max-2xl/composer:size-8 @max-2xl/composer:gap-0 @max-2xl/composer:px-0",
+            isFullAccess
+              ? "bg-[var(--ds-danger-bg)] !text-[var(--ds-danger)] hover:bg-[color-mix(in_srgb,var(--ds-danger)_14%,transparent)]"
+              : "toolbar-btn !text-[var(--ds-text-secondary)] hover:bg-[var(--ds-on-surface)] hover:!text-[var(--ds-text-primary)]",
             className,
           )}
-          title={t(`workspace_permission.${current.value}`)}
+          aria-label={t(`workspace_permission.${currentValue}`)}
         >
-          <CurrentIcon className="size-4" strokeWidth={1.75} />
+          <IconSwap activeKey={currentValue}>
+            <PermissionShieldIcon preset={currentValue} className="size-4" />
+          </IconSwap>
           <span className="min-w-0 truncate text-xs font-medium @max-2xl/composer:hidden">
-            {t(`workspace_permission.${current.value}`)}
+            {t(`workspace_permission.${currentValue}`)}
           </span>
-          <ChevronDown className="size-3 opacity-60 @max-2xl/composer:hidden" />
+          <span className="inline-flex shrink-0 items-center @max-2xl/composer:hidden">
+            <ChevronDown className="size-3 opacity-60 transition-transform duration-(--ds-duration-fast) ease-(--ds-ease-soft) group-data-[state=open]/perm:rotate-180 group-data-[state=open]/perm:duration-(--ds-duration-base)" />
+          </span>
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-72">
-        {PRESETS.map(({ value, icon: Icon }) => (
-          <DropdownMenuItem key={value} onSelect={() => void applyPreset(value)}>
-            <Icon className="size-4" strokeWidth={1.75} />
-            <div className="min-w-0 flex-1">
-              <div className="text-sm">{t(`workspace_permission.${value}`)}</div>
-              <div className="text-xs text-muted-foreground">{t(`workspace_permission.${value}_hint`)}</div>
-            </div>
-            {value === workspace.permissionPreset ? <Check className="size-4 text-primary" /> : null}
-          </DropdownMenuItem>
-        ))}
+      <DropdownMenuContent side="top" align="start" sideOffset={8} className="w-72">
+        {PRESETS.map((value) => {
+          const selected = value === workspace.permissionPreset;
+          return (
+            <DropdownMenuItem
+              key={value}
+              data-active={(selected && value !== "full_access") || undefined}
+              variant={value === "full_access" ? "destructive" : "default"}
+              className="items-start py-2 whitespace-normal"
+              onSelect={() => void applyPreset(value)}
+            >
+              <PermissionShieldIcon preset={value} className="mt-0.5 size-4" />
+              <div className="min-w-0 flex-1">
+                <div className="text-[0.8125rem] font-medium leading-tight">{t(`workspace_permission.${value}`)}</div>
+                <div className="mt-0.5 text-xs leading-snug text-[var(--ds-text-secondary)]">
+                  {t(`workspace_permission.${value}_hint`)}
+                </div>
+              </div>
+              <Check
+                className={cn(
+                  "mt-0.5 size-4 shrink-0",
+                  selected
+                    ? value === "full_access"
+                      ? "text-[var(--ds-danger)]"
+                      : "!text-current"
+                    : "opacity-0",
+                )}
+              />
+            </DropdownMenuItem>
+          );
+        })}
       </DropdownMenuContent>
     </DropdownMenu>
   );
-}
+});

@@ -1,11 +1,12 @@
 // 插件页各视图共用的小部件(方案 P6.2 的「通用规则」):图标块、返回、工具栏的图标按钮与原地展开的搜索、
 // 状态徽标、时间、说明块与信息卡的行。只用现有组件与刻度。
 import * as React from "react";
-import { ArrowLeft, Puzzle, Search } from "lucide-react";
+import { Puzzle, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import Markdown from "~/components/markdown/markdown";
+import { SettingsSubViewBackButton } from "~/components/settings/shared";
 import { Button } from "~/components/ui/button";
 import { SearchInput } from "~/components/ui/search-input";
 import { Skeleton } from "~/components/ui/skeleton";
@@ -40,21 +41,8 @@ export function PluginIconTile({ size = "row" }: { size?: keyof typeof TILE_SIZE
   );
 }
 
-/** 左上的「← 上一视图的标题」,图标与内容左缘对齐。 */
-export function BackLink({ label, onClick }: { label: string; onClick: () => void }) {
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="sm"
-      className="-ml-2.5 text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"
-      onClick={onClick}
-    >
-      <ArrowLeft className="size-4" />
-      {label}
-    </Button>
-  );
-}
+/** 左上的「← 上一视图的标题」,复用到通用 SettingsSubViewBackButton。 */
+export { SettingsSubViewBackButton as BackLink };
 
 /** 工具栏的图标按钮:带提示;active = 设了非默认值(底色 + 右上小圆点)。 */
 export function ToolbarIconButton({
@@ -248,7 +236,7 @@ export function ReadmeWithInfo({ info, children }: { info: React.ReactNode; chil
   const { t } = useTranslation();
   return (
     <div className="space-y-2">
-      <h3 className="text-xs font-semibold text-[var(--ds-text-secondary)]">{t("settings:plugins.readme_title")}</h3>
+      <h3 className="text-xs font-medium text-[var(--ds-text-secondary)]">{t("settings:plugins.readme_title")}</h3>
       <div className="flow-root">
         {/* relative z-[1]:README 收起时的渐隐遮罩自成层叠上下文,它的盒子伸到卡片底下;卡片得压在上面,链接才点得到。 */}
         <div className="relative z-[1] mb-6 @min-[40rem]:float-right @min-[40rem]:mb-4 @min-[40rem]:ml-6 @min-[40rem]:w-64">{info}</div>
@@ -263,7 +251,7 @@ export function InfoCard({ children }: { children: React.ReactNode }) {
   const { t } = useTranslation();
   return (
     <aside className="rounded-[var(--ds-radius-md)] border border-[var(--ds-divider)] bg-[var(--ds-surface-100)] px-4 py-3">
-      <h3 className="pb-1 text-xs font-semibold text-[var(--ds-text-secondary)]">{t("settings:plugins.info_title")}</h3>
+      <h3 className="pb-1 text-xs font-medium text-[var(--ds-text-secondary)]">{t("settings:plugins.info_title")}</h3>
       <dl className="divide-y divide-[var(--ds-divider)]">{children}</dl>
     </aside>
   );

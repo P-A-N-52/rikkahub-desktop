@@ -7,6 +7,10 @@
 import type {
   AsrProvider,
   Model as ServerModel,
+  ModelReasoningControlMode,
+  ModelReasoningOverride,
+  ReasoningEffortLevel,
+  ReasoningSelectionLevel,
   TtsProvider,
 } from "@server/foundation/types";
 import type { Settings as ServerSettings } from "@server/foundation/types/settings";
@@ -19,9 +23,13 @@ export type {
   MemoryEntry,
   MemorySettings,
   MemorySnapshot,
+  ModelReasoningControlMode,
+  ModelReasoningOverride,
   PendingEntry,
   ProxyConfig,
   ProxyMode,
+  ReasoningEffortLevel,
+  ReasoningSelectionLevel,
   S3Config,
   WebDavConfig,
   WriteStrategy,
@@ -35,18 +43,28 @@ export type {
 export interface DisplaySetting {
   userNickname: string;
   userAvatar?: AssistantAvatar;
+  /** PC-only:对话界面宽布局模式开关(默认 false=48rem 舒适阅读宽度)。已在 pcOnlyDisplayFields 清单剥离。 */
+  wideLayout?: boolean;
+  /** PC-only:宽布局模式单侧左右边距(如 "8%" 或 "96px",供后端开发接口调参)。已在 pcOnlyDisplayFields 清单剥离。 */
+  wideLayoutMargin?: string;
   showUserAvatar: boolean;
   showAssistantBubble?: boolean;
   showModelIcon?: boolean;
   showModelName: boolean;
   showTokenUsage: boolean;
+  /** PC-only:在消息链接中显示站点/品牌图标（默认开启）。已在 pcOnlyDisplayFields 清单剥离。 */
+  showMessageLinkIcons?: boolean;
   showThinkingContent: boolean;
   autoCloseThinking: boolean;
   codeBlockAutoWrap: boolean;
   codeBlockAutoCollapse: boolean;
   showLineNumbers: boolean;
   sendOnEnter: boolean;
+  /** PC-only:仅按修饰键(Ctrl+Enter / ⌘+Enter)发送，Enter 与 Shift+Enter 均换行。已在 pcOnlyDisplayFields 清单剥离。 */
+  modifierOnlySend?: boolean;
   enableAutoScroll: boolean;
+  /** PC-only:对话或工作区任务完成后桌面自定义提醒弹窗开关(默认 true)。已在 pcOnlyDisplayFields 清单剥离。 */
+  notifyOnTaskComplete?: boolean;
   fontSizeRatio: number;
   /**
    * 界面字号缩放比例(作用于 <html> 根字号,所有 rem 等比变化)。PC-only。
@@ -78,7 +96,45 @@ export interface DisplaySetting {
   colorTheme?: string;
   userThemes?: { id: string; name: string; css: { light: string; dark: string } }[];
   language?: string;
+  /** PC-only:离线预烘焙背景壁纸配置(仅存轻量文件名与 OKLCH 色彩基因,位图存 files/wallpapers/)。 */
+  wallpaper?: WallpaperSetting | null;
+  /** PC-only:GitHub Star 邀请 Toast 的永久已处理标记(关闭/已点亮/预检已 Star 均写 true),
+   *  已在 pcOnlyDisplayFields 剥离清单,导出安卓不可见。 */
+  githubStarPromptDismissed?: boolean;
   [key: string]: unknown;
+}
+
+export type WallpaperMode = "glass" | "pane";
+
+export interface WallpaperPalette {
+  avgRgb: [number, number, number];
+  hue: number;
+  chroma: number;
+  accentHue: number;
+  accentChroma: number;
+  globalLuminance: number;
+  centerLuminance: number;
+  centerStd: number;
+  /** 中央标题区亮度 P90-P10 极差(识别黑白高频动漫线稿/强反差照片,自动启用标题光晕与文件夹微晶衬底)。 */
+  centerSpread?: number;
+  /** 顶栏左上品牌区与右上窗控区独立亮度采样(解决斜向阴阳分割壁纸顶栏左右明暗悬殊导致单侧隐形)。 */
+  topLeftLuminance?: number;
+  topRightLuminance?: number;
+}
+
+export interface WallpaperSetting {
+  /** 配置契约版本(v3 起默认启用智能同调 + 48% 高透空间光学 + 纯环境底色去粉染修复)。 */
+  schemaVersion?: number;
+  id: string;
+  name: string;
+  enabled: boolean;
+  mode: WallpaperMode;
+  sharpFile: string;
+  blurFile: string;
+  tintStrength: number;
+  cardOpacity: number;
+  autoThemeSync: boolean;
+  palette: WallpaperPalette;
 }
 
 export interface AssistantTag {
@@ -245,7 +301,43 @@ export interface ProviderModel {
    * Existing/back-compat models (no flag) are treated as fetched → locked.
    */
   manuallyAdded?: boolean;
+  /**
+   * User-configured context window (tokens). `undefined` = auto-detect from catalog/bundled defaults;
+   * positive integer = explicit override (takes precedence in both chat gauge and workspace compaction).
+   * Matches Android `Model.contextLength`.
+   */
+  contextLength?: number;
+  /** PC-only: 用户手动覆盖的思考控制方式与合法挡位子集(undefined = 自动识别)。 */
+  reasoningOverride?: ModelReasoningOverride;
+  /** PC-only: 用户显式手动关闭的能力集合(如 ["REASONING"])。 */
+  disabledAbilities?: ModelAbility[];
   [key: string]: unknown;
+}
+
+export interface ModelReasoningSpecInfo {
+  supported: boolean;
+  dialect: string;
+  selectableLevels: ReasoningSelectionLevel[];
+  effortLevels: ReasoningEffortLevel[];
+  canDisable: boolean;
+  isBudgetStyle: boolean;
+  source: string;
+  host?: string;
+  autoMode: ModelReasoningControlMode;
+  autoEffortLevels: ReasoningEffortLevel[];
+  autoCanDisable: boolean;
+  autoSelectableLevels: ReasoningSelectionLevel[];
+  autoSource: string;
+}
+
+export interface ModelSpecResponse {
+  contextLimit: number | null;
+  source: string;
+  autoContextLimit: number | null;
+  autoSource: string;
+  inferredAbilities?: ModelAbility[];
+  inferredInputModalities?: ModelModality[];
+  reasoning: ModelReasoningSpecInfo;
 }
 
 export interface ProviderProfile {
@@ -269,6 +361,26 @@ export interface ProviderProfile {
   customHeaders?: CustomHeader[];
   /** 订阅制登录:缺省 "apiKey";"oauth" 时凭证在服务端,前端只见 oauthStatus 安全视图。 */
   authMode?: "apiKey" | "oauth";
+  /** 余额查询专用密钥(可选,PC-only):供应商的余额接口要求与聊天不同的凭据时填
+   *  (如 OpenRouter 的 Management Key)。空 = 用主 API Key。仅余额线路生效。 */
+  balanceApiKey?: string;
+  /** 套餐额度查询(窗口轴,PC-only):订阅/编程套餐的百分比多窗口读数,后端探针体系
+   *  自动探测;enabled:false 关闭,adapter 手动指定探针,credentials 存探针附加凭据
+   *  (如智谱团队版组织/项目、火山 AK/SK)。与余额(金额)两轴独立。 */
+  usageOption?: {
+    /** "auto"（缺省）= 全自动识别；"custom" = 用户自定义路径与 JSON 表达式；"off" = 关闭该供应商一切查账。 */
+    mode?: "auto" | "custom" | "off";
+    /** 历史字段兼容：旧版 enabled === false 等价于 mode === "off"。 */
+    enabled?: boolean;
+    /** 历史字段兼容：仅向后兼容旧 state 中手选过 zhipu-coding-plan-team 等探针的行。 */
+    adapter?: string;
+    /** 专属可选附加凭据（火山 AK/SK、智谱团队组织/项目 ID、NewAPI 系统访问令牌/User ID）。 */
+    credentials?: Record<string, string>;
+  };
+  /** 所属预置目录项的固定 UUID(多开同族识别与删后原位恢复)。 */
+  presetId?: string;
+  /** 订阅供应商的 OAuth flow 标识(多开订阅未登录阶段识别)。 */
+  oauthFlow?: string;
   /** 订阅登录状态(stripAuthSecrets 剥 credential 后的安全视图,永不含 token)。
    *  未登录的订阅行也带视图(signedIn:false):登录卡要首登前就能挂「仅工作区/合规」提示。 */
   oauthStatus?: {

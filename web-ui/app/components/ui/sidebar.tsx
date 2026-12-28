@@ -2,11 +2,11 @@
 
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
-import { PanelLeftIcon } from "lucide-react"
 import { Slot } from "radix-ui"
 
 import { useIsMobile } from "~/hooks/use-mobile"
 import { cn } from "~/lib/utils"
+import { SidebarToggleIcon } from "~/components/ui/app-icons"
 import { Button } from "~/components/ui/button"
 import { Input } from "~/components/ui/input"
 import { Separator } from "~/components/ui/separator"
@@ -21,7 +21,6 @@ import { Skeleton } from "~/components/ui/skeleton"
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "~/components/ui/tooltip"
 
@@ -128,25 +127,23 @@ function SidebarProvider({
 
   return (
     <SidebarContext.Provider value={contextValue}>
-      <TooltipProvider delayDuration={0}>
-        <div
-          data-slot="sidebar-wrapper"
-          style={
-            {
-              "--sidebar-width": SIDEBAR_WIDTH,
-              "--sidebar-width-icon": SIDEBAR_WIDTH_ICON,
-              ...style,
-            } as React.CSSProperties
-          }
-          className={cn(
-            "group/sidebar-wrapper has-data-[variant=inset]:bg-sidebar flex min-h-svh w-full",
-            className
-          )}
-          {...props}
-        >
-          {children}
-        </div>
-      </TooltipProvider>
+      <div
+        data-slot="sidebar-wrapper"
+        style={
+          {
+            "--sidebar-width": SIDEBAR_WIDTH,
+            "--sidebar-width-icon": SIDEBAR_WIDTH_ICON,
+            ...style,
+          } as React.CSSProperties
+        }
+        className={cn(
+          "group/sidebar-wrapper flex min-h-svh w-full",
+          className
+        )}
+        {...props}
+      >
+        {children}
+      </div>
     </SidebarContext.Provider>
   )
 }
@@ -224,7 +221,8 @@ function Sidebar({
       <div
         data-slot="sidebar-gap"
         className={cn(
-          "relative bg-transparent transition-[width] duration-200 ease-linear",
+          "relative bg-transparent transition-[width] ease-(--ds-ease-soft)",
+          state === "expanded" ? "duration-(--ds-duration-base)" : "duration-(--ds-duration-fast)",
           "group-data-[collapsible=offcanvas]:w-0",
           "group-data-[side=right]:rotate-180",
           variant === "floating" || variant === "inset"
@@ -235,22 +233,23 @@ function Sidebar({
       <div
         data-slot="sidebar-container"
         className={cn(
-          "fixed z-10 hidden w-(--sidebar-width) transition-[left,right,width] duration-200 ease-linear md:flex",
+          "fixed z-10 hidden w-(--sidebar-width) transition-[translate,width] ease-(--ds-ease-soft) md:flex",
+          state === "expanded" ? "duration-(--ds-duration-base)" : "duration-(--ds-duration-fast)",
           // variant=sidebar(默认,首页唯一使用者):卡片态——自顶带下沿起、底留 8px、左留 8px,
-          // 收起时连同 8px 外边距一起滑出(不留缝);floating/inset 保持通顶贴边原样。
+          // 收起时通过 GPU translateX 连同 8px 外边距一起滑出(不触碰 left 布局属性)。
           isPlainSidebar ? "top-[var(--app-band-h)] bottom-2" : "inset-y-0 h-svh",
           side === "left"
             ? cn(
                 isPlainSidebar ? "left-2" : "left-0",
                 isPlainSidebar
-                  ? "group-data-[collapsible=offcanvas]:left-[calc((var(--sidebar-width)+0.5rem)*-1)]"
-                  : "group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-width)*-1)]"
+                  ? "group-data-[collapsible=offcanvas]:-translate-x-[calc(100%+0.5rem)]"
+                  : "group-data-[collapsible=offcanvas]:-translate-x-full"
               )
             : cn(
                 isPlainSidebar ? "right-2" : "right-0",
                 isPlainSidebar
-                  ? "group-data-[collapsible=offcanvas]:right-[calc((var(--sidebar-width)+0.5rem)*-1)]"
-                  : "group-data-[collapsible=offcanvas]:right-[calc(var(--sidebar-width)*-1)]"
+                  ? "group-data-[collapsible=offcanvas]:translate-x-[calc(100%+0.5rem)]"
+                  : "group-data-[collapsible=offcanvas]:translate-x-full"
               ),
           // Adjust the padding for floating and inset variants.
           variant === "floating" || variant === "inset"
@@ -266,8 +265,8 @@ function Sidebar({
           data-slot="sidebar-inner"
           data-sidebar-surface=""
           className={cn(
-            "bg-sidebar flex h-full w-full flex-col",
-            isPlainSidebar && "overflow-hidden rounded-[18px] shadow-[var(--ds-elevation-100)]",
+            "flex h-full w-full flex-col bg-[var(--ds-sidebar-surface)]",
+            isPlainSidebar && "overflow-hidden rounded-[var(--ds-radius-lg)] shadow-[var(--ds-sidebar-shadow)]",
             "group-data-[variant=floating]:border-sidebar-border group-data-[variant=floating]:rounded-lg group-data-[variant=floating]:border group-data-[variant=floating]:shadow-sm"
           )}
         >
@@ -283,7 +282,8 @@ function SidebarTrigger({
   onClick,
   ...props
 }: React.ComponentProps<typeof Button>) {
-  const { toggleSidebar } = useSidebar()
+  const { toggleSidebar, state, isMobile, openMobile } = useSidebar()
+  const collapsed = isMobile ? !openMobile : state === "collapsed"
 
   return (
     <Button
@@ -291,14 +291,14 @@ function SidebarTrigger({
       data-slot="sidebar-trigger"
       variant="ghost"
       size="icon"
-      className={cn("size-7", className)}
+      className={cn("size-7 rounded-[var(--ds-radius-sm)]", className)}
       onClick={(event) => {
         onClick?.(event)
         toggleSidebar()
       }}
       {...props}
     >
-      <PanelLeftIcon />
+      <SidebarToggleIcon collapsed={collapsed} className="size-4" />
       <span className="sr-only">Toggle Sidebar</span>
     </Button>
   )
@@ -316,7 +316,7 @@ function SidebarRail({ className, ...props }: React.ComponentProps<"button">) {
       onClick={toggleSidebar}
       title="Toggle Sidebar"
       className={cn(
-        "hover:after:bg-sidebar-border absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-all ease-linear group-data-[side=left]:-right-4 group-data-[side=right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] sm:flex",
+        "hover:after:bg-sidebar-border absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-colors group-data-[side=left]:-right-4 group-data-[side=right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] sm:flex",
         "in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize",
         "[[data-side=left][data-state=collapsed]_&]:cursor-e-resize [[data-side=right][data-state=collapsed]_&]:cursor-w-resize",
         "hover:group-data-[collapsible=offcanvas]:bg-sidebar group-data-[collapsible=offcanvas]:translate-x-0 group-data-[collapsible=offcanvas]:after:left-full",
@@ -430,7 +430,7 @@ function SidebarGroupLabel({
       data-slot="sidebar-group-label"
       data-sidebar="group-label"
       className={cn(
-        "text-sidebar-foreground/70 ring-sidebar-ring flex h-8 shrink-0 items-center rounded-md px-2 text-xs font-medium outline-hidden transition-[margin,opacity] duration-200 ease-linear focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0",
+        "text-sidebar-foreground/70 ring-sidebar-ring flex h-8 shrink-0 items-center rounded-md px-2 text-xs font-medium outline-hidden transition-[margin,opacity] duration-(--ds-duration-base) ease-(--ds-ease-soft) focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0",
         "group-data-[collapsible=icon]:-mt-8 group-data-[collapsible=icon]:opacity-0",
         className
       )}
@@ -487,20 +487,48 @@ function SidebarMenu({ className, ...props }: React.ComponentProps<"ul">) {
   )
 }
 
-function SidebarMenuItem({ className, ...props }: React.ComponentProps<"li">) {
+function containsSidebarMenuAction(node: React.ReactNode): boolean {
+  let found = false
+  React.Children.forEach(node, (child) => {
+    if (found || !React.isValidElement(child)) return
+    const childProps = child.props as { "data-sidebar"?: string; children?: React.ReactNode }
+    if (
+      child.type === SidebarMenuAction ||
+      childProps["data-sidebar"] === "menu-action"
+    ) {
+      found = true
+      return
+    }
+    if (childProps.children) {
+      found = containsSidebarMenuAction(childProps.children)
+    }
+  })
+  return found
+}
+
+function SidebarMenuItem({
+  className,
+  hasAction,
+  children,
+  ...props
+}: React.ComponentProps<"li"> & { hasAction?: boolean }) {
+  const resolvedHasAction = hasAction ?? containsSidebarMenuAction(children)
   return (
     <li
       data-slot="sidebar-menu-item"
       data-sidebar="menu-item"
+      data-has-action={resolvedHasAction ? "true" : undefined}
       className={cn("group/menu-item relative", className)}
       {...props}
-    />
+    >
+      {children}
+    </li>
   )
 }
 
 const sidebarMenuButtonVariants = cva(
-  // 侧栏导航项:hover 走 on-surface,激活态=白卡(surface-200)+elevation-100,无左指示条
-  "peer/menu-button relative flex w-full items-center gap-2 overflow-hidden rounded-[10px] p-2 text-left text-sm outline-hidden ring-sidebar-ring transition-all duration-200 hover:bg-[var(--ds-on-surface)] focus-visible:ring-2 active:bg-[var(--ds-on-surface-active)] disabled:pointer-events-none disabled:opacity-50 group-has-data-[sidebar=menu-action]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-[var(--ds-surface-200)] data-[active=true]:font-medium data-[active=true]:shadow-[var(--ds-elevation-100)] data-[state=open]:hover:bg-[var(--ds-on-surface)] group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:p-2! [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
+  // 侧栏导航项:hover 走 on-surface,激活态=抬升表面(surface-elevated)+elevation-100,明暗双向自然浮起
+  "peer/menu-button relative flex w-full items-center gap-2 overflow-hidden rounded-[var(--ds-radius-md)] p-2 text-left text-sm outline-hidden ring-sidebar-ring transition-[background-color,color,box-shadow] hover:bg-[var(--ds-on-surface)] focus-visible:ring-2 active:bg-[var(--ds-on-surface-active)] active:duration-0 disabled:pointer-events-none disabled:opacity-50 group-data-[has-action=true]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-[var(--ds-surface-elevated)] data-[active=true]:font-medium data-[active=true]:shadow-[var(--ds-elevation-100)] data-[state=open]:hover:bg-[var(--ds-on-surface)] group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:p-2! [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
   {
     variants: {
       variant: {

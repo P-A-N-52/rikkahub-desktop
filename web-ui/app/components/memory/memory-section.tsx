@@ -2,6 +2,7 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 import { Plus, Trash2, Pencil, Check, X, FileJson } from "lucide-react";
 
+import { toast } from "sonner";
 import api from "~/services/api";
 import { useMemoryStore } from "~/stores";
 import type { Settings, MemoryEntry, WriteStrategy } from "~/types";
@@ -12,6 +13,9 @@ import {
   SettingsStack,
   SettingsSwitchRow,
 } from "~/components/settings/shared";
+import { Collapse } from "~/components/ui/collapse";
+import { ErrorShake } from "~/components/ui/motion";
+import { Skeleton } from "~/components/ui/skeleton";
 import { Switch } from "~/components/ui/switch";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
@@ -67,34 +71,65 @@ function MemoryItem({ entry, scope, assistantId }: {
     const content = draft.trim();
     if (!content) return;
     const path = scope === "global" ? "memory/global" : `memory/assistant/${assistantId}`;
-    await api.post(path, { id: entry.id, content });
+    try {
+      await api.post(path, { id: entry.id, content });
+      setEditing(false);
+    } catch {
+      toast.error(t("settings:memory.save_failed"));
+    }
+  };
+  const cancel = () => {
     setEditing(false);
+    setDraft(entry.content);
   };
   const remove = async () => {
     // R8-1:破坏性删除必须确认(记忆无回收站,删了就没了)
-    if (!(await confirmDialog({ title: t("settings:memory.delete_confirm"), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:memory.delete_confirm"), danger: true, action: "delete" }))) return;
     const path = scope === "global"
       ? `memory/global/${entry.id}`
       : `memory/assistant/${assistantId}/${entry.id}`;
-    await api.delete(path);
+    try {
+      await api.delete(path);
+      toast.success(t("settings:memory.deleted"));
+    } catch {
+      toast.error(t("settings:memory.delete_failed"));
+    }
   };
 
   return (
     <div className="py-2 text-sm">
       {editing ? (
         <div className="space-y-2">
-          <Textarea value={draft} onChange={(e) => setDraft(e.target.value)} rows={2} />
-          <div className="flex gap-1">
-            <Button size="compact" onClick={() => void save()}><Check className="size-3.5" /></Button>
-            <Button size="compact" variant="tertiary" onClick={() => { setEditing(false); setDraft(entry.content); }}><X className="size-3.5" /></Button>
+          <Textarea
+            autoSize
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            rows={2}
+            className="max-h-48"
+            autoFocus
+            data-local-escape
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+                event.preventDefault();
+                void save();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                cancel();
+              }
+            }}
+          />
+          <div className="flex justify-end gap-1.5">
+            <Button size="compact" variant="tertiary" onClick={cancel} title={t("settings:memory.cancel_hint")} aria-label={t("settings:memory.cancel_hint")}><X className="size-3.5" /></Button>
+            <Button size="compact" onClick={() => void save()} title={t("settings:memory.save_hint")} aria-label={t("settings:memory.save_hint")}><Check className="size-3.5" /></Button>
           </div>
         </div>
       ) : (
         <div className="flex items-start justify-between gap-2">
           <div className="flex-1 whitespace-pre-wrap break-words">{entry.content}</div>
           <div className="flex shrink-0 gap-1">
-            <Button size="icon" variant="ghost" className="size-6" onClick={() => setEditing(true)}><Pencil className="size-3" /></Button>
-            <Button size="icon" variant="ghost" className="size-6" onClick={() => void remove()}><Trash2 className="size-3" /></Button>
+            <Button size="icon" variant="ghost" className="size-6" onClick={() => setEditing(true)} title={t("settings:memory.edit")} aria-label={t("settings:memory.edit")}><Pencil className="size-3" /></Button>
+            <Button size="icon" variant="ghost" className="size-6" onClick={() => void remove()} title={t("settings:memory.delete")} aria-label={t("settings:memory.delete")}><Trash2 className="size-3" /></Button>
           </div>
         </div>
       )}
@@ -120,10 +155,16 @@ export function MemorySection({
   const [newByAssistant, setNewByAssistant] = React.useState<Record<string, string>>({});
   const [assistantQuery, setAssistantQuery] = React.useState("");
 
+  // 开关先改界面(按下就有回应),失败了拨回去并说一声,不让开关停在一个没生效的位置。
   const updateMemorySettings = async (patch: Partial<{ globalEnabled: boolean; writeStrategy: WriteStrategy }>) => {
     const next = { ...ms, ...patch };
     onSettings({ ...settings, memorySettings: next });
-    await api.post("settings/memory-settings", patch);
+    try {
+      await api.post("settings/memory-settings", patch);
+    } catch {
+      onSettings({ ...settings, memorySettings: ms });
+      toast.error(t("settings:memory.save_failed"));
+    }
   };
 
   const batchButton = (scope: "global" | "assistant") => (
@@ -142,14 +183,22 @@ export function MemorySection({
   const addGlobal = async () => {
     const content = newGlobal.trim();
     if (!content) return;
-    await api.post("memory/global", { content });
-    setNewGlobal("");
+    try {
+      await api.post("memory/global", { content });
+      setNewGlobal("");
+    } catch {
+      toast.error(t("settings:memory.save_failed"));
+    }
   };
   const addAssistant = async (assistantId: string) => {
     const content = (newByAssistant[assistantId] ?? "").trim();
     if (!content) return;
-    await api.post(`memory/assistant/${assistantId}`, { content });
-    setNewByAssistant((m) => ({ ...m, [assistantId]: "" }));
+    try {
+      await api.post(`memory/assistant/${assistantId}`, { content });
+      setNewByAssistant((m) => ({ ...m, [assistantId]: "" }));
+    } catch {
+      toast.error(t("settings:memory.save_failed"));
+    }
   };
 
   // 助手 enableMemory 开关:更新助手配置(POST settings/assistant/detail 触发 settings SSE)
@@ -157,7 +206,13 @@ export function MemorySection({
     const assistants = settings.assistants.map((a) => (a.id === assistantId ? { ...a, enableMemory: enabled } : a));
     onSettings({ ...settings, assistants });
     const updated = assistants.find((x) => x.id === assistantId);
-    if (updated) await api.post("settings/assistant/detail", updated);
+    if (!updated) return;
+    try {
+      await api.post("settings/assistant/detail", updated);
+    } catch {
+      onSettings(settings);
+      toast.error(t("settings:memory.save_failed"));
+    }
   };
 
   // 批量编辑(高级用户直接编辑原始 JSON,§9.3)。实时 JSON.parse 校验;提交前二次确认;
@@ -165,6 +220,7 @@ export function MemorySection({
   const [batchTarget, setBatchTarget] = React.useState<"global" | "assistant" | null>(null);
   const [batchText, setBatchText] = React.useState("");
   const [batchError, setBatchError] = React.useState<string | null>(null);
+  const [batchErrorSeq, setBatchErrorSeq] = React.useState(0);
   const openBatch = (target: "global" | "assistant") => {
     const data = target === "global" ? snapshot!.globalMemories : snapshot!.assistantMemories;
     setBatchTarget(target);
@@ -178,6 +234,7 @@ export function MemorySection({
       parsed = JSON.parse(batchText);
     } catch (e) {
       setBatchError(t("settings:memory.batch_json_error", { msg: e instanceof Error ? e.message : String(e) }));
+      setBatchErrorSeq((n) => n + 1);
       return;
     }
     if (!(await confirmDialog({ title: t("settings:memory.batch_confirm"), danger: true }))) return;
@@ -188,12 +245,17 @@ export function MemorySection({
       setBatchTarget(null);
     } catch (e) {
       setBatchError(t("settings:memory.batch_save_error", { msg: e instanceof Error ? e.message : String(e) }));
+      setBatchErrorSeq((n) => n + 1);
     }
   };
 
   if (!snapshot) {
     return (
-      <div className="p-4 text-muted-foreground">{t("common:conversation_sidebar.loading")}</div>
+      <div className="space-y-3 p-4">
+        <Skeleton className="h-12 w-full rounded-[var(--ds-radius-md)]" />
+        <Skeleton className="h-20 w-full rounded-[var(--ds-radius-md)]" />
+        <Skeleton className="h-20 w-full rounded-[var(--ds-radius-md)]" />
+      </div>
     );
   }
   // U4:助手名搜索过滤(助手多时快速定位)
@@ -236,7 +298,7 @@ export function MemorySection({
             onCheckedChange={(v) => void updateMemorySettings({ globalEnabled: v })}
           />
         </SettingsRows>
-        <div className={ms.globalEnabled ? undefined : "opacity-50"}>
+        <div className={cn("transition-opacity duration-(--ds-duration-fast) ease-(--ds-ease-swift)", !ms.globalEnabled && "opacity-50")}>
           {snapshot.globalMemories.length === 0 && (
             <div className="py-2 text-sm text-[var(--ds-text-secondary)]">{t("settings:memory.empty_global")}</div>
           )}
@@ -245,9 +307,9 @@ export function MemorySection({
               <MemoryItem key={m.id} entry={m} scope="global" />
             ))}
           </SettingsRows>
-          {ms.globalEnabled && (
+          <Collapse open={ms.globalEnabled}>
             <MemoryAddInput value={newGlobal} onChange={setNewGlobal} onSubmit={() => void addGlobal()} className="pt-2" />
-          )}
+          </Collapse>
         </div>
       </SettingsGroup>
 
@@ -257,12 +319,14 @@ export function MemorySection({
         action={batchButton("assistant")}
       >
         <div className="space-y-2 pt-2">
-          <Input
-            value={assistantQuery}
-            onChange={(e) => setAssistantQuery(e.target.value)}
-            placeholder={t("settings:memory.search_assistant")}
-            className="text-sm"
-          />
+          {settings.assistants.length > 5 ? (
+            <Input
+              value={assistantQuery}
+              onChange={(e) => setAssistantQuery(e.target.value)}
+              placeholder={t("settings:memory.search_assistant")}
+              className="text-sm"
+            />
+          ) : null}
           <SettingsRows>
           {filteredAssistants.map((a) => {
             const group = snapshot.assistantMemories.find((g) => g.assistantId === a.id);
@@ -276,8 +340,8 @@ export function MemorySection({
                     <Switch checked={a.enableMemory === true} onCheckedChange={(v) => void setAssistantMemory(a.id, v)} />
                   </div>
                 </div>
-                {a.enableMemory === true && (
-                  <div className="space-y-1.5 pl-2">
+                <Collapse open={a.enableMemory === true}>
+                  <div className="space-y-1.5 pl-2 pt-1">
                     {mems.length === 0 && (
                       <div className="text-sm text-muted-foreground">{t("settings:memory.empty_assistant")}</div>
                     )}
@@ -292,7 +356,7 @@ export function MemorySection({
                       onSubmit={() => void addAssistant(a.id)}
                     />
                   </div>
-                )}
+                </Collapse>
               </div>
             );
           })}
@@ -332,7 +396,11 @@ export function MemorySection({
             onChange={(e) => setBatchText(e.target.value)}
             className="min-h-96 font-mono text-xs"
           />
-          {batchError && <div className="text-sm text-destructive">{batchError}</div>}
+          {batchError && (
+            <ErrorShake triggerKey={batchErrorSeq}>
+              <div className="rikkahub-animate-fade-in text-sm text-destructive">{batchError}</div>
+            </ErrorShake>
+          )}
           <DialogFooter>
             <Button variant="tertiary" onClick={() => setBatchTarget(null)}>{t("settings:memory.cancel")}</Button>
             <Button onClick={() => void saveBatch()}>{t("settings:memory.save")}</Button>

@@ -11,7 +11,51 @@ import process from "node:process";
 export const sourceRootDir = resolve(import.meta.dir, "..", "..");
 export const executableDir = dirname(process.execPath);
 export const rootDir = existsSync(join(executableDir, "web-ui")) ? executableDir : sourceRootDir;
-export const dataDir = resolve(process.env.RIKKAHUB_PC_DATA_DIR ?? join(rootDir, "pc-data"));
+
+/**
+ * 解析默认数据目录：
+ *   1. 显式环境变量 `RIKKAHUB_PC_DATA_DIR` 最高优先（Tauri 壳已按自身策略解析后透传给 sidecar）；
+ *   2. Linux 系统包管理器只读安装目录（`/opt/...`、`/usr/...`、`/nix/store/...` 或 `RIKKAHUB_PACKAGE_MANAGED=1`）下，
+ *      程序同级 `pc-data` 普通用户无写权限，自动落入 `${XDG_DATA_HOME:-$HOME/.local/share}/rikkahub-desktop`
+ *      （同时无缝继承早期社区 deb/AUR 包已落盘的 `rikkahub-pc/pc-data` 或 `rikkahub-pc` 数据目录）；
+ *   3. 便携目录 / Windows / Docker(`/app`) 保持传统 `<rootDir>/pc-data`。
+ */
+export function resolveDefaultDataDir(
+  appRootDir: string = rootDir,
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  pathExists: (p: string) => boolean = existsSync,
+): string {
+  const explicit = env.RIKKAHUB_PC_DATA_DIR?.trim();
+  if (explicit) return resolve(explicit);
+
+  const pkgFlag = env.RIKKAHUB_PACKAGE_MANAGED?.trim();
+  const isReadOnlySystemInstall =
+    platform === "linux" &&
+    ((Boolean(pkgFlag) && pkgFlag !== "0") ||
+      appRootDir.startsWith("/opt/") ||
+      appRootDir.startsWith("/usr/") ||
+      appRootDir.startsWith("/nix/store/"));
+
+  if (isReadOnlySystemInstall) {
+    const xdgBase =
+      env.XDG_DATA_HOME?.trim() ||
+      (env.HOME?.trim() ? `${env.HOME.trim()}/.local/share` : "");
+    if (xdgBase) {
+      const modernDir = `${xdgBase}/rikkahub-desktop`;
+      if (pathExists(`${modernDir}/state.json`)) return modernDir;
+      const legacyNested = `${xdgBase}/rikkahub-pc/pc-data`;
+      if (pathExists(`${legacyNested}/state.json`)) return legacyNested;
+      const legacyFlat = `${xdgBase}/rikkahub-pc`;
+      if (pathExists(`${legacyFlat}/state.json`)) return legacyFlat;
+      return modernDir;
+    }
+  }
+
+  return resolve(join(appRootDir, "pc-data"));
+}
+
+export const dataDir = resolveDefaultDataDir();
 
 export interface ResourcePaths {
   explicit: boolean;
@@ -79,6 +123,12 @@ export function resolveResourceFile(kind: "fonts" | "icons", fileName: string, r
 }
 
 export const filesDir = join(dataDir, "files");
+// 纯衍生图像缓存目录（与 files/ 平级隔离，不进任何备份包）：
+// - thumbs/：附件胶囊使用的 128×128 物理微缩略图；
+// - model-images/：超限大图发往上游模型的视觉线规衍生缓存（256 MB LRU 自动淘汰）。
+export const cacheDir = join(dataDir, "cache");
+export const thumbsCacheDir = join(cacheDir, "thumbs");
+export const modelImagesCacheDir = join(cacheDir, "model-images");
 export const skillsDir = join(dataDir, "skills");
 // 工作区宿主目录(agent 模式)。managed 型工作区在 workspaces/<id>/{files/, tmp/} 下托管:
 // files/ 是模型可见的边界根,tmp/ 放超长 shell 输出落盘等 PC 侧杂物;folder 型工作区

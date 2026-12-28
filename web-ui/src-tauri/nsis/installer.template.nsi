@@ -64,11 +64,59 @@ ${StrLoc}
 !define ESTIMATEDSIZE "{{estimated_size}}"
 !define STARTMENUFOLDER "{{start_menu_folder}}"
 
+; Build-time RKPK v1 Zstandard payload manifest & PE overlay packer.
+; NOTE: Never use compile-time !delfile on RK_PAYLOAD_MANIFEST (!delfile runs at script parse time
+; before !finalize runs on the output exe); pack-payload.ts unlinks the temp file in its finally block.
+!tempfile RK_PAYLOAD_MANIFEST
+!appendfile /CHARSET=UTF8 "${RK_PAYLOAD_MANIFEST}" "${MAINBINARYNAME}.exe$\t${MAINBINARYSRCPATH}$\n"
+{{#each resources}}
+!appendfile /CHARSET=UTF8 "${RK_PAYLOAD_MANIFEST}" "{{this.[1]}}$\t{{no-escape @key}}$\n"
+{{/each}}
+{{#each binaries}}
+!appendfile /CHARSET=UTF8 "${RK_PAYLOAD_MANIFEST}" "{{this}}$\t{{no-escape @key}}$\n"
+{{/each}}
+!finalize 'bun "${RK_NSIS_SRC_DIR}\pack-payload.ts" "%1" "${RK_PAYLOAD_MANIFEST}"' = 0
+
+; Ensures any lingering rikkahub-server.exe (main server or supervised engine-host child) is terminated
+; and its Windows PE image lock released before overwriting or deleting app binaries.
+!macro RikkahubEnsureSidecarStopped
+  Push $R0
+  !if "${INSTALLMODE}" == "currentUser"
+    nsis_tauri_utils::FindProcessCurrentUser "rikkahub-server.exe"
+  !else
+    nsis_tauri_utils::FindProcess "rikkahub-server.exe"
+  !endif
+  Pop $R0
+  ${If} $R0 = 0
+    !if "${INSTALLMODE}" == "currentUser"
+      nsis_tauri_utils::KillProcessCurrentUser "rikkahub-server.exe"
+    !else
+      nsis_tauri_utils::KillProcess "rikkahub-server.exe"
+    !endif
+    Pop $R0
+    Sleep 250
+  ${EndIf}
+  Pop $R0
+!macroend
+
 Var PassiveMode
 Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+Var RikkahubCurPage
+Var RikkahubLang
+Var RikkahubStepTotal
+Var RikkahubHasReinstall
+Var RikkahubReinstKind
+Var RikkahubInstalledVer
+Var RikkahubReinstDlg
+Var RikkahubReinstR1
+Var RikkahubReinstR2
+Var RikkahubInAppUnDlg
+Var RikkahubInAppUnEdit
+Var RikkahubInAppUnChk
+Var RikkahubInAppDelState
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -148,9 +196,11 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !define MUI_HEADERIMAGE_UNBITMAP "${UNINSTALLERHEADERIMAGE}"
 !endif
 
-; Uninstaller icon
+; Uninstaller icon (fall back to installer icon so uninstaller matches app branding)
 !if "${UNINSTALLERICON}" != ""
   !define MUI_UNICON "${UNINSTALLERICON}"
+!else if "${INSTALLERICON}" != ""
+  !define MUI_UNICON "${INSTALLERICON}"
 !endif
 
 ; Define registry key to store installer language
@@ -158,9 +208,16 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_LANGDLL_REGISTRY_KEY "${MANUPRODUCTKEY}"
 !define MUI_LANGDLL_REGISTRY_VALUENAME "Installer Language"
 
+; Modern RikkaHub UI chrome initialization (skipped automatically in /S silent mode)
+!define MUI_CUSTOMFUNCTION_GUIINIT RikkahubGuiInit
+!define MUI_CUSTOMFUNCTION_UNGUIINIT un.RikkahubGuiInit
+
 ; Installer pages, must be ordered as they appear
 ; 1. Welcome Page
+!define MUI_WELCOMEPAGE_TITLE "$(RK_WELCOME_TITLE)"
+!define MUI_WELCOMEPAGE_TEXT "$(RK_WELCOME_TEXT)"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW RikkahubOnWelcomeShow
 !insertmacro MUI_PAGE_WELCOME
 
 ; 2. License Page (if defined)
@@ -222,37 +279,33 @@ Function PageReinstall
   ${Else}
     ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
   ${EndIf}
+  StrCpy $RikkahubInstalledVer $R0
   ${IfThen} $R0 == "" ${|} StrCpy $R4 "$(unknown)" ${|}
+  ${IfThen} $RikkahubInstalledVer == "" ${|} StrCpy $RikkahubInstalledVer "$(unknown)" ${|}
 
   nsis_tauri_utils::SemverCompare "${VERSION}" $R0
   Pop $R0
   ; Reinstalling the same version
   ${If} $R0 = 0
-    StrCpy $R1 "$(alreadyInstalledLong)"
-    StrCpy $R2 "$(addOrReinstall)"
-    StrCpy $R3 "$(uninstallApp)"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
+    StrCpy $R2 "$(RK_SAMEVER_OPT1_TITLE)"
+    StrCpy $R3 "$(RK_SAMEVER_OPT2_TITLE)"
+    !insertmacro MUI_HEADER_TEXT "$(RK_SAMEVER_HEADER_TITLE)" "$(RK_SAMEVER_HEADER_SUB)"
   ; Upgrading
   ${ElseIf} $R0 = 1
-    ; Override Tauri's default localized strings here. The upstream defaults read like
-    ; "推荐先卸载当前版本后再进行安装" / "请勿卸载" which actively pushes users away from
-    ; cover install — exactly the opposite of what we want. We hard-code Chinese here
-    ; because Rikkahub is Chinese-first; English users will still understand the layout
-    ; (first option is highlighted as recommended).
-    StrCpy $R1 "系统中已安装旧版本的 ${PRODUCTNAME}。两种方式都不会动你的对话记录、模型配置和上传文件，推荐使用「覆盖安装」直接升级。"
-    StrCpy $R2 "覆盖安装（保留全部数据和配置，推荐）"
-    StrCpy $R3 "先卸载再安装（数据和配置仍会保留，仅清理程序文件）"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "选择升级方式"
+    ; Override Tauri's default localized strings so the first (recommended) option is
+    ; in-place update (preserving all data and config) in both Simplified Chinese and English.
+    StrCpy $R2 "$(RK_UPGRADE_OPT1_TITLE)"
+    StrCpy $R3 "$(RK_UPGRADE_OPT2_TITLE)"
+    !insertmacro MUI_HEADER_TEXT "$(RK_UPGRADE_HEADER_TITLE)" "$(RK_UPGRADE_HEADER_SUB)"
   ; Downgrading
   ${ElseIf} $R0 = -1
-    StrCpy $R1 "$(newerVersionInstalled)"
-    StrCpy $R2 "$(uninstallBeforeInstalling)"
+    StrCpy $R2 "$(RK_DOWNGRADE_OPT1_TITLE)"
     !if "${ALLOWDOWNGRADES}" == "true"
-      StrCpy $R3 "$(dontUninstall)"
+      StrCpy $R3 "$(RK_DOWNGRADE_OPT2_TITLE)"
     !else
-      StrCpy $R3 "$(dontUninstallDowngrade)"
+      StrCpy $R3 "$(RK_DOWNGRADE_OPT2_DISABLED)"
     !endif
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
+    !insertmacro MUI_HEADER_TEXT "$(RK_DOWNGRADE_HEADER_TITLE)" "$(RK_DOWNGRADE_HEADER_SUB)"
   ${Else}
     Abort
   ${EndIf}
@@ -269,9 +322,6 @@ Function PageReinstall
     nsDialogs::Create 1018
     Pop $R4
     ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
-
-    ${NSD_CreateLabel} 0 0 100% 24u $R1
-    Pop $R1
 
     ${NSD_CreateRadioButton} 30u 50u -30u 8u $R2
     Pop $R2
@@ -294,6 +344,13 @@ Function PageReinstall
       SendMessage $R3 ${BM_SETCHECK} ${BST_CHECKED} 0
     ${EndIf}
 
+    StrCpy $RikkahubHasReinstall "1"
+    StrCpy $RikkahubReinstKind "$R0"
+    StrCpy $RikkahubReinstDlg "$R4"
+    StrCpy $RikkahubReinstR1 "$R2"
+    StrCpy $RikkahubReinstR2 "$R3"
+    Call RikkahubApplyReinstallUi
+
     ${NSD_SetFocus} $R2
     nsDialogs::Show
   ${EndIf}
@@ -307,6 +364,7 @@ Function PageReinstallUpdateSelection
   ${EndIf}
 FunctionEnd
 Function PageLeaveReinstall
+  StrCpy $RikkahubUninstallMode "0"
   ${NSD_GetState} $R2 $R1
 
   ; If migrating from Wix, always uninstall
@@ -346,56 +404,125 @@ Function PageLeaveReinstall
   ${EndIf}
 
   reinst_uninstall:
-    HideWindow
     ClearErrors
 
     ${If} $WixMode = 1
+      HideWindow
       ReadRegStr $R1 HKLM "$R6" "UninstallString"
       ExecWait '$R1' $0
-    ${Else}
-      ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ; Always pass /UPDATE here, not just when $UpdateMode=1. This is the "uninstall first
-      ; then install" branch reached from PageReinstall, and the user-facing semantic must
-      ; be: "preserve all data and config." /UPDATE makes the uninstaller skip the "delete
-      ; app data" code path even if the user accidentally checks that box on the uninstall
-      ; confirmation page — protecting %APPDATA%\com.rikkahub.pc\user-config.json so the
-      ; new install's data-dir page can read it back and preserve the user's chosen path.
-      ; The user-data pc-data folder itself was never deleted by the uninstaller anyway
-      ; (it only `Delete`s the specific files the installer dropped), so combined with
-      ; this fix, "uninstall first" is now functionally as safe as cover-install.
-      StrCpy $R1 "$R1 /UPDATE"
-      ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
-      StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
-      ExecWait '$R1' $0
+      BringToFront
+      ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|}
+      ${If} $0 <> 0
+      ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+        ${If} $0 = 1602
+          Abort
+        ${EndIf}
+        MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
+        Abort
+      ${EndIf}
+      Goto reinst_done
     ${EndIf}
 
-    BringToFront
+    ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
+    ${IfThen} $4 == "" ${|} StrCpy $4 "$INSTDIR" ${|}
+    ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
 
-    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
+    ; Case A: Same version ($R0 = 0) & user explicitly chose "Uninstall RikkaHub".
+    ; Handle confirmation and uninstallation directly INSIDE the exact same installer window
+    ; (zero second OS window, zero taskbar blink, native Back / Cancel / Uninstall buttons!).
+    ${If} $R0 = 0
+      ${If} ${Silent}
+        ExecWait '$R1 /S _?=$4' $0
+        ${If} $0 = 0
+          Quit
+        ${EndIf}
+        Abort
+      ${ElseIf} $PassiveMode = 1
+        HideWindow
+        ExecWait '$R1 /P _?=$4' $0
+        ${If} $0 = 0
+          Quit
+        ${EndIf}
+        BringToFront
+        Abort
+      ${Else}
+        StrCpy $RikkahubUninstallMode "1"
+        StrCpy $RikkahubStepTotal "3"
+        Goto reinst_done
+      ${EndIf}
+    ${EndIf}
+
+    ; Case B: Upgrade ($R0 = 1) or Downgrade ($R0 = -1) -> "Uninstall first, then install".
+    ; Run previous version's uninstaller silently with /S /UPDATE so older pre-modern
+    ; uninstallers (e.g. v6) never pop up a legacy Windows default UI, while still
+    ; removing old binaries/resources and preserving user data, config, and shortcuts.
+    Push $R0
+    Push $R1
+    Push $R2
+    Push $R3
+    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    !insertmacro RikkahubEnsureSidecarStopped
+    Pop $R3
+    Pop $R2
+    Pop $R1
+    Pop $R0
+
+    StrCpy $R1 '$R1 /S /UPDATE _?=$4'
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode = 1
+      ExecWait '$R1' $0
+      ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|}
+    ${Else}
+      rikkahub_ui::RunSilentExec /NOUNLOAD '$R1'
+      Pop $0
+      ${If} $0 == "-1"
+        ClearErrors
+        ExecWait '$R1' $0
+        ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|}
+      ${EndIf}
+    ${EndIf}
 
     ${If} $0 <> 0
     ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      ; User cancelled wix uninstaller? return to select un/reinstall page
-      ${If} $WixMode = 1
-      ${AndIf} $0 = 1602
-        Abort
-      ${EndIf}
-
-      ; User cancelled NSIS uninstaller? return to select un/reinstall page
-      ${If} $0 = 1
-        Abort
-      ${EndIf}
-
-      ; Other erros? show generic error message and return to select un/reinstall page
       MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
       Abort
     ${EndIf}
   reinst_done:
 FunctionEnd
 
+; 4b. Single-window in-app uninstall confirmation page (shown ONLY when same-version
+;     user selected "Uninstall RikkaHub" on PageReinstall — skipped in 0ms otherwise).
+Page custom PageInAppUnConfirm PageInAppUnConfirmLeave
+Function PageInAppUnConfirm
+  ${IfThen} $RikkahubUninstallMode <> 1 ${|} Abort ${|}
+
+  nsDialogs::Create 1018
+  Pop $RikkahubInAppUnDlg
+  ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
+
+  ${NSD_CreateText} 0u 0u 100% 14u "$INSTDIR"
+  Pop $RikkahubInAppUnEdit
+
+  ${NSD_CreateCheckBox} 0u 30u 100% 14u "$(RK_UNCONFIRM_DEL_DATA)"
+  Pop $RikkahubInAppUnChk
+  ${If} $RikkahubInAppDelState = 1
+    SendMessage $RikkahubInAppUnChk ${BM_SETCHECK} ${BST_CHECKED} 0
+  ${EndIf}
+
+  Call RikkahubApplyInAppUnConfirmUi
+  nsDialogs::Show
+FunctionEnd
+Function PageInAppUnConfirmLeave
+  SendMessage $RikkahubInAppUnChk ${BM_GETCHECK} 0 0 $RikkahubInAppDelState
+FunctionEnd
+
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_HEADER_TEXT "$(RK_DIR_HEADER_TITLE)"
+!define MUI_PAGE_HEADER_SUBTEXT "$(RK_DIR_HEADER_SUB)"
+!define MUI_DIRECTORYPAGE_TEXT_TOP " "
+!define MUI_DIRECTORYPAGE_TEXT_DESTINATION "$(RK_DIR_LABEL)"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassiveOrUninstall
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW RikkahubOnDirectoryShow
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 5b. Rikkahub data-directory page — comes right after the install directory choice so the
@@ -414,6 +541,14 @@ Var AppStartMenuFolder
 !insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
 
 ; 7. Installation page
+!define MUI_PAGE_HEADER_TEXT "$(RK_INST_HEADER_TITLE)"
+!define MUI_PAGE_HEADER_SUBTEXT "$(RK_INST_HEADER_SUB)"
+!define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "$(RK_INST_DONE_TITLE)"
+!define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT "$(RK_INST_DONE_SUB)"
+!define MUI_INSTFILESPAGE_ABORTHEADER_TEXT "$(RK_INST_ABORT_TITLE)"
+!define MUI_INSTFILESPAGE_ABORTHEADER_SUBTEXT "$(RK_INST_ABORT_SUB)"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW RikkahubOnInstFilesShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE RikkahubOnInstFilesLeave
 !insertmacro MUI_PAGE_INSTFILES
 
 ; 8. Finish page
@@ -421,14 +556,19 @@ Var AppStartMenuFolder
 ; Don't auto jump to finish page after installation page,
 ; because the installation page has useful info that can be used debug any issues with the installer.
 !define MUI_FINISHPAGE_NOAUTOCLOSE
+!define MUI_FINISHPAGE_TITLE "$(RK_FINISH_TITLE)"
+!define MUI_FINISHPAGE_TEXT "$(RK_FINISH_TEXT)"
+!define MUI_FINISHPAGE_BUTTON "$(RK_FINISH_BTN)"
 ; Use show readme button in the finish page as a button create a desktop shortcut
 !define MUI_FINISHPAGE_SHOWREADME
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(RK_FINISH_DESKTOP)"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateOrUpdateDesktopShortcut
 ; Show run app after installation.
 !define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_TEXT "$(RK_FINISH_RUN)"
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassiveOrUninstall
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW RikkahubOnFinishShow
 !insertmacro MUI_PAGE_FINISH
 
 Function RunMainBinary
@@ -465,19 +605,30 @@ Function un.ConfirmShow ; Add add a `Delete app data` check box
   IntOp $5 $5 / 96
   IntOp $6 $6 / 96
   IntOp $7 $7 / 96
-  System::Call 'user32::CreateWindowEx(i r3, w "${__NSD_CheckBox_CLASS}", w "$(deleteAppData)", i ${__NSD_CheckBox_STYLE}, i r4, i r5, i r6, i r7, p r1, i0, i0, i0) i .s'
+  System::Call 'user32::CreateWindowEx(i r3, w "${__NSD_CheckBox_CLASS}", w "$(RK_UNCONFIRM_DEL_DATA)", i ${__NSD_CheckBox_STYLE}, i r4, i r5, i r6, i r7, p r1, i0, i0, i0) i .s'
   Pop $DeleteAppDataCheckbox
   SendMessage $HWNDPARENT ${WM_GETFONT} 0 0 $1
   SendMessage $DeleteAppDataCheckbox ${WM_SETFONT} $1 1
+  Call un.RikkahubOnConfirmShow
 FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
 Function un.ConfirmLeave
   SendMessage $DeleteAppDataCheckbox ${BM_GETCHECK} 0 0 $DeleteAppDataCheckboxState
 FunctionEnd
+!define MUI_PAGE_HEADER_TEXT "$(RK_UNCONFIRM_TITLE)"
+!define MUI_PAGE_HEADER_SUBTEXT "$(RK_UNCONFIRM_SUB)"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP " "
+!define MUI_UNCONFIRMPAGE_TEXT_LOCATION "$(RK_UNCONFIRM_LOC)"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
 !insertmacro MUI_UNPAGE_CONFIRM
 
 ; 2. Uninstalling Page
+!define MUI_PAGE_HEADER_TEXT "$(RK_UNINST_TITLE)"
+!define MUI_PAGE_HEADER_SUBTEXT "$(RK_UNINST_SUB)"
+!define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "$(RK_UNINST_DONE_TITLE)"
+!define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT "$(RK_UNINST_DONE_SUB)"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.RikkahubOnInstFilesShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.RikkahubOnInstFilesLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 
 ;Languages
@@ -488,6 +639,8 @@ FunctionEnd
 {{#each language_files}}
   !include "{{this}}"
 {{/each}}
+!include "i18n.nsh"
+!include "ui-glue.nsh"
 
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
@@ -507,6 +660,10 @@ Function .onInit
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
     !insertmacro MUI_LANGDLL_DISPLAY
+  !else
+    ; Strictly align initial NSIS language table with Windows system UI language
+    ; (any Chinese locale -> SimpChinese, all other locales -> English).
+    Call RikkahubDetectSystemLang
   !endif
 
   !insertmacro SetContext
@@ -559,6 +716,8 @@ Section EarlyChecks
 SectionEnd
 
 Section WebView2
+  ${IfThen} $RikkahubUninstallMode = 1 ${|} Goto webview2_skip_all ${|}
+
   ; Check if Webview2 is already installed and skip this section
   ${If} ${RunningX64}
     ReadRegStr $4 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
@@ -648,9 +807,20 @@ Section WebView2
       ${EndIf}
     !endif
   ${EndIf}
+  webview2_skip_all:
 SectionEnd
 
 Section Install
+  ; Declare full uncompressed install footprint so Directory Page "Required Space" & disk-full guard stay accurate.
+  AddSize ${ESTIMATEDSIZE}
+
+  ${If} $RikkahubUninstallMode = 1
+    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    !insertmacro RikkahubEnsureSidecarStopped
+    Call RikkahubRunInAppUninstall
+    Goto section_install_done
+  ${EndIf}
+
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
@@ -658,22 +828,26 @@ Section Install
   !endif
 
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro RikkahubEnsureSidecarStopped
 
-  ; Copy main executable
-  File "${MAINBINARYSRCPATH}"
-
-  ; Copy resources
-  {{#each resources_dirs}}
-    CreateDirectory "$INSTDIR\\{{this}}"
-  {{/each}}
-  {{#each resources}}
-    File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
-  {{/each}}
-
-  ; Copy external binaries
-  {{#each binaries}}
-    File /a "/oname={{this}}" "{{no-escape @key}}"
-  {{/each}}
+  ; Stream-extract Zstandard RKPK v1 PE overlay in-process (SHA-256 preflight + stale web-ui cleanup + Zstd unpack)
+  rikkahub_ui::ExtractPayload /NOUNLOAD "$EXEPATH" "$INSTDIR"
+  Pop $0
+  ${If} $0 != "0"
+    ${If} $0 == "ABORTED"
+      Abort
+    ${EndIf}
+    DetailPrint "$0"
+    ${If} ${Silent}
+      SetErrorLevel 2
+      Abort
+    ${Else}
+      ${If} $PassiveMode != 1
+        MessageBox MB_ICONSTOP "$0"
+      ${EndIf}
+      Abort "$0"
+    ${EndIf}
+  ${EndIf}
 
   ; Create file associations
   {{#each file_associations as |association| ~}}
@@ -739,20 +913,34 @@ Section Install
   !insertmacro MUI_STARTMENU_WRITE_END
 
   ; Create desktop shortcut for silent and passive installers
-  ; because finish page will be skipped
+  ; because finish page will be skipped; in interactive GUI cover-install,
+  ; refresh existing desktop/taskbar shortcuts in place so stale cached icons drop immediately.
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
     Call CreateOrUpdateDesktopShortcut
+  ${Else}
+    Call RefreshExistingDesktopAndTaskbarShortcuts
+  ${EndIf}
+
+  ; Persist chosen installer language so standalone uninstaller opens in the same language
+  ${If} $RikkahubLang == "en"
+    WriteRegStr HKCU "${MANUPRODUCTKEY}" "Installer Language" "${LANG_ENGLISH}"
+  ${Else}
+    WriteRegStr HKCU "${MANUPRODUCTKEY}" "Installer Language" "${LANG_SIMPCHINESE}"
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
 
+  Call RikkahubRefreshShellIcons
+  Call RikkahubOnInstallDoneUi
+
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
     SetAutoClose true
   ${EndIf}
+  section_install_done:
 SectionEnd
 
 Function .onInstSuccess
@@ -775,7 +963,19 @@ Function un.onInit
     !insertmacro MULTIUSER_UNINIT
   !endif
 
-  !insertmacro MUI_UNGETLANGUAGE
+  ; Resolve uninstaller language without ever popping up legacy MUI LangDLL dialog:
+  ; 1. Saved HKCU Installer Language from installation
+  ; 2. Windows system UI language auto-detect
+  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "Installer Language"
+  ${If} $0 == "${LANG_SIMPCHINESE}"
+    StrCpy $LANGUAGE ${LANG_SIMPCHINESE}
+    StrCpy $RikkahubLang "zh"
+  ${ElseIf} $0 == "${LANG_ENGLISH}"
+    StrCpy $LANGUAGE ${LANG_ENGLISH}
+    StrCpy $RikkahubLang "en"
+  ${Else}
+    Call un.RikkahubDetectSystemLang
+  ${EndIf}
 
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
@@ -795,6 +995,7 @@ Section Uninstall
   !endif
 
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro RikkahubEnsureSidecarStopped
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -828,6 +1029,10 @@ Section Uninstall
 
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
+
+  ; Remove any orphan hashed Vite frontend chunks left over from historical cover-installs
+  ; (strictly scoped to web-ui\build\client — never touches $INSTDIR\pc-data).
+  RMDir /r "$INSTDIR\web-ui\build\client"
 
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
@@ -902,6 +1107,8 @@ Section Uninstall
     !insertmacro NSIS_HOOK_POSTUNINSTALL
   !endif
 
+  Call un.RikkahubOnUninstallDoneUi
+
   ; Auto close if passive mode or updating
   ${If} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
@@ -922,71 +1129,146 @@ FunctionEnd
 Function SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
 FunctionEnd
+Function SkipIfPassiveOrUninstall
+  ${IfThen} $PassiveMode = 1 ${|} Abort ${|}
+  ${IfThen} $RikkahubUninstallMode = 1 ${|} Abort ${|}
+FunctionEnd
 Function un.SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
 FunctionEnd
 
 Function CreateOrUpdateStartMenuShortcut
-  ; We used to use product name as MAINBINARYNAME
-  ; migrate old shortcuts to target the new MAINBINARYNAME
-  StrCpy $R0 0
+  ; Clean up old shortcut when MAINBINARYNAME changed across legacy releases;
+  ; never early-return when $OldMainBinaryName == "${MAINBINARYNAME}.exe" (normal cover-install),
+  ; otherwise the existing .lnk is never recreated and Windows Taskbar keeps the stale cached icon.
+  ${If} $OldMainBinaryName != ""
+  ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
+    Pop $0
+    ${If} $0 = 1
+      Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+    ${EndIf}
 
-  !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
-  Pop $0
-  ${If} $0 = 1
-    !insertmacro SetShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    StrCpy $R0 1
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
+    Pop $0
+    ${If} $0 = 1
+      Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    ${EndIf}
   ${EndIf}
 
-  !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
-  Pop $0
-  ${If} $0 = 1
-    !insertmacro SetShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    StrCpy $R0 1
-  ${EndIf}
-
-  ${If} $R0 = 1
-    Return
-  ${EndIf}
-
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
+  ; In /UPDATE or /NS mode, only skip if the shortcut does NOT already exist
+  ; (respecting deleted shortcuts while still refreshing existing ones on upgrade).
   ${If} $WixMode = 0
     ${If} $UpdateMode = 1
     ${OrIf} $NoShortcutMode = 1
-      Return
+      !if "${STARTMENUFOLDER}" != ""
+        ${IfNot} ${FileExists} "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+          Return
+        ${EndIf}
+      !else
+        ${IfNot} ${FileExists} "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+          Return
+        ${EndIf}
+      !endif
     ${EndIf}
   ${EndIf}
 
   !if "${STARTMENUFOLDER}" != ""
     CreateDirectory "$SMPROGRAMS\$AppStartMenuFolder"
-    CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+    CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
     !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
   !else
-    CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
     !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
   !endif
 FunctionEnd
 
 Function CreateOrUpdateDesktopShortcut
-  ; We used to use product name as MAINBINARYNAME
-  ; migrate old shortcuts to target the new MAINBINARYNAME
-  !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
-  Pop $0
-  ${If} $0 = 1
-    !insertmacro SetShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    Return
-  ${EndIf}
-
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
-  ${If} $WixMode = 0
-    ${If} $UpdateMode = 1
-    ${OrIf} $NoShortcutMode = 1
-      Return
+  ${If} $OldMainBinaryName != ""
+  ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
+    !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
+    Pop $0
+    ${If} $0 = 1
+      Delete "$DESKTOP\${PRODUCTNAME}.lnk"
     ${EndIf}
   ${EndIf}
 
-  CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${If} $WixMode = 0
+    ${If} $UpdateMode = 1
+    ${OrIf} $NoShortcutMode = 1
+      ${IfNot} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+        Return
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  Delete "$DESKTOP\${PRODUCTNAME}.lnk"
+  CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
   !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
+  System::Call 'Shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$DESKTOP\${PRODUCTNAME}.lnk", p 0)'
+FunctionEnd
+
+Function RefreshExistingDesktopAndTaskbarShortcuts
+  Push $0
+  ${If} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+    !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $0
+    ${If} $0 <> 1
+    ${AndIf} $OldMainBinaryName != ""
+      !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
+      Pop $0
+    ${EndIf}
+    ${If} $0 = 1
+      Delete "$DESKTOP\${PRODUCTNAME}.lnk"
+      CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
+      !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
+    ${EndIf}
+  ${EndIf}
+
+  SetShellVarContext current
+  ${If} ${FileExists} "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\${PRODUCTNAME}.lnk"
+    !insertmacro IsShortcutTarget "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $0
+    ${If} $0 = 1
+      ; Update in place (never Delete a pinned TaskBar .lnk, which would break Windows' taskbar pin registry hash)
+      !insertmacro SetShortcutTarget "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${EndIf}
+  ${EndIf}
+  !insertmacro SetContext
+  Pop $0
+FunctionEnd
+
+Function RikkahubRefreshShellIcons
+  ; 1. Item-level invalidation (SHCNE_UPDATEITEM = 0x00002000, SHCNF_PATHW = 0x0005)
+  System::Call 'Shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$INSTDIR\${MAINBINARYNAME}.exe", p 0)'
+  System::Call 'Shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$INSTDIR\uninstall.exe", p 0)'
+  !if "${STARTMENUFOLDER}" != ""
+    ${If} ${FileExists} "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+      System::Call 'Shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk", p 0)'
+    ${EndIf}
+  !else
+    ${If} ${FileExists} "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+      System::Call 'Shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$SMPROGRAMS\${PRODUCTNAME}.lnk", p 0)'
+    ${EndIf}
+  !endif
+  ${If} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+    System::Call 'Shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$DESKTOP\${PRODUCTNAME}.lnk", p 0)'
+  ${EndIf}
+
+  SetShellVarContext current
+  ${If} ${FileExists} "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\${PRODUCTNAME}.lnk"
+    System::Call 'Shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\${PRODUCTNAME}.lnk", p 0)'
+  ${EndIf}
+  !insertmacro SetContext
+
+  ; 2. Global shell icon/association cache flush (SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST | SHCNF_FLUSH = 0x1000)
+  System::Call 'Shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
+
+  ; 3. Windows 10/11 built-in non-disruptive icon cache refresh (GUI subsystem, zero console flash, async)
+  ${If} ${FileExists} "$SYSDIR\ie4uinit.exe"
+    Exec '"$SYSDIR\ie4uinit.exe" -ClearIconCache'
+    Exec '"$SYSDIR\ie4uinit.exe" -show'
+  ${EndIf}
 FunctionEnd

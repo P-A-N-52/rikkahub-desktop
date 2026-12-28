@@ -3,19 +3,23 @@ import { useTranslation } from "react-i18next";
 import { FoldVertical, Loader2, Puzzle, ShieldAlert, TriangleAlert } from "lucide-react";
 
 import { usePluginName } from "~/components/message/parts/plugin-attribution";
+import { IconSwap } from "~/components/ui/motion";
+import { useTimelineActive } from "~/contexts/timeline-activity-context";
+import { serverNow } from "~/lib/utils";
 import { useConversationEngineStatus } from "~/stores/conversation-store";
 import { useCompressStore, useConversationCompressing } from "~/stores/compress-store";
 
-/** 每秒重渲染的已过秒数(startedAt 无值时返回 null,不显示耗时)。 */
-function useElapsedSeconds(startedAt: number | undefined): number | null {
+/** 每秒重渲染的已过秒数(startedAt 无值时返回 null,不显示耗时;对齐服务端校准时钟 serverNow)。 */
+function useElapsedStatusSeconds(startedAt: number | undefined): number | null {
+  const timelineActive = useTimelineActive();
   const [, forceTick] = React.useReducer((n: number) => n + 1, 0);
   React.useEffect(() => {
-    if (startedAt === undefined) return;
+    if (startedAt === undefined || !timelineActive) return;
     const timer = setInterval(forceTick, 1000);
     return () => clearInterval(timer);
-  }, [startedAt]);
+  }, [startedAt, timelineActive]);
   if (startedAt === undefined) return null;
-  return Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+  return Math.max(0, Math.floor((serverNow() - startedAt) / 1000));
 }
 
 // 会话瞬态状态条:压缩中/自动重试中。数据源是会话 SSE 的 engine-status 帧——
@@ -27,7 +31,7 @@ export function EngineStatusBar({ conversationId }: { conversationId: string | n
   const status = useConversationEngineStatus(conversationId);
   // 耗时计时的生效相:压缩(长任务)+ 域4-1 审批等待(用户离席回来要看等了多久)。
   // 重试相是短暂交替态,计时无意义。hook 须在条件返回之前调用。
-  const elapsed = useElapsedSeconds(
+  const elapsed = useElapsedStatusSeconds(
     status?.phase === "compacting" || status?.phase === "awaiting_approval"
       ? status.startedAt
       : undefined,
@@ -94,29 +98,32 @@ export function EngineStatusBar({ conversationId }: { conversationId: string | n
         : t(`conversations.${ns}.elapsed_seconds`, { seconds: elapsed });
 
   // Codex 式行内状态(内测拍板):左对齐、无边框背景、小图标+灰字,与消息列同宽对齐;
-  // 压缩相用折叠图标+文字呼吸(pulse),重试相保留 spinner(旋转更贴"重试中"语义)。
+  // 压缩相用折叠图标,重试相保留 spinner(旋转更贴"重试中"语义)。文字静止,阶段一换就地淡入;
+  // "无响应"是警告,靠颜色和图标表达,不闪。
   return (
-    <div className="mx-auto mb-2 flex w-full max-w-3xl items-center gap-2 px-4 text-muted-foreground text-xs">
-      {status.phase === "unresponsive" ? (
-        <TriangleAlert className="size-3.5 shrink-0 text-warning" />
-      ) : status.phase === "retrying" ? (
-        <Loader2 className="size-3.5 shrink-0 animate-spin" />
-      ) : status.phase === "awaiting_approval" ? (
-        dialog ? (
-          <Puzzle className="size-3.5 shrink-0 text-primary" />
+    <div className="rikkahub-animate-fade-in rk-chat-column mb-2 flex items-center gap-2 px-4 text-muted-foreground text-xs">
+      <IconSwap activeKey={`${status.phase}-${Boolean(dialog)}`}>
+        {status.phase === "unresponsive" ? (
+          <TriangleAlert className="size-3.5 shrink-0 text-warning" />
+        ) : status.phase === "retrying" ? (
+          <Loader2 className="size-3.5 shrink-0 animate-spin" />
+        ) : status.phase === "awaiting_approval" ? (
+          dialog ? (
+            <Puzzle className="size-3.5 shrink-0 text-primary" />
+          ) : (
+            <ShieldAlert className="size-3.5 shrink-0 text-warning" />
+          )
         ) : (
-          <ShieldAlert className="size-3.5 shrink-0 text-warning" />
-        )
-      ) : (
-        <FoldVertical className="size-3.5 shrink-0" />
-      )}
-      <span className="animate-pulse">{text}</span>
-      {elapsedText ? <span className="shrink-0">· {elapsedText}</span> : null}
+          <FoldVertical className="size-3.5 shrink-0" />
+        )}
+      </IconSwap>
+      <span key={status.phase} className="rikkahub-animate-fade-in">{text}</span>
+      {elapsedText ? <span className="shrink-0 tabular-nums">· {elapsedText}</span> : null}
       {canInterrupt && conversationId ? (
         <button
           type="button"
           onClick={() => useCompressStore.getState().cancel(conversationId)}
-          className="shrink-0 rounded px-1.5 py-0.5 text-muted-foreground/80 transition-colors hover:bg-muted hover:text-foreground"
+          className="shrink-0 rounded px-1.5 py-0.5 text-muted-foreground/80 transition-[color,background-color,opacity] hover:bg-muted hover:text-foreground active:opacity-70 active:duration-0"
         >
           {t("conversations.engine_status.interrupt")}
         </button>

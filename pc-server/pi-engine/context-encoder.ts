@@ -146,6 +146,7 @@ function verbatimContent(output: ToolOutputEntry[]): (TextContent | ImageContent
       continue;
     }
     if (entry.type === "image") {
+      if (isRecord(entry.metadata) && entry.metadata.uiOnlyImage === true) continue;
       const url = String(entry.url ?? "");
       const parsed = parseDataUrl(url);
       // 逐字通道图片恒为 data:(mapPiToolContent 产物);非 data 视为异常存档,占位降级。
@@ -181,9 +182,13 @@ function toolResultOf(part: ToolPartView, timestamp: number): ToolResultMessage 
       timestamp,
     };
   }
-  const content = isAppChannel(output)
+  const rawContent = isAppChannel(output)
     ? [{ type: "text", text: openAiToolOutput(output) } satisfies TextContent]
     : verbatimContent(output);
+  const content =
+    rawContent.length > 0
+      ? rawContent
+      : ([{ type: "text", text: UNRESOLVED_TOOL_RESULT_TEXT }] satisfies TextContent[]);
   return {
     role: "toolResult",
     toolCallId: part.toolCallId,

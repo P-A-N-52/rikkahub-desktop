@@ -15,6 +15,7 @@ import { AutosaveStatusRow } from "~/components/settings/autosave-status";
 import { cn } from "~/lib/utils";
 import { copyItemName } from "~/lib/copy-name";
 import { createId } from "~/lib/id";
+import { patchSettingsLocal } from "~/lib/settings-patch";
 import api from "~/services/api";
 import { confirmDialog } from "~/stores/confirm-store";
 import { getSettingsParam } from "~/stores/settings-dialog-store";
@@ -24,6 +25,7 @@ import {
   copyRowAction,
   deleteRowAction,
   moveItem,
+  NumberDraftInput,
   numberText,
   SettingsAdvancedSection,
   SettingsDetailFooter,
@@ -35,12 +37,12 @@ import {
   SettingsStack,
   SettingsSwitchRow,
   textValue,
+  useListReveal,
 } from "~/components/settings/shared";
 import {
   EditorShell,
   ExpandChevron,
   LabeledSwitch,
-  pullSettings,
   type SectionProps,
 } from "~/components/settings/extensions/common";
 
@@ -108,12 +110,15 @@ function ModeInjectionEditor({
   const [selectedId, setSelectedId] = React.useState(textValue(items[0]?.id));
   const selected =
     items.find((item) => String(item.id) === selectedId) ?? items[0] ?? createModeInjection();
-  const [draft, setDraft] = React.useState<Record<string, unknown>>(clone(selected));
+  const [draft, setDraft] = React.useState<Record<string, unknown>>(() => clone(selected));
   // itemsRef: avoid re-running this effect after every autosave → pullSettings round-trip
   // (would overwrite mid-flight keystrokes). See McpServerEditor for rationale.
   const itemsRef = React.useRef(items);
   itemsRef.current = items;
+  const lastModeSelectedRef = React.useRef(selectedId);
   React.useEffect(() => {
+    if (lastModeSelectedRef.current === selectedId) return;
+    lastModeSelectedRef.current = selectedId;
     const next = itemsRef.current.find((item) => String(item.id) === selectedId) ?? itemsRef.current[0];
     if (next) {
       setSelectedId(String(next.id));
@@ -224,12 +229,12 @@ function InjectionPlacementFields({
           </SettingsField>
           {position === "at_depth" ? (
             <SettingsField label={t("settings:mcp.inject_depth")} hint={t("settings:mcp.inject_depth_hint")}>
-              <Input
+              <NumberDraftInput
                 type="number"
                 min={1}
                 className="w-32"
-                value={numberText(value.injectDepth ?? 4)}
-                onChange={(event) => onChange({ injectDepth: Math.max(1, Number(event.target.value) || 4) })}
+                value={Number(value.injectDepth ?? 4) || 4}
+                onCommit={(injectDepth) => onChange({ injectDepth })}
                 placeholder="4"
               />
             </SettingsField>
@@ -348,12 +353,12 @@ function LorebookEntryRow({
           </SettingsField>
           <InjectionPlacementFields value={entry} onChange={patch} />
           <SettingsField label={t("settings:mcp.scan_depth")} hint={t("settings:mcp.scan_depth_hint")}>
-            <Input
+            <NumberDraftInput
               type="number"
               min={1}
               className="w-32"
-              value={numberText(entry.scanDepth ?? 4)}
-              onChange={(event) => patch({ scanDepth: Math.max(1, Number(event.target.value) || 4) })}
+              value={Number(entry.scanDepth ?? 4) || 4}
+              onCommit={(scanDepth) => patch({ scanDepth })}
               placeholder="4"
             />
           </SettingsField>
@@ -459,14 +464,20 @@ function LorebookEditor({
   const { t } = useTranslation();
   const items = (settings.lorebooks ?? []) as Array<Record<string, unknown>>;
   const [selectedId, setSelectedId] = React.useState(textValue(items[0]?.id));
+  const { flashId, reveal, clearFlash } = useListReveal();
   const selected =
     items.find((item) => String(item.id) === selectedId) ?? items[0] ?? createLorebook();
-  const [draft, setDraft] = React.useState<Record<string, unknown>>(clone(selected));
+  const [draft, setDraft] = React.useState<Record<string, unknown>>(() => clone(selected));
+  const draftIdRef = React.useRef(draft.id);
+  draftIdRef.current = draft.id;
   // R8-2:防抖自动保存统一走共享三件套 hook(保存窗口内键击不丢,语义见 hook 文件头)。
   const autosave = useAutosaveDraft(
     async () => {
-      await api.post("settings/lorebook/detail", draft);
-      await pullSettings(onSettings);
+      const result = await api.post<{ lorebooks?: Settings["lorebooks"] }>(
+        "settings/lorebook/detail",
+        draft,
+      );
+      if (result.lorebooks) patchSettingsLocal({ lorebooks: result.lorebooks });
     },
     { delayMs: 800, errorLabel: t("settings:mcp.tab.lorebook") },
   );
@@ -474,7 +485,10 @@ function LorebookEditor({
   // (would overwrite mid-flight keystrokes). See McpServerEditor for rationale.
   const itemsRef = React.useRef(items);
   itemsRef.current = items;
+  const lastLorebookSelectedRef = React.useRef(selectedId);
   React.useEffect(() => {
+    if (lastLorebookSelectedRef.current === selectedId) return;
+    lastLorebookSelectedRef.current = selectedId;
     const next = itemsRef.current.find((item) => String(item.id) === selectedId) ?? itemsRef.current[0];
     if (!next) return;
     setSelectedId(String(next.id));
@@ -492,7 +506,7 @@ function LorebookEditor({
     autosave.markDirty();
     setDraft({ ...draft, entries: next });
   };
-  // 复制世界书:克隆配置(新 id、「原名 (N)」),落盘后选中新副本。条目 id 全部重分配
+  // 复制世界书:克隆配置(新 id、「原名-N」),落盘后选中新副本。条目 id 全部重分配
   // (createLorebook 的条目有 id,克隆时旧 id 无意义)。
   const copyLorebookById = async (targetId: string) => {
     const target = items.find((item) => String(item.id) === targetId);
@@ -504,11 +518,15 @@ function LorebookEditor({
       next.entries = (next.entries as Array<Record<string, unknown>>).map((entry) => ({ ...entry, id: createId() }));
     }
     try {
-      await api.post("settings/lorebook/detail", next);
-      await pullSettings(onSettings);
+      const result = await api.post<{ lorebooks?: Settings["lorebooks"] }>(
+        "settings/lorebook/detail",
+        { ...next, insertAfterId: targetId },
+      );
+      if (result.lorebooks) patchSettingsLocal({ lorebooks: result.lorebooks });
       setSelectedId(String(next.id));
       setDraft(clone(next));
       autosave.reset();
+      reveal(String(next.id));
       toast.success(t("settings:mcp.copied", { name: textValue(next.name) || t("settings:mcp.tab.lorebook") }));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("settings:mcp.copy_failed"));
@@ -518,13 +536,15 @@ function LorebookEditor({
   const removeLorebookById = async (targetId: string) => {
     const target = items.find((item) => String(item.id) === targetId);
     if (!target) return;
-    if (!(await confirmDialog({ title: t("settings:mcp.lorebook.delete_confirm", { name: textValue(target.name) }), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:mcp.lorebook.delete_confirm", { name: textValue(target.name) }), danger: true, action: "delete" }))) return;
     // 防复活:仅当删的是正在编辑的那条才 discard;删除后显式选中下一条(复审 F1/F2)
     const removingActive = String(draft.id) === targetId;
     if (removingActive) await autosave.discard();
     const remaining = items.filter((item) => String(item.id) !== targetId);
     await api.delete(`settings/lorebook/${targetId}`);
-    await pullSettings(onSettings);
+    patchSettingsLocal((current) => ({
+      lorebooks: current.lorebooks.filter((item) => String(item.id) !== targetId),
+    }));
     if (removingActive) {
       if (remaining.length) setSelectedId(String(remaining[0].id));
       else setDraft(clone(createLorebook()));
@@ -534,6 +554,8 @@ function LorebookEditor({
     <EditorShell
       items={items}
       selectedId={selectedId}
+      flashId={flashId}
+      onFlashEnd={() => clearFlash()}
       emptyLabel={t("settings:mcp.lorebook.empty")}
       onSelect={setSelectedId}
       titleOf={(item) => textValue(item.name) || t("settings:mcp.tab.lorebook")}
@@ -560,11 +582,15 @@ function LorebookEditor({
         const next = createLorebook();
         next.name = t("settings:mcp.tab.lorebook");
         try {
-          await api.post("settings/lorebook/detail", next);
-          await pullSettings(onSettings);
+          const result = await api.post<{ lorebooks?: Settings["lorebooks"] }>(
+            "settings/lorebook/detail",
+            next,
+          );
+          if (result.lorebooks) patchSettingsLocal({ lorebooks: result.lorebooks });
           setSelectedId(String(next.id));
           setDraft(next);
           autosave.reset();
+          reveal(String(next.id));
         } catch (error) {
           toast.error(error instanceof Error ? error.message : t("settings:mcp.lorebook.create_failed"));
         }
@@ -624,7 +650,22 @@ function LorebookEditor({
                     entry={entry}
                     index={index}
                     onChange={(next) => setEntries(entries.map((item, idx) => (idx === index ? next : item)))}
-                    onDelete={() => setEntries(entries.filter((_, idx) => idx !== index))}
+                    onDelete={() => {
+                      const before = entries;
+                      const lorebookId = draft.id;
+                      setEntries(entries.filter((_, idx) => idx !== index));
+                      // 条目可能有几百字;不弹确认打断,但给撤销。
+                      toast(t("settings:common.item_deleted"), {
+                        action: {
+                          label: t("common:undo"),
+                          onClick: () => {
+                            if (draftIdRef.current !== lorebookId) return;
+                            autosave.markDirty();
+                            setDraft((current) => ({ ...current, entries: before }));
+                          },
+                        },
+                      });
+                    }}
                   />
                 ))}
               </div>
@@ -693,11 +734,12 @@ function PromptItemEditor({
   title: string;
 }) {
   const { t } = useTranslation();
+  const { flashId, reveal, clearFlash } = useListReveal();
   // R8-2:防抖自动保存统一走共享三件套 hook(保存窗口内键击不丢,语义见 hook 文件头)。
   const autosave = useAutosaveDraft(
     async () => {
-      await api.post(savePath, draft);
-      await pullSettings(onSettings);
+      const result = await api.post<{ modeInjections?: Settings["modeInjections"] }>(savePath, draft);
+      if (result.modeInjections) patchSettingsLocal({ modeInjections: result.modeInjections });
     },
     { errorLabel: title },
   );
@@ -717,7 +759,7 @@ function PromptItemEditor({
     const separator = content && !content.endsWith("\n") ? "\n" : "";
     patchDraft({ content: `${content}${separator}${variable}` });
   };
-  // 复制模式注入:克隆配置(新 id、「原名 (N)」),落盘后选中新副本。
+  // 复制模式注入:克隆配置(新 id、「原名-N」),落盘后选中新副本。
   const copyInjectionById = async (targetId: string) => {
     const target = items.find((item) => String(item.id) === targetId);
     if (!target) return;
@@ -725,11 +767,15 @@ function PromptItemEditor({
     next.id = createId();
     next.name = copyItemName(textValue(target.name) || title, new Set(items.map((item) => textValue(item.name))));
     try {
-      await api.post(savePath, next);
-      await pullSettings(onSettings);
+      const result = await api.post<{ modeInjections?: Settings["modeInjections"] }>(
+        savePath,
+        { ...next, insertAfterId: targetId },
+      );
+      if (result.modeInjections) patchSettingsLocal({ modeInjections: result.modeInjections });
       setSelectedId(String(next.id));
       setDraft(clone(next));
       autosave.reset();
+      reveal(String(next.id));
       toast.success(t("settings:mcp.copied", { name: textValue(next.name) || title }));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("settings:mcp.copy_failed"));
@@ -739,13 +785,15 @@ function PromptItemEditor({
   const removeInjectionById = async (targetId: string) => {
     const target = items.find((item) => String(item.id) === targetId);
     if (!target) return;
-    if (!(await confirmDialog({ title: t("settings:mcp.inject_delete_confirm", { name: textValue(target.name) }), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:mcp.inject_delete_confirm", { name: textValue(target.name) }), danger: true, action: "delete" }))) return;
     // 防复活:仅当删的是正在编辑的那条才 discard;删除后显式选中下一条(复审 F1/F2)
     const removingActive = String(draft.id) === targetId;
     if (removingActive) await autosave.discard();
     const remaining = items.filter((item) => String(item.id) !== targetId);
     await api.delete(`${deletePath}/${targetId}`);
-    await pullSettings(onSettings);
+    patchSettingsLocal((current) => ({
+      modeInjections: current.modeInjections.filter((item) => String(item.id) !== targetId),
+    }));
     if (removingActive) {
       if (remaining.length) setSelectedId(String(remaining[0].id));
       else setDraft(clone(createItem()));
@@ -755,6 +803,8 @@ function PromptItemEditor({
     <EditorShell
       items={items}
       selectedId={selectedId}
+      flashId={flashId}
+      onFlashEnd={() => clearFlash()}
       emptyLabel={t("settings:mcp.empty_item", { title })}
       onSelect={setSelectedId}
       titleOf={(item) => textValue(item.name) || title}
@@ -785,11 +835,12 @@ function PromptItemEditor({
         const next = createItem();
         next.name = title;
         try {
-          await api.post(savePath, next);
-          await pullSettings(onSettings);
+          const result = await api.post<{ modeInjections?: Settings["modeInjections"] }>(savePath, next);
+          if (result.modeInjections) patchSettingsLocal({ modeInjections: result.modeInjections });
           setSelectedId(String(next.id));
           setDraft(next);
           autosave.reset();
+          reveal(String(next.id));
         } catch (error) {
           toast.error(error instanceof Error ? error.message : t("settings:mcp.item_create_failed", { title }));
         }

@@ -92,7 +92,7 @@ export function ContainerPlusMenu() {
       const ok = await confirmDialog({
         title: t("workspace.menu.delete_confirm_title", { name: workspace.name }),
         description: t("workspace.menu.delete_confirm_desc"),
-        danger: true,
+        danger: true, action: "delete",
       });
       if (!ok) return;
       try {
@@ -121,6 +121,28 @@ export function ContainerPlusMenu() {
     useContainerTabsStore.getState().openContainer(CHAT_CONTAINER);
     navigateToContainer(CHAT_CONTAINER, navigate);
   }, [navigate]);
+
+  // 桌面端点「打开现有文件夹」直接拉起系统目录选择器并接力信任门,省去中间空路径弹窗。
+  const openFolderWorkspace = React.useCallback(async () => {
+    const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri) {
+      setFolderDialogOpen(true);
+      return;
+    }
+    try {
+      const { open: openPicker } = await import("@tauri-apps/plugin-dialog");
+      const picked = await openPicker({ directory: true, multiple: false });
+      if (typeof picked !== "string" || !picked.trim()) return;
+      const res = await api.post<{ workspace: WorkspaceDto }>("workspaces", {
+        type: "folder",
+        root: picked.trim(),
+      });
+      await refresh();
+      setTrustTarget({ workspace: res.workspace, fromCreate: true });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("workspace.create.failed"));
+    }
+  }, [refresh, t]);
 
   // B6-①b:打开编辑对话时同步名称与路径草稿(folder 型路径可重绑)。
   const openEditDialog = React.useCallback((workspace: WorkspaceDto) => {
@@ -173,7 +195,7 @@ export function ContainerPlusMenu() {
           <button
             type="button"
             aria-label={t("workspace.tabs.new_container")}
-            className="mb-[5px] flex size-7 shrink-0 items-center justify-center rounded-full text-[var(--ds-icon)] transition-colors duration-150 hover:bg-[var(--ds-on-surface)] hover:text-foreground"
+            className="mb-[5px] flex size-7 shrink-0 items-center justify-center rounded-full text-[var(--ds-tab-band-text)] transition-colors hover:bg-[var(--ds-on-surface)] hover:text-[var(--ds-titlebar-text)]"
           >
             <Plus className="size-[18px]" strokeWidth={1.75} />
           </button>
@@ -255,7 +277,7 @@ export function ContainerPlusMenu() {
               </div>
             </div>
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setFolderDialogOpen(true)}>
+          <DropdownMenuItem onSelect={() => void openFolderWorkspace()}>
             <FolderOpen className="size-4" />
             <div className="min-w-0">
               <div className="text-sm">{t("workspace.create.folder")}</div>
@@ -299,7 +321,7 @@ export function ContainerPlusMenu() {
                 placeholder={t("workspace.menu.rename_placeholder")}
                 onChange={(event) => setRenameValue(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") void submitRename();
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing) void submitRename();
                 }}
               />
             </div>

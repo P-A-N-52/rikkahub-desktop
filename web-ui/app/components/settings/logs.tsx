@@ -25,7 +25,15 @@ type LogFilter = "all" | "requests" | "errors";
 
 // 2026-07-30 用户拍板:请求日志与应用错误完全并列,合入同一条时间线(按时间倒序),
 // 顶部筛选片 全部/请求/错误 决定纳入哪类,默认全部;清空按钮作用于当前筛选可见的类别。
-export function LogsSection({ logs, onClear }: { logs: RequestLog[]; onClear: () => void }) {
+export function LogsSection({
+  logs,
+  loading = false,
+  onClear,
+}: {
+  logs: RequestLog[];
+  loading?: boolean;
+  onClear: () => void;
+}) {
   const { t } = useTranslation();
   const [active, setActive] = React.useState<RequestLog | null>(null);
   const [activeError, setActiveError] = React.useState<AppErrorDto | null>(null);
@@ -43,7 +51,7 @@ export function LogsSection({ logs, onClear }: { logs: RequestLog[]; onClear: ()
   // clearErrors 在弹窗弹出前就已执行——用户点"取消"错误日志也没了,二次确认形同虚设。
   // 收口:本层统一确认一次,通过后才按当前筛选分发两类清空;onClear 退化为纯删除动作。
   const clearVisible = React.useCallback(async () => {
-    if (!(await confirmDialog({ title: t("settings:logs.clear_confirm"), danger: true }))) return;
+    if (!(await confirmDialog({ title: t("settings:logs.clear_confirm"), danger: true, action: "clear" }))) return;
     if (filter !== "errors") onClear();
     if (filter !== "requests") void clearErrors();
   }, [filter, onClear, clearErrors, t]);
@@ -70,7 +78,7 @@ export function LogsSection({ logs, onClear }: { logs: RequestLog[]; onClear: ()
         ) : null}
       </div>
       <p className="mb-3 text-xs text-[var(--ds-text-tertiary)]">{t("settings:logs.subtitle")}</p>
-      {feed.length === 0 ? (
+      {feed.length === 0 && !loading ? (
         <SettingsEmpty size="md">
           {t("settings:logs.empty")}
         </SettingsEmpty>
@@ -112,7 +120,7 @@ function RequestLogRow({ log, onClick }: { log: RequestLog; onClick: () => void 
     >
       <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-2">
-          <span className="font-semibold text-primary">{log.method ?? "POST"}</span>
+          <span className="font-medium text-primary">{log.method ?? "POST"}</span>
           <CacheWarmBadge log={log} />
         </span>
         <span className={cn("text-xs font-medium", log.ok ? "text-success" : "text-destructive")}>
@@ -120,7 +128,7 @@ function RequestLogRow({ log, onClick }: { log: RequestLog; onClick: () => void 
         </span>
       </div>
       <div className="mt-1 truncate font-mono text-xs text-muted-foreground">{log.url}</div>
-      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
         <span>{new Date(log.at).toLocaleString()}</span>
         <span>{log.durationMs ?? 0}ms</span>
         <span className="truncate">

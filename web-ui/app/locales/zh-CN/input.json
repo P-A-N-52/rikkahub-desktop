@@ -34,41 +34,28 @@
   },
   "reasoning": {
     "title": "推理",
-    "description": "配置当前助手的推理强度和预算",
     "update_failed": "更新推理预算失败",
-    "custom_budget": "自定义推理预算",
-    "custom_budget_placeholder": "输入预算 token 数",
-    "invalid_integer": "请输入有效的整数",
-    "apply": "应用",
-    "examples": "示例：0（关闭）、-1（自动）、1024、16000、32000",
     "presets": {
       "off": {
-        "label": "关闭",
-        "description": "关闭推理功能，模型将直接回答问题。"
+        "label": "关闭"
       },
       "auto": {
-        "label": "自动",
-        "description": "让模型自动决定推理级别。"
+        "label": "自动"
       },
       "low": {
-        "label": "轻度",
-        "description": "模型将使用少量推理来回答问题。"
+        "label": "轻度"
       },
       "medium": {
-        "label": "中度",
-        "description": "模型将使用更多推理来回答问题。"
+        "label": "均衡"
       },
       "high": {
-        "label": "重度",
-        "description": "模型将使用大量推理来回答问题。"
+        "label": "高"
       },
       "xhigh": {
-        "label": "超高",
-        "description": "模型将使用超高推理预算来回答问题。"
+        "label": "超高"
       },
       "max": {
-        "label": "最大",
-        "description": "模型将使用最大推理预算来回答问题。"
+        "label": "最大"
       }
     }
   },
@@ -82,6 +69,9 @@
     "description": "切换当前助手使用的聊天模型",
     "search_placeholder": "搜索模型",
     "empty": "没有可用模型",
+    "configure_models": "前往配置模型",
+    "favorite_add": "收藏模型",
+    "favorite_remove": "取消收藏",
     "favorites": "收藏"
   },
   "search": {
@@ -99,7 +89,8 @@
     "unknown": "未知",
     "empty": "暂无可用搜索引擎",
     "builtin_notice": "当前已启用模型内置搜索，应用搜索引擎设置暂不生效。",
-    "empty_hint": "没有可用的搜索引擎。请前往「设置 → 网络 → 搜索引擎」，配置 API Key 并通过测试。"
+    "empty_hint": "没有可用的搜索引擎。请前往「设置 → 网络 → 搜索引擎」，配置 API Key 并通过测试。",
+    "manage": "管理搜索引擎"
   },
   "chat": {
     "attachment_image": "图片",
@@ -111,7 +102,7 @@
     "send_failed": "发送失败",
     "drop_to_upload": "拖拽文件到这里上传",
     "drop_anywhere_to_upload": "松开鼠标即可上传到当前对话",
-    "editing_tip": "正在编辑消息，发送后会创建新分支",
+    "editing_tip": "正在编辑消息，原内容会保留为另一个版本",
     "cancel_edit": "取消编辑",
     "delete_attachment_failed": "删除附件失败",
     "upload_image": "上传图片",
@@ -123,8 +114,12 @@
     "placeholder_not_ready": "请先选择会话",
     "send_hint_enter": "按 Enter 发送，Shift + Enter 换行",
     "send_hint_newline": "按 Shift + Enter 发送，Enter 换行",
-    "send_hint_command": "Cmd + Enter 发送",
+    "send_hint_mod": "按 {{mod}} + Enter 发送，Enter 换行",
     "long_text_as_file": "长文本已转为文件附件",
+    "pasted_text_edit_hint": "长文本 · 点击编辑",
+    "pasted_text_dialog_title": "编辑粘贴长文本",
+    "pasted_text_save": "保存修改",
+    "pasted_text_loading": "正在读取文本…",
     "uploading_progress": "上传中 {{percent}}%",
     "parsing_progress": "解析中 {{done}}/{{total}} 页",
     "parsing": "解析中",
@@ -133,7 +128,13 @@
     "extraction_empty": "未能提取出文本（可能是扫描件或不支持的格式）",
     "stop_generating": "停止生成",
     "queue_send": "发送并排队（不打断当前回复）",
-    "command_queue_blocked": "指令需在当前回复完成后使用"
+    "command_queue_blocked": "指令需在当前回复完成后使用",
+    "stop_generating_esc": "停止生成（按两次 Esc）",
+    "stop_esc_confirm": "再按一次 Esc 停止",
+    "remove_attachment": "移除附件",
+    "add_menu": "添加附件与更多",
+    "type_to_send": "输入内容后发送",
+    "send": "发送"
   },
   "queue": {
     "held_failed": "上一条回复失败，排队消息已暂停",
@@ -150,13 +151,13 @@
   "compress_history": "压缩对话历史",
   "optimize": {
     "title": "优化提示词",
-    "slow_hint": "优化模型响应较慢,正在等待…",
-    "empty_result": "优化结果为空,请重试或更换优化模型",
+    "slow_hint": "优化模型响应较慢，正在等待…",
+    "empty_result": "优化结果为空，请重试或更换优化模型",
     "success": "已优化提示词",
-    "timeout": "优化超时,请稍后重试或检查优化模型是否可用",
+    "timeout": "优化超时，请稍后重试或检查优化模型是否可用",
     "failed": "提示词优化失败",
     "undo": "撤销",
-    "undo_title": "撤销本次优化,恢复原文"
+    "undo_title": "撤销本次优化，恢复原文"
   },
   "asr": {
     "not_configured": "请先在设置中配置并选择 ASR 服务",
@@ -165,10 +166,11 @@
     "mic_denied": "无法访问麦克风",
     "start": "语音识别",
     "stop": "停止语音识别",
-    "insecure_context": "语音输入需要 HTTPS 或 localhost 环境(当前为非安全上下文,浏览器禁用了麦克风)。"
+    "insecure_context": "语音输入需要在 HTTPS 或 localhost 下使用，当前连接下浏览器已禁用麦克风。"
   },
   "voice": {
     "start": "语音模式",
+    "end_title": "结束语音模式",
     "title": "语音模式",
     "end": "结束",
     "retry": "重试",
@@ -189,12 +191,24 @@
     "balanced_hint": "仅对潜在不安全操作询问",
     "full_access": "完全访问",
     "full_access_hint": "不受限制操作电脑文件",
-    "save_failed": "保存权限档位失败"
+    "save_failed": "保存权限档位失败",
+    "full_access_confirm_title": "给这个工作区「完全访问」？",
+    "full_access_confirm_desc": "AI 可以不经询问读写电脑上的任意文件、执行任何命令。对这个工作区里的所有会话生效。",
+    "full_access_confirm": "允许完全访问"
   },
   "integrations": {
     "title": "拓展",
     "description": "这里的开关只作用于当前会话；新会话默认开哪些，在助手的「拓展管理」里设。",
     "update_failed": "更新会话的拓展选择失败",
     "manage": "去设置"
+  },
+  "context_pill": {
+    "title": "上下文窗口",
+    "used_label": "当前占用",
+    "turn_io_label": "输入 / 输出",
+    "cached_label": "缓存命中",
+    "unknown_limit": "未配置上限",
+    "unknown_limit_hint": "可在「设置 → 模型」中手动配置",
+    "compact_action": "压缩上下文 (/compact)"
   }
 }

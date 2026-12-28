@@ -4,26 +4,40 @@
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { writeExtractedTextSidecar } from "../files/index";
-import { dirname, extname, join } from "node:path";
+import {
+  purgeWallpapersExcept,
+  resolveWallpapersDir,
+  WALLPAPER_FILE_RE,
+  WALLPAPERS_SUBDIR,
+} from "../files/wallpapers";
+import { basename, dirname, extname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import type { AssistantMemory, Conversation, JsonValue, Message, MessageNode, MessagePart, PcWorkspaceRow, State, StoredFile } from "../foundation/types";
 import { guessMimeFromExt, isRecord, mergeById, uniqueStrings } from "../foundation/utils";
+import { insertListItem } from "../foundation/list-insert";
+import { ANDROID_EXTRA_PRESET_PROVIDER_IDS, CORE_PROVIDER_IDS, catalogEntryById, companionParentIdOfProvider, presetIdOfProvider } from "../model-providers/catalog";
+import { providerFromCatalogEntry } from "../model-providers";
+import { normalizeUserContextLength, resolveContextWindow } from "../model-providers/model-limits";
+import { modelsDevCache } from "../inference-engine/providers";
 import { dataDir, filesDir, skillsDir, statePath } from "../foundation/paths";
 import { tempDir } from "../foundation/platform";
 import { CONVERSATIONS_SQLITE_MIGRATION, MEMORY_FILE_SPLIT_MIGRATION, saveState, setState, state } from "../persistence/json-store";
 import { GLOBAL_MEMORY_ID, memoryStore } from "../memory/index";
 import { invalidateContextSnapshots } from "../inference-engine/context-snapshots";
 import { readEngineTables } from "../conversations/engine-entries";
-import { clearConvDirtyState, DEFAULT_ASSISTANT_ID, getConversationsDb, loadAllConversationsFromDb, loadConversationNodesFromDb, resetConversationsDbTo, snapshotConversationsDbBeforeImport } from "../conversations";
+import { clearConvDirtyState, collectConversationReferencedFileIds, DEFAULT_ASSISTANT_ID, getConversationsDb, loadAllConversationsFromDb, loadConversationNodesFromDb, resetConversationsDbTo, snapshotConversationsDbBeforeImport } from "../conversations";
+import { pruneDuplicatedChatImagesFromStudioLedger } from "../conversations/image-projection";
+import { releaseUnreferencedFileIds } from "../files/live-refs";
 import { reportError } from "../observability/app-errors";
 import { hashFileSha256, rewriteAndroidFileUrlsDeep, rewritePcFileUrlsDeep } from "./file-refs";
 import { clearWorkingSet } from "../conversations/working-set";
 import { clearAllPendingBroadcasts } from "../api/sse";
+import { invalidateAllProviderUsage } from "../model-providers/usage/executor";
 import { importSkills } from "../tools";
 import { ANDROID_AVATAR_TYPE_TO_PC, copyDirRecursive, rewriteAvatarsInSettings } from "./export";
 import { broadcastList, broadcastSettings } from "../api/sse";
-import { defaultSettings } from "../app-config/defaults";
-import { FILE_DEDUP_MIGRATION, normalizeState, PROVIDER_REORDER_MIGRATION, PROVIDER_REORDER_MIGRATION_V2 } from "../persistence/state-load";
+import { defaultSettings, SUNSET_SEARCH_SERVICE_TYPES } from "../app-config/defaults";
+import { applySingleDefaultAssistantMigration, FILE_DEDUP_MIGRATION, isSearchServiceConfigured, normalizeState, PROVIDER_REORDER_MIGRATION, PROVIDER_REORDER_MIGRATION_V2 } from "../persistence/state-load";
 import { generating } from "../conversations/generation-state";
 import { listAllConversationMetas } from "../conversations/read-queries";
 import { readSelectionPatch } from "../assistants/extension-selection";
@@ -105,7 +119,7 @@ export function withPcEnginePluginBindings<T extends { id: string }>(merged: T[]
  *  (providers/asrProviders/ttsProviders)同 id 时并非无条件保 PC——PC 的默认供应商与
  *  安卓共享同一批固定 UUID(互导契约刻意对齐),全新安装的 PC 条目全是无 key 出厂默认,
  *  裸 mergeById(PC, APP) 会把手机上配好的 key/模型列表/启用状态整条挡在门外。
- *  与 mergeSearchByType 同规则:同 id 且 APP 配了 apiKey 而 PC 没配 → 采用 APP 条目
+ *  与 mergeAppSearchServicesIntoPc 同规则:同 id 且 APP 配了 apiKey 而 PC 没配 → 采用 APP 条目
  *  (key 与模型定义一起进来);PC 已配 key → 保 PC(层3原意:保护 PC 端已验证的 key 与
  *  定义);两端都无 key(如系统 TTS)→ 保 PC,不让安卓端的本机化配置串台;APP 独有追加。 */
 export function mergeKeyedCollectionById<T extends { id: string; apiKey?: unknown }>(pcList: T[], appList: T[]): T[] {
@@ -116,9 +130,206 @@ export function mergeKeyedCollectionById<T extends { id: string; apiKey?: unknow
     if (idx === undefined) {
       idxById.set(appItem.id, result.length);
       result.push(appItem);
-    } else if (String(appItem.apiKey ?? "").trim() && !String(result[idx].apiKey ?? "").trim()) {
-      result[idx] = appItem; // APP 有 key、PC 没有 → 用 APP
+    } else if (
+      String(appItem.apiKey ?? "").trim() &&
+      !String(result[idx].apiKey ?? "").trim() &&
+      (result[idx] as { oauth?: unknown }).oauth == null
+    ) {
+      result[idx] = appItem; // APP 有 key、PC 没有（且非已登录 OAuth 行）→ 用 APP
     }
+  }
+  return result;
+}
+
+const ANDROID_ACCOUNT_PROVIDER_TO_PC_PRESET_ID: Readonly<Record<string, string>> = {
+  chatgpt: "98d0557b-0700-41e5-b1d6-ee875a53ae5a", // ChatGPT (Codex) — openai-codex
+  grok: "5ec4bda4-5511-4e86-9c3f-b08d37d23dc1",    // Grok — xai
+};
+
+/**
+ * APP → PC 的供应商合并（瘦身目录后的跨端防污染 + 订阅模型 UUID 保真）：
+ * 1) APP 独有的 Account 密封子类（type: "chatgpt" | "grok"）：不导入移动端 OAuth 凭据（防止消费移动端单次轮转
+ *    refresh token），若为空壳（无模型）直接跳过；若携带已同步模型，将其模型列表（保留原始 Model.id UUID 与
+ *    非默认 contextLength）合并到桌面端对应的 Codex / Grok OAuth 预置供应商下（保持未登录态），防止手机端助手
+ *    与会话引用的模型 UUID 断链；
+ * 2) 同 id 已在 PC：PC 无 key 而 APP 有 key 时采用 APP，否则保 PC；
+ * 3) PC 不存在该 id：若属于两端已知预置目录（PC 目录 + APP DEFAULT/RECOMMENDED）但未配置（无 key 且无模型），
+ *    直接跳过不污染 PC 左栏；真正配置过或自定义供应商按统一四态规则合入（插在 MiniMax 后或同族末尾）。
+ */
+// APP 端 Model.contextLength 出厂默认值固定为 1_000_000(Model.kt:21):所有未改过的模型
+// 导出都会带这个数字。APP→PC 导入时,若 PC 自动识别能明确查到该模型上限(不论 128K/200K 还是 1M),
+// 将该出厂默认 1_000_000 还原为 undefined(走自动识别,持续跟随目录更新,不把 gpt-4o 误锁在 1M);
+// 其余非默认显式值(如用户在 APP 手选了 128K/200K/自定义)及 PC 完全不认识的模型上的 1M 原样保留。
+const ANDROID_DEFAULT_MODEL_CONTEXT_LENGTH = 1_000_000;
+
+function sanitizeAndroidImportedModels<T extends { models?: unknown }>(appProvider: T): T {
+  if (!Array.isArray(appProvider.models)) return appProvider;
+  const models = appProvider.models.map((raw) => {
+    if (!isRecord(raw) || !("contextLength" in raw)) return raw;
+    const valid = normalizeUserContextLength(raw.contextLength);
+    if (valid == null) {
+      const { contextLength: _drop, ...rest } = raw;
+      return rest;
+    }
+    if (valid === ANDROID_DEFAULT_MODEL_CONTEXT_LENGTH && typeof raw.modelId === "string" && raw.modelId.trim()) {
+      const auto = resolveContextWindow(modelsDevCache, appProvider as any, raw.modelId).autoValue;
+      if (auto != null) {
+        const { contextLength: _drop, ...rest } = raw;
+        return rest;
+      }
+    }
+    return valid === raw.contextLength ? raw : { ...raw, contextLength: valid };
+  });
+  return { ...appProvider, models };
+}
+
+export function mergeAppProvidersIntoPc<T extends { id: string; type?: unknown; apiKey?: unknown; models?: unknown; presetId?: string; oauthFlow?: unknown }>(
+  pcList: T[],
+  appList: T[],
+): T[] {
+  let result = [...pcList];
+  for (const rawAppItem of appList) {
+    if (!rawAppItem || typeof rawAppItem.id !== "string" || !rawAppItem.id) continue;
+    const rawType = String(rawAppItem.type ?? "").toLowerCase();
+    const mappedOAuthPresetId = ANDROID_ACCOUNT_PROVIDER_TO_PC_PRESET_ID[rawType];
+    if (mappedOAuthPresetId) {
+      const presetEntry = catalogEntryById(mappedOAuthPresetId);
+      const rawModels = Array.isArray(rawAppItem.models) ? rawAppItem.models : [];
+      if (!presetEntry || rawModels.length === 0) continue;
+      const sanitizedModels = (
+        sanitizeAndroidImportedModels({
+          type: presetEntry.type,
+          baseUrl: presetEntry.baseUrl,
+          models: rawModels,
+        }).models ?? []
+      ).filter(
+        (m): m is Record<string, unknown> =>
+          isRecord(m) && typeof m.id === "string" && m.id.trim() !== "" && typeof m.modelId === "string" && m.modelId.trim() !== "",
+      );
+      if (sanitizedModels.length === 0) continue;
+      const targetIdx = result.findIndex((item) => presetIdOfProvider(item as any) === presetEntry.id);
+      if (targetIdx >= 0) {
+        const existing = result[targetIdx]!;
+        const existingModels = Array.isArray(existing.models) ? [...(existing.models as Record<string, unknown>[])] : [];
+        const isSignedIn = (existing as { oauth?: unknown }).oauth != null;
+        for (const appModel of sanitizedModels) {
+          if (existingModels.some((m) => isRecord(m) && m.id === appModel.id)) continue;
+          if (!isSignedIn) {
+            const sameModelIdx = existingModels.findIndex((m) => isRecord(m) && m.modelId === appModel.modelId);
+            if (sameModelIdx >= 0) {
+              existingModels[sameModelIdx] = { ...existingModels[sameModelIdx], ...appModel, id: appModel.id };
+              continue;
+            }
+          }
+          existingModels.push(appModel);
+        }
+        result[targetIdx] = { ...existing, models: existingModels } as T;
+      } else {
+        const rawHeaders = (rawAppItem as { customHeaders?: unknown }).customHeaders;
+        const created = providerFromCatalogEntry(presetEntry, {
+          enabled: false,
+          models: sanitizedModels as any,
+          ...(Array.isArray(rawHeaders) && rawHeaders.length > 0 ? { customHeaders: rawHeaders as JsonValue[] } : {}),
+        }) as unknown as T;
+        result = insertListItem(result, created, {
+          getId: (item) => item.id,
+          getFamilyKey: (item) => presetIdOfProvider(item as any),
+          getCompanionParentKey: (item) => companionParentIdOfProvider(item as any),
+          anchorIds: CORE_PROVIDER_IDS,
+        });
+      }
+      continue;
+    }
+    const appItem = sanitizeAndroidImportedModels(rawAppItem);
+    const idx = result.findIndex((item) => item.id === appItem.id);
+    if (idx >= 0) {
+      if (
+        String(appItem.apiKey ?? "").trim() &&
+        !String(result[idx]!.apiKey ?? "").trim() &&
+        (result[idx] as { oauth?: unknown }).oauth == null
+      ) {
+        // 采纳 APP 的 key/模型定义时，保留桌面端已配置的 PC-only 用量字段（usageOption / balanceApiKey），
+        // 避免导入 APP 备份把本机配好的火山 AK/SK 或 OpenRouter 管理密钥静默冲掉。
+        const existingPc = result[idx] as Record<string, unknown>;
+        const preserved: Record<string, unknown> = {};
+        if (existingPc.usageOption !== undefined) preserved.usageOption = existingPc.usageOption;
+        if (existingPc.balanceApiKey !== undefined) preserved.balanceApiKey = existingPc.balanceApiKey;
+        result[idx] = { ...appItem, ...preserved } as T;
+      }
+      continue;
+    }
+    const isKnownPreset = Boolean(catalogEntryById(appItem.id)) || ANDROID_EXTRA_PRESET_PROVIDER_IDS.has(appItem.id);
+    const hasKey = String(appItem.apiKey ?? "").trim() !== "";
+    const hasModels = Array.isArray(appItem.models) && appItem.models.length > 0;
+    if (isKnownPreset && !hasKey && !hasModels) continue;
+    result = insertListItem(result, appItem, {
+      getId: (item) => item.id,
+      getFamilyKey: (item) => presetIdOfProvider(item as any),
+      getCompanionParentKey: (item) => companionParentIdOfProvider(item as any),
+      anchorIds: CORE_PROVIDER_IDS,
+    });
+  }
+  return result;
+}
+
+/**
+ * APP → PC 的搜索引擎合并（支持多开副本 + 防空壳污染）：
+ * 1) 先按 id 精确匹配（同 id 时 APP 有 key 且 PC 无 key 则用 APP）；
+ * 2) id 不同时：
+ *    - 已废弃类型（见 SUNSET_SEARCH_SERVICE_TYPES，如 rikkahub）直接跳过；
+ *    - 未配置的非免测空壳直接跳过不污染 PC 左栏；
+ *    - 内置免测类型（bing_local）按 type 去重不翻倍；
+ *    - 已配置的非免测服务：若 PC 已有同 type 且无 key 空壳则替换，否则作为独立多开副本保留并按统一规则落位。
+ */
+export function mergeAppSearchServicesIntoPc<T extends { type?: string; apiKey?: JsonValue; id: string }>(
+  pcList: T[],
+  appList: T[],
+): T[] {
+  let result = pcList.filter((s) => !SUNSET_SEARCH_SERVICE_TYPES.has(String(s?.type ?? "").trim().toLowerCase()));
+  const isBuiltinType = (t: string) => t === "bing_local";
+  for (const appSvc of appList) {
+    if (!appSvc) continue;
+    const appId = String(appSvc.id ?? "");
+    const t = String(appSvc.type ?? "").trim().toLowerCase();
+    if (t && SUNSET_SEARCH_SERVICE_TYPES.has(t)) continue;
+    if (!t) {
+      result.push(appSvc);
+      continue;
+    }
+    if (appId) {
+      const byId = result.findIndex((s) => String(s.id ?? "") === appId);
+      if (byId >= 0) {
+        if (String(appSvc.apiKey ?? "").trim() && !String(result[byId]!.apiKey ?? "").trim()) {
+          result[byId] = appSvc;
+        }
+        continue;
+      }
+    }
+    if (!isBuiltinType(t) && !isSearchServiceConfigured(appSvc)) {
+      continue;
+    }
+    if (isBuiltinType(t)) {
+      const sameIdx = result.findIndex((s) => String(s.type ?? "").trim().toLowerCase() === t);
+      if (sameIdx >= 0) {
+        if (String(appSvc.apiKey ?? "").trim() && !String(result[sameIdx]!.apiKey ?? "").trim()) {
+          result[sameIdx] = appSvc;
+        }
+        continue;
+      }
+    } else {
+      const emptySameIdx = result.findIndex(
+        (s) => String(s.type ?? "").trim().toLowerCase() === t && !isSearchServiceConfigured(s),
+      );
+      if (emptySameIdx >= 0) {
+        result[emptySameIdx] = appSvc;
+        continue;
+      }
+    }
+    result = insertListItem(result, appSvc, {
+      getId: (item) => String(item.id ?? ""),
+      getFamilyKey: (item) => String(item.type ?? "").trim().toLowerCase() || null,
+      isAnchor: (item) => isBuiltinType(String(item.type ?? "").trim().toLowerCase()),
+    });
   }
   return result;
 }
@@ -210,7 +421,7 @@ export function nextFileIdSafeFloor(filesDirPath: string = filesDir): number {
   }
   try {
     for (const name of readdirSync(filesDirPath)) {
-      const m = /^(\d+)(?:\.|$)/.exec(name);
+      const m = /^(\d+)(?:\.|$)/.exec(name) ?? /^(?:convimg|studioref|generated|reference|wsref)-\d+-(\d+)(?:[-.]|$)/.exec(name);
       if (!m) continue;
       const candidate = Number(m[1]) + 1;
       if (Number.isFinite(candidate) && candidate > floor) floor = candidate;
@@ -262,6 +473,7 @@ export function applyBackupPayload(body: { state?: Partial<State>; skills?: unkn
       }
     }
     finalizeConversationImport();
+    applySingleDefaultAssistantMigration(state);
     saveState();
     broadcastSettings();
     broadcastList();
@@ -372,6 +584,7 @@ function applyPcBackupFromExtractDir(extractDir: string, pcBackupPath: string): 
     // 旧备份携带的 pi-sessions/ 目录静默忽略(无消费方),启动卫生会清掉本机残留目录。
     importSkills((body as { skills?: unknown }).skills);
     importFontsDirIfPresent(extractDir);
+    importWallpapersDirIfPresent(extractDir);
     importGlobalAgentsIfPresent(extractDir);
     // 批5:re-link 改为元数据驱动。旧实现按目录字母序重编号且不改写引用(id>9 时
     // '10.png'<'2.png',字母序≠id 序),恢复后消息附件/头像/画廊全面错位。现在:每条元数据
@@ -444,11 +657,26 @@ function applyPcBackupFromExtractDir(extractDir: string, pcBackupPath: string): 
           state.generatedImages as unknown as JsonValue,
           oldIdToNewId,
         ) as unknown as typeof state.generatedImages;
-        state.generatedImages = rewritten.map((img) =>
-          typeof img.fileId === "number" && oldIdToNewId.has(img.fileId)
-            ? { ...img, fileId: oldIdToNewId.get(img.fileId)! }
-            : img,
-        );
+        state.generatedImages = rewritten.map((img) => {
+          const nextFileId =
+            typeof img.fileId === "number" && oldIdToNewId.has(img.fileId)
+              ? oldIdToNewId.get(img.fileId)!
+              : img.fileId;
+          const nextSourceIds = Array.isArray(img.sourceFileIds)
+            ? img.sourceFileIds.map((sid) => (oldIdToNewId.has(sid) ? oldIdToNewId.get(sid)! : sid))
+            : [];
+          const nextMaskId =
+            typeof img.maskFileId === "number" && oldIdToNewId.has(img.maskFileId)
+              ? oldIdToNewId.get(img.maskFileId)!
+              : img.maskFileId;
+          return {
+            ...img,
+            fileId: nextFileId,
+            sourceFileIds: nextSourceIds,
+            sourcePaths: nextSourceIds.length ? nextSourceIds.join(",") : "",
+            ...(nextMaskId !== undefined ? { maskFileId: nextMaskId } : {}),
+          };
+        });
       }
     }
     // Skills are restored via importSkills() above; count them from the skills array if present.
@@ -456,6 +684,7 @@ function applyPcBackupFromExtractDir(extractDir: string, pcBackupPath: string): 
       skillsImported = ((body as { skills?: unknown[] }).skills as unknown[]).length;
     }
     finalizeConversationImport();
+    applySingleDefaultAssistantMigration(state);
     saveState();
     broadcastSettings();
     broadcastList();
@@ -491,24 +720,32 @@ export function applyAndroidZipBackupFromPath(zipPath: string): { settingsImport
     }
   }
 
-  // PC-origin zip fast path: if pc-backup.json exists, this came from a PC export — restore
-  // settings + generatedImages + memories + files metadata (from pc-backup.json) and
-  // conversations (from rikka_hub.db), then re-link file bytes from upload/. logs/stats are
-  // machine-local (in-memory / per-install accumulator) and are NOT carried in the backup.
-  // The Android settings.json path below still exists for Android-origin zips, which don't
-  // ship pc-backup.json.
-  const pcBackupPath = join(extractDir, "pc-backup.json");
-  if (existsSync(pcBackupPath)) {
-    return applyPcBackupFromExtractDir(extractDir, pcBackupPath);
-  }
-  // R4-2:安卓 zip 合并路径同样覆盖回滚——settings 七层合并/附件注册/会话暂存任一步
-  // 失败都不能留下半合并状态。段体原样抽出为独立函数,行为不变。
-  const rollbackRestore = captureRestoreRollbackPoint();
   try {
-    return applyAndroidOriginZipFromExtractDir(extractDir);
-  } catch (err) {
-    rollbackRestore(err);
-    throw err;
+    // PC-origin zip fast path: if pc-backup.json exists, this came from a PC export — restore
+    // settings + generatedImages + memories + files metadata (from pc-backup.json) and
+    // conversations (from rikka_hub.db), then re-link file bytes from upload/. logs/stats are
+    // machine-local (in-memory / per-install accumulator) and are NOT carried in the backup.
+    // The Android settings.json path below still exists for Android-origin zips, which don't
+    // ship pc-backup.json.
+    const pcBackupPath = join(extractDir, "pc-backup.json");
+    if (existsSync(pcBackupPath)) {
+      return applyPcBackupFromExtractDir(extractDir, pcBackupPath);
+    }
+    // R4-2:安卓 zip 合并路径同样覆盖回滚——settings 七层合并/附件注册/会话暂存任一步
+    // 失败都不能留下半合并状态。段体原样抽出为独立函数,行为不变。
+    const rollbackRestore = captureRestoreRollbackPoint();
+    try {
+      return applyAndroidOriginZipFromExtractDir(extractDir);
+    } catch (err) {
+      rollbackRestore(err);
+      throw err;
+    }
+  } finally {
+    try {
+      rmSync(extractDir, { recursive: true, force: true });
+    } catch {
+      /* Windows 瞬时句柄占用时交由外层 tmpRoot 清扫 */
+    }
   }
 }
 
@@ -537,7 +774,7 @@ function applyAndroidOriginZipFromExtractDir(extractDir: string): { settingsImpo
       //      PC 无 key 而 APP 有 → 采用 APP 条目(默认供应商两端共享固定 UUID,全新安装若无条件保 PC
       //      会把手机配好的 key/模型挡在门外,Linux 用户实测“覆盖不完全”),APP 独有条目追加。
       //      searchServices 单独处理——两端 id 都是随机生成(defaultSettings 用 id()、
-      //      Android 用 Uuid.random()),mergeById 按 id 去重会翻倍,改按 type 去重(见 mergeSearchByType)。
+      //      Android 用 Uuid.random()),mergeById 按 id 去重会翻倍,改由 mergeAppSearchServicesIntoPc 合并。
       //   4) 用户内容集合(assistants/mcpServers/lorebooks/quickMessages/modeInjections/assistantTags):
       //      mergeById(APP, PC) APP 优先(改名/配置进来),PC 独有追加。id 是 UUID 且两端默认空,撞 id
       //      极罕见——MCP 凭证在 commonOptions.headers,撞 id 时可能丢 PC token,可接受。
@@ -560,44 +797,32 @@ function applyAndroidOriginZipFromExtractDir(extractDir: string): { settingsImpo
         const defVal = (defaults as unknown as Record<string, unknown>)[key];
         return pcVal == null || pcVal === defVal ? app[key] : pcVal;
       };
-      // searchServices 两端 id 都是随机生成(defaultSettings 用 id()、Android 用 Uuid.random()),mergeById
-      // 按 id 去重会把 APP 的全部追加 → 搜索服务翻倍。改按 type 去重:同 type 时 APP 配了 apiKey 而 PC
-      // 对应项没有 → 用 APP(把 key 带过来);否则保 PC;APP 独有 type 追加。无 type 的脏数据当独有项追加。
-      const mergeSearchByType = (
-        pcList: { type?: string; apiKey?: JsonValue; id: string }[],
-        appList: { type?: string; apiKey?: JsonValue; id: string }[],
-      ) => {
-        const result = [...pcList];
-        const typeToIdx = new Map<string, number>();
-        result.forEach((s, i) => {
-          const t = String(s.type ?? "");
-          if (t && !typeToIdx.has(t)) typeToIdx.set(t, i);
-        });
-        for (const appSvc of appList) {
-          const t = String(appSvc.type ?? "");
-          if (!t) { result.push(appSvc); continue; }
-          const idx = typeToIdx.get(t);
-          if (idx === undefined) {
-            typeToIdx.set(t, result.length);
-            result.push(appSvc);
-          } else if (String(appSvc.apiKey ?? "").trim() && !String(result[idx].apiKey ?? "").trim()) {
-            result[idx] = appSvc; // APP 有 key、PC 没有 → 用 APP
-          }
-        }
-        return result;
-      };
-      const mergedSearchServices = mergeSearchByType(
+      const mergedSearchServices = mergeAppSearchServicesIntoPc(
         (Array.isArray(pc.searchServices) ? pc.searchServices : []) as { type?: string; apiKey?: JsonValue; id: string }[],
         (Array.isArray(app.searchServices) ? app.searchServices : []) as { type?: string; apiKey?: JsonValue; id: string }[],
       );
-      // searchServiceSelected 存的是数组下标,合并后顺序变了。PC 段在合并列表前部、顺序不变,故 PC 非默认
-      // 时其索引仍有效直接保;PC=默认(0)= 用户没在 PC 选过 → 采用 APP 选中意图:取 APP 选中服务的 type
-      // 在合并列表重新定位,找不到回退 0(脏数据 / APP 列表为空时兜底)。
+      // searchServiceSelected 存的是数组下标,合并后新项可能插在内置免测项之后导致原选中项右移。
+      // PC 非默认时按原选中项 id 在合并列表里重新定位;PC=默认(0)时采用 APP 选中服务的 id/type 定位。
       const resolveSearchSelected = (): number => {
-        if (pc.searchServiceSelected !== defaults.searchServiceSelected) return pc.searchServiceSelected;
+        const pcServices = (Array.isArray(pc.searchServices) ? pc.searchServices : []) as { id?: string; type?: string }[];
+        if (pc.searchServiceSelected !== defaults.searchServiceSelected) {
+          const pcSelId = String(pcServices[pc.searchServiceSelected]?.id ?? "");
+          if (pcSelId) {
+            const relocated = mergedSearchServices.findIndex((s) => String(s.id ?? "") === pcSelId);
+            if (relocated >= 0) return relocated;
+          }
+          return Math.min(Math.max(0, pc.searchServiceSelected), Math.max(0, mergedSearchServices.length - 1));
+        }
         const appIdx = Number(app.searchServiceSelected);
-        const appList = (Array.isArray(app.searchServices) ? app.searchServices : []) as { type?: string }[];
-        const targetType = String(appList[appIdx]?.type ?? "");
+        const appList = (Array.isArray(app.searchServices) ? app.searchServices : []) as { id?: string; type?: string }[];
+        const target = appList[appIdx];
+        if (!target) return 0;
+        const targetId = String(target.id ?? "");
+        if (targetId) {
+          const byId = mergedSearchServices.findIndex((s) => String(s.id ?? "") === targetId);
+          if (byId >= 0) return byId;
+        }
+        const targetType = String(target.type ?? "");
         if (!targetType) return 0;
         const found = mergedSearchServices.findIndex((s) => String(s.type ?? "") === targetType);
         return found >= 0 ? found : 0;
@@ -633,6 +858,30 @@ function applyAndroidOriginZipFromExtractDir(extractDir: string): { settingsImpo
       const mergedS3 = String((pc.s3Config as unknown as Record<string, JsonValue> | null)?.endpoint ?? "").trim()
         ? pc.s3Config
         : (app.s3Config ?? pc.s3Config);
+      const mergedProviders = mergeAppProvidersIntoPc(
+        pc.providers ?? [],
+        (Array.isArray(app.providers) ? app.providers : []) as { id: string }[],
+      );
+      const validMergedModelIds = new Set<string>();
+      for (const provider of mergedProviders as Array<{ models?: Array<{ id?: string; modelId?: string }> }>) {
+        for (const model of provider?.models ?? []) {
+          if (typeof model?.id === "string" && model.id) validMergedModelIds.add(model.id);
+          if (typeof model?.modelId === "string" && model.modelId) validMergedModelIds.add(model.modelId);
+        }
+      }
+      // 场景模型 ID 选择:Android 对未配置的 imageGenerationModelId / ocrModelId 等会填 Uuid.random() 占位,
+      // 若按普通 pick() 直接采纳会把悬空随机 UUID 写入 PC 设置并污染后续重导入。仅采纳在合并供应商里真实存在的模型 ID。
+      const pickSceneModelId = (key: string): string => {
+        const pcStr = typeof (pc as unknown as Record<string, unknown>)[key] === "string"
+          ? String((pc as unknown as Record<string, unknown>)[key]).trim()
+          : "";
+        if (pcStr && validMergedModelIds.has(pcStr)) return pcStr;
+        const appStr = typeof app[key] === "string" ? String(app[key]).trim() : "";
+        if (appStr && validMergedModelIds.has(appStr)) return appStr;
+        const defVal = (defaults as unknown as Record<string, unknown>)[key];
+        return typeof defVal === "string" ? defVal : "";
+      };
+
       const merged = {
         ...app,
         dynamicColor: pick("dynamicColor"),
@@ -648,8 +897,9 @@ function applyAndroidOriginZipFromExtractDir(extractDir: string): { settingsImpo
         enableSuggestion: pick("enableSuggestion"),
         titleGenerationEnabled: pick("titleGenerationEnabled"),
         translateModeId: pick("translateModeId"),
-        imageGenerationModelId: pick("imageGenerationModelId"),
-        ocrModelId: pick("ocrModelId"),
+        imageGenerationModelId: pickSceneModelId("imageGenerationModelId"),
+        enableImageGeneration: pick("enableImageGeneration"),
+        ocrModelId: pickSceneModelId("ocrModelId"),
         compressModelId: pick("compressModelId"),
         translateThinkingBudget: pick("translateThinkingBudget"),
         titlePrompt: pick("titlePrompt"),
@@ -660,9 +910,13 @@ function applyAndroidOriginZipFromExtractDir(extractDir: string): { settingsImpo
         selectedASRProviderId: pick("selectedASRProviderId"),
         selectedTTSProviderId: pick("selectedTTSProviderId"),
         assistantId: pick("assistantId"),
-        providers: mergeKeyedCollectionById(pc.providers ?? [], (Array.isArray(app.providers) ? app.providers : []) as { id: string }[]),
+        providers: mergedProviders,
         searchServices: mergedSearchServices,
         searchServiceSelected: resolveSearchSelected(),
+        dismissedProviderIds: pc.dismissedProviderIds,
+        dismissedAssistantIds: pc.dismissedAssistantIds,
+        dismissedSearchServiceTypes: pc.dismissedSearchServiceTypes,
+        deletedProviderPositions: pc.deletedProviderPositions,
         asrProviders: mergeKeyedCollectionById(pc.asrProviders ?? [], (Array.isArray(app.asrProviders) ? app.asrProviders : []) as { id: string }[]),
         ttsProviders: mergeKeyedCollectionById(pc.ttsProviders ?? [], (Array.isArray(app.ttsProviders) ? app.ttsProviders : []) as { id: string }[]),
         assistants: withPcEnginePluginBindings(
@@ -692,6 +946,7 @@ function applyAndroidOriginZipFromExtractDir(extractDir: string): { settingsImpo
         workspaceLastPermissionPreset: pc.workspaceLastPermissionPreset,
         promptOptimizeModelId: pc.promptOptimizeModelId,
         promptOptimizePrompt: pc.promptOptimizePrompt,
+        imageGenerationPrompt: pick("imageGenerationPrompt"),
         // keybindings 是 PC-only 字段(APP 无对应),导入时必须保 PC 自定义,否则被 normalizeState 重置为默认。
         keybindings: pc.keybindings,
         // memorySettings 同为 PC-only(APP Settings 无此字段),保 PC 设置,否则 normalizeState
@@ -732,9 +987,10 @@ function applyAndroidOriginZipFromExtractDir(extractDir: string): { settingsImpo
     for (const f of state.files) {
       let p = f.path && existsSync(f.path) ? f.path : "";
       if (!p) {
+        const byBase = f.path ? join(filesDir, basename(f.path)) : "";
         const ext = extname(f.fileName || "") || extname(f.path || "") || "";
-        const fallback = join(filesDir, `${f.id}${ext}`);
-        p = existsSync(fallback) ? fallback : "";
+        const byId = join(filesDir, `${f.id}${ext}`);
+        p = byBase && existsSync(byBase) ? byBase : existsSync(byId) ? byId : "";
       }
       if (!p) continue;
       const size = statSync(p).size;
@@ -842,13 +1098,11 @@ function applyAndroidOriginZipFromExtractDir(extractDir: string): { settingsImpo
   }
 
   finalizeConversationImport();
+  applySingleDefaultAssistantMigration(state, { androidImportGuardOnly: true });
   saveState();
   broadcastSettings();
   broadcastList();
 
-  // Clean up the extracted/ subdir; the caller owns and cleans tmpRoot (which still holds
-  // the original streamed zip until they decide to remove the whole thing).
-  rmSync(extractDir, { recursive: true, force: true });
   return { settingsImported, filesImported, skillsImported, conversationsImported, dbReadError, report };
 }
 
@@ -903,7 +1157,15 @@ function importPcConversationsDump(dumpPath: string): number {
     if (engineTables) state.pcEngineTables = engineTables;
     return conversations.length;
   } finally {
-    try { db.close(); } catch { /* best-effort:句柄随 GC 释放 */ }
+    try {
+      db.close(true);
+    } catch {
+      try {
+        db.close();
+      } catch {
+        /* 兜底忽略重复关闭错误 */
+      }
+    }
   }
 }
 
@@ -919,6 +1181,31 @@ function importFontsDirIfPresent(extractDir: string): void {
     console.log(`[import] fonts/ 透传 ${copied} 个文件`);
   } catch (err) {
     console.warn("[import] fonts/ 透传失败(不影响其他数据)", err);
+  }
+}
+
+/** 桌面端自定义背景壁纸资源恢复(PC→PC 备份替换语义:恢复合法图像文件并清理本机旧壁纸残留,防路径穿越与磁盘泄漏)。 */
+function importWallpapersDirIfPresent(extractDir: string): void {
+  const src = join(extractDir, WALLPAPERS_SUBDIR);
+  if (!existsSync(src)) {
+    purgeWallpapersExcept(null);
+    return;
+  }
+  try {
+    const dest = resolveWallpapersDir();
+    mkdirSync(dest, { recursive: true });
+    const restoredNames = new Set<string>();
+    for (const entry of readdirSync(src)) {
+      if (!WALLPAPER_FILE_RE.test(entry)) continue;
+      const srcFile = join(src, entry);
+      if (!statSync(srcFile).isFile()) continue;
+      copyFileSync(srcFile, join(dest, entry));
+      restoredNames.add(entry);
+    }
+    purgeWallpapersExcept(restoredNames);
+    if (restoredNames.size > 0) console.log(`[import] wallpapers/ 恢复 ${restoredNames.size} 个文件`);
+  } catch (err) {
+    console.warn("[import] wallpapers/ 恢复失败(不影响其他数据)", err);
   }
 }
 
@@ -1131,7 +1418,16 @@ function finalizeConversationImport(): void {
   clearConvDirtyState();
   // 有暂存才重灌:PC 备份恢复(替换语义,含"备份无会话→清空")与 Android 库合并都会建立
   // 暂存;settings-only Android zip 无暂存,不触碰活库现有会话。
+  const priorConvFileIds = new Set<number>();
   if (Array.isArray(state.conversations)) {
+    const liveDb = getConversationsDb();
+    if (liveDb) {
+      try {
+        collectConversationReferencedFileIds(liveDb, priorConvFileIds);
+      } catch {
+        /* 首次建库或内存态单测忽略 */
+      }
+    }
     snapshotConversationsDbBeforeImport();
     // B6-①a:工作区(dump format 2)随会话同事务重灌,保持"会话+其绑定工作区"原子替换。
     resetConversationsDbTo(state.conversations, state.pcWorkspaces, state.pcEngineTables);
@@ -1140,8 +1436,15 @@ function finalizeConversationImport(): void {
     delete state.pcEngineTables;
   }
   clearWorkingSet();
+  // 旧版 PC 备份的 generatedImages 可能含双写过的 chat 条目:活库就绪后幂等去重,防止作品库重影。
+  pruneDuplicatedChatImagesFromStudioLedger(state, { persist: false });
+  if (priorConvFileIds.size > 0) {
+    releaseUnreferencedFileIds(priorConvFileIds);
+  }
   // R2-4:待发节点广播挂着旧实例引用,定时器触发会把导入前的陈旧帧广播出去,整表清空。
   clearAllPendingBroadcasts();
+  // 备份恢复后供应商集合与凭据全部重建，进程内用量快照一并作废。
+  invalidateAllProviderUsage();
 }
 
 /** Stream an HTTP response body to a temp file (no in-JS-memory buffering) and route the
