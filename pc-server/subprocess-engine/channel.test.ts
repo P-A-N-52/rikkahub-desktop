@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
 
-import { connectEngineChannel, engineChannelPath, listenEngineChannel } from "./channel";
+import { connectEngineChannel, engineChannelPath, listenEngineChannel, resolveSocketParentDir } from "./channel";
 import { encodeFrame } from "./frames";
 
 const id = "0123456789abcdef0123456789abcdef";
@@ -26,6 +26,23 @@ describe("通道路径", () => {
 
   test("目录长到放不下:报错而不是生成一个连不上的路径", () => {
     expect(() => engineChannelPath("darwin", id, `/${"c".repeat(100)}`)).toThrow("路径太长");
+  });
+
+  test("macOS / Linux 临时目录过长时自动回退 /tmp 建 0700 子目录，正常长度留在原 tmpdir", () => {
+    const normalMac = "/var/folders/bz/m5xm610d2k11tmf4yjfr8t1h0000gn/T";
+    expect(resolveSocketParentDir("darwin", { tmpDir: normalMac })).toEqual({ dir: normalMac, useDirect: false });
+
+    const longMac = "/private/var/folders/bz/m5xm610d2k11tmf4yjfr8t1h0000gn/T/rkh-sandbox-nested/tmp";
+    expect(resolveSocketParentDir("darwin", { tmpDir: longMac })).toEqual({ dir: "/tmp", useDirect: false });
+
+    expect(resolveSocketParentDir("linux", { runtimeDir: "/run/user/1000", tmpDir: "/tmp" })).toEqual({
+      dir: "/run/user/1000",
+      useDirect: true,
+    });
+    expect(resolveSocketParentDir("linux", { runtimeDir: `/${"x".repeat(95)}`, tmpDir: "/tmp" })).toEqual({
+      dir: "/tmp",
+      useDirect: false,
+    });
   });
 });
 

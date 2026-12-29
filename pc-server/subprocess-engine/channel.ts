@@ -21,6 +21,15 @@ const PIPE_PREFIX = "rikkahub-engine-";
 /** sun_path 的可用长度(含结尾的 0 之前):Linux 108 - 1,mac 104 - 1。 */
 const SOCKET_PATH_LIMIT: Partial<Record<NodeJS.Platform, number>> = { linux: 107, darwin: 103 };
 const DEFAULT_SOCKET_PATH_LIMIT = 103;
+const SOCKET_DIR_TEMPLATE = "rkh-";
+const SOCKET_DIR_SAMPLE = `${SOCKET_DIR_TEMPLATE}000000`;
+
+function canFitEngineChannel(platform: NodeJS.Platform, baseDir: string): boolean {
+  if (platform === "win32") return true;
+  const sep = baseDir.endsWith("/") ? "" : "/";
+  const fixed = `${baseDir}${sep}${PIPE_PREFIX}.sock`.length;
+  return (SOCKET_PATH_LIMIT[platform] ?? DEFAULT_SOCKET_PATH_LIMIT) - fixed >= 8;
+}
 
 /** 按平台取通道路径;baseDir 是放套接字文件的目录(Windows 不用)。纯函数,便于各平台在任一台机器上测。 */
 export function engineChannelPath(platform: NodeJS.Platform, id: string, baseDir: string): string {
@@ -32,11 +41,32 @@ export function engineChannelPath(platform: NodeJS.Platform, id: string, baseDir
   return `${baseDir}${sep}${PIPE_PREFIX}${id.slice(0, room)}.sock`;
 }
 
+/** 为 Unix 域套接字挑出能容纳 sun_path 上限的目录(Linux 优先 XDG_RUNTIME_DIR,其余优先 tmpdir,超长时回退 /tmp 建 0700 目录)。 */
+export function resolveSocketParentDir(
+  platform: NodeJS.Platform,
+  candidates: { runtimeDir?: string; tmpDir: string; fallbackTmpDir?: string },
+): { dir: string; useDirect: boolean } {
+  if (platform === "linux" && candidates.runtimeDir && canFitEngineChannel(platform, candidates.runtimeDir)) {
+    return { dir: candidates.runtimeDir, useDirect: true };
+  }
+  if (canFitEngineChannel(platform, join(candidates.tmpDir, SOCKET_DIR_SAMPLE))) {
+    return { dir: candidates.tmpDir, useDirect: false };
+  }
+  const fallback = candidates.fallbackTmpDir ?? "/tmp";
+  if (canFitEngineChannel(platform, join(fallback, SOCKET_DIR_SAMPLE))) {
+    return { dir: fallback, useDirect: false };
+  }
+  return { dir: candidates.tmpDir, useDirect: false };
+}
+
 /** 放套接字文件的目录:Linux 的 XDG_RUNTIME_DIR 本来只有当前用户能进;否则在临时目录里新建一个(mkdtemp 建的是 0700)。 */
 function socketBaseDir(): { dir: string; owned: boolean } {
-  const runtimeDir = process.platform === "linux" ? process.env.XDG_RUNTIME_DIR : undefined;
-  if (runtimeDir) return { dir: runtimeDir, owned: false };
-  return { dir: mkdtempSync(join(tmpdir(), "rkh-")), owned: true };
+  const resolved = resolveSocketParentDir(process.platform, {
+    runtimeDir: process.env.XDG_RUNTIME_DIR,
+    tmpDir: tmpdir(),
+  });
+  if (resolved.useDirect) return { dir: resolved.dir, owned: false };
+  return { dir: mkdtempSync(join(resolved.dir, SOCKET_DIR_TEMPLATE)), owned: true };
 }
 
 /** 对端正常断开时 onClose 收到的原因;其余原因(出错、协议违例)都是异常。 */
