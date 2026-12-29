@@ -15,7 +15,7 @@ env:
 
 jobs:
   model-catalog:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2

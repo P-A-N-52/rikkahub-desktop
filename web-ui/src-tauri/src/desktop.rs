@@ -407,10 +407,22 @@ mod tests {
 
     #[test]
     fn template_icon_renders_pure_black_n2_mark_on_transparent_canvas_at_retina_scale() {
+        let expected_size = tray_icon_target_size(2.0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(expected_size, 64);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(expected_size, 32);
+
         let template = tray_icon(2.0, true).unwrap();
         let full_color = tray_icon(2.0, false).unwrap();
-        assert_eq!((template.width(), template.height()), (32, 32));
-        assert_eq!((full_color.width(), full_color.height()), (32, 32));
+        assert_eq!(
+            (template.width(), template.height()),
+            (expected_size, expected_size)
+        );
+        assert_eq!(
+            (full_color.width(), full_color.height()),
+            (expected_size, expected_size)
+        );
         assert!(template.rgba().chunks_exact(4).any(|pixel| pixel[3] > 0));
         assert!(template
             .rgba()
@@ -421,7 +433,8 @@ mod tests {
             .chunks_exact(4)
             .map(|pixel| usize::from(pixel[3]))
             .sum();
-        let max_alpha = usize::from(u8::MAX) * (32 * 32);
+        let pixel_count = usize::try_from(expected_size).unwrap().pow(2);
+        let max_alpha = usize::from(u8::MAX) * pixel_count;
         assert!(
             total_alpha > max_alpha / 12,
             "brand mark silhouette must remain clearly visible"
