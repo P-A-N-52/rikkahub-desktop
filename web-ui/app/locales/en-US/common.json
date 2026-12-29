@@ -497,9 +497,12 @@
   "github_star_prompt": {
     "title": "Enjoying RikkaHub?",
     "description": "Give us a star on GitHub to help RikkaHub grow!",
+    "description_dual": "Star both the upstream and macOS repositories on GitHub to help RikkaHub grow!",
     "star": "Star on GitHub",
     "starring": "Starring…",
     "open_github": "Open GitHub",
+    "open_upstream": "Upstream repo",
+    "open_macos": "macOS repo",
     "dismiss": "Dismiss",
     "close": "Close",
     "thanks_title": "Thanks for the star!",

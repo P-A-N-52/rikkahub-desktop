@@ -15,6 +15,7 @@ import { Button } from "~/components/ui/button";
 import i18n from "~/i18n";
 import { isDesktopShell, openExternal } from "~/lib/external-link";
 import { saveDisplayPatch } from "~/lib/settings-patch";
+import { isMacPlatform } from "~/lib/system-info";
 import api from "~/services/api";
 import { onAppEvent } from "~/services/app-events";
 import { useSettingsStore } from "~/stores/app-store";
@@ -22,7 +23,9 @@ import type { Settings } from "~/types";
 
 export const GITHUB_STAR_SENT_KEY = "rikkahub:github-star-prompt:sent";
 export const GITHUB_STAR_DISMISSED_KEY = "rikkahub:github-star-prompt:dismissed";
-export const RIKKAHUB_GITHUB_URL = "https://github.com/yuh-G/rikkahub-desktop";
+export const RIKKAHUB_UPSTREAM_REPO = "yuh-G/rikkahub-desktop";
+export const RIKKAHUB_MACOS_REPO = "P-A-N-52/rikkahub-desktop";
+export const RIKKAHUB_GITHUB_URL = `https://github.com/${RIKKAHUB_UPSTREAM_REPO}`;
 export const PROMPTS_BEFORE_STAR_ASK = 5;
 export const STAR_IDLE_WAIT_MS = 30_000;
 const STAR_THANKS_TIMEOUT_MS = 5_000;
@@ -32,27 +35,47 @@ const ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel", "focus"] as const;
 
 export type StarToastPhase = "ask" | "starring" | "open_github" | "thanks";
 
+export interface GitHubStarRepoLink {
+  readonly repo: string;
+  readonly url: string;
+  readonly label: string;
+}
+
+export interface GitHubStarStatusDetails {
+  readonly starred: boolean;
+  readonly repos: Record<string, boolean>;
+  readonly upstreamRepo: string;
+  readonly releaseRepo: string;
+}
+
 export interface GitHubStarToastCardProps {
   readonly phase: StarToastPhase;
   readonly onPrimaryAction: () => void;
   readonly onDismiss: () => void;
+  readonly repoLinks?: readonly GitHubStarRepoLink[];
+  readonly onOpenRepo?: (url: string) => void;
 }
 
 export function GitHubStarToastCard({
   phase,
   onPrimaryAction,
   onDismiss,
+  repoLinks,
+  onOpenRepo,
 }: GitHubStarToastCardProps) {
   const isThanks = phase === "thanks";
   const isStarring = phase === "starring";
   const isOpenGitHub = phase === "open_github";
+  const isDualRepo = (repoLinks?.length ?? 0) > 1;
 
   const title = isThanks
     ? i18n.t("common:github_star_prompt.thanks_title")
     : i18n.t("common:github_star_prompt.title");
   const description = isThanks
     ? i18n.t("common:github_star_prompt.thanks_description")
-    : i18n.t("common:github_star_prompt.description");
+    : isDualRepo
+      ? i18n.t("common:github_star_prompt.description_dual")
+      : i18n.t("common:github_star_prompt.description");
 
   const ambientGlow = isThanks
     ? "radial-gradient(160px circle at 26px 24px, color-mix(in srgb, var(--ds-success) 13%, transparent), transparent 74%)"
@@ -107,7 +130,7 @@ export function GitHubStarToastCard({
       </div>
 
       {!isThanks && (
-        <div className="relative z-[1] flex items-center justify-end gap-1.5">
+        <div className="relative z-[1] flex flex-wrap items-center justify-end gap-1.5">
           <Button
             type="button"
             variant="ghost"
@@ -117,31 +140,47 @@ export function GitHubStarToastCard({
           >
             {i18n.t("common:github_star_prompt.dismiss")}
           </Button>
-          <Button
-            type="button"
-            variant="default"
-            size="compact"
-            disabled={isStarring}
-            onClick={onPrimaryAction}
-            className="px-3.5 shadow-xs"
-          >
-            {isStarring ? (
-              <>
-                <Loader2Icon className="size-3.5 animate-spin" />
-                {i18n.t("common:github_star_prompt.starring")}
-              </>
-            ) : isOpenGitHub ? (
-              <>
+          {isOpenGitHub && isDualRepo && repoLinks ? (
+            repoLinks.map((link, index) => (
+              <Button
+                key={link.repo}
+                type="button"
+                variant={index === repoLinks.length - 1 ? "default" : "secondary"}
+                size="compact"
+                onClick={() => onOpenRepo?.(link.url)}
+                className="px-3 shadow-xs"
+              >
                 <ExternalLinkIcon className="size-3.5" />
-                {i18n.t("common:github_star_prompt.open_github")}
-              </>
-            ) : (
-              <>
-                <StarIcon className="size-3 fill-current" />
-                {i18n.t("common:github_star_prompt.star")}
-              </>
-            )}
-          </Button>
+                {link.label}
+              </Button>
+            ))
+          ) : (
+            <Button
+              type="button"
+              variant="default"
+              size="compact"
+              disabled={isStarring}
+              onClick={onPrimaryAction}
+              className="px-3.5 shadow-xs"
+            >
+              {isStarring ? (
+                <>
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                  {i18n.t("common:github_star_prompt.starring")}
+                </>
+              ) : isOpenGitHub ? (
+                <>
+                  <ExternalLinkIcon className="size-3.5" />
+                  {i18n.t("common:github_star_prompt.open_github")}
+                </>
+              ) : (
+                <>
+                  <StarIcon className="size-3 fill-current" />
+                  {i18n.t("common:github_star_prompt.star")}
+                </>
+              )}
+            </Button>
+          )}
         </div>
       )}
     </div>
@@ -153,6 +192,8 @@ export interface StarToastHandleOptions {
   readonly duration: number;
   readonly onPrimaryAction: () => void;
   readonly onClose: () => void;
+  readonly repoLinks?: readonly GitHubStarRepoLink[];
+  readonly onOpenRepo?: (url: string) => void;
 }
 
 export interface GitHubStarPromptDeps {
@@ -166,7 +207,8 @@ export interface GitHubStarPromptDeps {
   readonly persistServerDismissed: () => Promise<void>;
   readonly subscribeChanges: (listener: () => void) => () => void;
   readonly checkStarred: () => Promise<boolean | undefined>;
-  readonly starRepository: () => Promise<boolean>;
+  readonly starRepository: (repo?: string) => Promise<boolean>;
+  readonly getFallbackRepos?: () => readonly GitHubStarRepoLink[];
   readonly isWindowFocused: () => boolean;
   readonly isEmbeddedFrameFocused: () => boolean;
   readonly addActivityListener: (type: (typeof ACTIVITY_EVENTS)[number], handler: () => void) => void;
@@ -184,7 +226,7 @@ export interface GitHubStarPromptDeps {
 export interface GitHubStarPromptController {
   readonly startSync: () => () => void;
   readonly recordPromptSent: () => Promise<void>;
-  readonly triggerDirectStar: () => Promise<"starred" | "opened_browser">;
+  readonly triggerDirectStar: (repo?: string) => Promise<"starred" | "opened_browser">;
   readonly previewPrompt: () => void;
   readonly isDismissed: () => boolean;
 }
@@ -311,6 +353,8 @@ export function createGitHubStarPromptController(
 
   function showStarPrompt(): void {
     let closed = false;
+    const repoLinks = deps.getFallbackRepos?.() ?? [];
+    const isDualRepo = repoLinks.length > 1;
 
     const handleUserClose = () => {
       if (closed) return;
@@ -324,7 +368,14 @@ export function createGitHubStarPromptController(
       toastActive = false;
       deps.closeToast();
       dismiss();
-      deps.openGitHubPage(RIKKAHUB_GITHUB_URL);
+      deps.openGitHubPage(repoLinks[0]?.url ?? RIKKAHUB_GITHUB_URL);
+    };
+
+    const openRepoInBrowser = (url: string) => {
+      // 双仓降级态点击其中一个仓库时持久化关闭标记，但保留浮卡以便顺手点开另一仓库，直到用户点关闭/不再提示。
+      toastActive = false;
+      dismiss();
+      deps.openGitHubPage(url);
     };
 
     const mountPhase = (
@@ -337,6 +388,7 @@ export function createGitHubStarPromptController(
         duration,
         onPrimaryAction,
         onClose: handleUserClose,
+        ...(repoLinks.length > 0 ? { repoLinks, onOpenRepo: openRepoInBrowser } : {}),
       });
     };
 
@@ -351,6 +403,12 @@ export function createGitHubStarPromptController(
         dismiss();
         mountPhase("thanks", STAR_THANKS_TIMEOUT_MS, () => {});
         deps.celebrate();
+        return;
+      }
+
+      if (isDualRepo) {
+        // 双仓构建无本地凭据时原地展开「上游仓库 / macOS 仓库」两个入口，不强行一次弹两个标签页
+        mountPhase("open_github", Infinity, () => {});
         return;
       }
 
@@ -406,8 +464,8 @@ export function createGitHubStarPromptController(
     }
   }
 
-  async function triggerDirectStar(): Promise<"starred" | "opened_browser"> {
-    const ok = await deps.starRepository().catch(() => false);
+  async function triggerDirectStar(repo?: string): Promise<"starred" | "opened_browser"> {
+    const ok = await deps.starRepository(repo).catch(() => false);
     if (ok) {
       toastActive = false;
       dismiss();
@@ -426,7 +484,7 @@ export function createGitHubStarPromptController(
     toastActive = false;
     deps.closeToast();
     dismiss();
-    deps.openGitHubPage(RIKKAHUB_GITHUB_URL);
+    deps.openGitHubPage(repo ? `https://github.com/${repo}` : RIKKAHUB_GITHUB_URL);
     return "opened_browser";
   }
 
@@ -454,6 +512,42 @@ function markServerSettingsArrived(incoming: Settings): void {
     resolve();
   }
   serverSettingsWaiters.clear();
+}
+
+let latestStarMeta: { upstreamRepo: string; releaseRepo: string } | null = null;
+
+function rememberStarMeta(res: { upstreamRepo?: unknown; releaseRepo?: unknown } | null | undefined): void {
+  if (typeof res?.upstreamRepo === "string" && typeof res?.releaseRepo === "string") {
+    latestStarMeta = { upstreamRepo: res.upstreamRepo, releaseRepo: res.releaseRepo };
+  }
+}
+
+export function resolveFallbackStarRepoLinks(
+  meta = latestStarMeta,
+): readonly GitHubStarRepoLink[] {
+  const upstreamRepo = meta?.upstreamRepo ?? RIKKAHUB_UPSTREAM_REPO;
+  const releaseRepo = meta?.releaseRepo ?? (isMacPlatform() ? RIKKAHUB_MACOS_REPO : RIKKAHUB_UPSTREAM_REPO);
+  if (releaseRepo.toLowerCase() === upstreamRepo.toLowerCase()) {
+    return [
+      {
+        repo: upstreamRepo,
+        url: `https://github.com/${upstreamRepo}`,
+        label: i18n.t("common:github_star_prompt.open_github"),
+      },
+    ];
+  }
+  return [
+    {
+      repo: upstreamRepo,
+      url: `https://github.com/${upstreamRepo}`,
+      label: i18n.t("common:github_star_prompt.open_upstream"),
+    },
+    {
+      repo: releaseRepo,
+      url: `https://github.com/${releaseRepo}`,
+      label: i18n.t("common:github_star_prompt.open_macos"),
+    },
+  ];
 }
 
 const defaultController = createGitHubStarPromptController({
@@ -513,20 +607,22 @@ const defaultController = createGitHubStarPromptController({
   },
   checkStarred: async () => {
     try {
-      const res = await api.get<{ starred?: boolean }>("github-star/status");
+      const res = await api.get<Partial<GitHubStarStatusDetails>>("github-star/status");
+      rememberStarMeta(res);
       return typeof res?.starred === "boolean" ? res.starred : undefined;
     } catch {
       return undefined;
     }
   },
-  starRepository: async () => {
+  starRepository: async (repo) => {
     try {
-      const res = await api.post<{ starred?: boolean }>("github-star", {});
+      const res = await api.post<{ starred?: boolean }>("github-star", repo ? { repo } : {});
       return res?.starred === true;
     } catch {
       return false;
     }
   },
+  getFallbackRepos: () => resolveFallbackStarRepoLinks(),
   isWindowFocused: () => typeof document !== "undefined" && document.hasFocus(),
   isEmbeddedFrameFocused: () =>
     typeof document !== "undefined" &&
@@ -547,12 +643,14 @@ const defaultController = createGitHubStarPromptController({
   openGitHubPage: (url) => {
     void openExternal(url);
   },
-  renderToast: ({ phase, duration, onPrimaryAction, onClose }) => {
+  renderToast: ({ phase, duration, onPrimaryAction, onClose, repoLinks, onOpenRepo }) => {
     toast.custom(
       (toastId) => (
         <GitHubStarToastCard
           phase={phase}
           onPrimaryAction={onPrimaryAction}
+          repoLinks={repoLinks}
+          onOpenRepo={onOpenRepo}
           onDismiss={() => {
             onClose();
             toast.dismiss(toastId);
@@ -593,21 +691,36 @@ export function recordPromptSent(): Promise<void> {
   return defaultController.recordPromptSent();
 }
 
-export async function fetchGitHubStarStatus(options?: {
+export async function fetchGitHubStarDetails(options?: {
   fresh?: boolean;
-}): Promise<boolean | undefined> {
+}): Promise<GitHubStarStatusDetails | undefined> {
   try {
     const endpoint = options?.fresh ? "github-star/status?fresh=1" : "github-star/status";
-    const res = await api.get<{ starred?: boolean }>(endpoint);
-    return typeof res?.starred === "boolean" ? res.starred : undefined;
+    const res = await api.get<Partial<GitHubStarStatusDetails>>(endpoint);
+    if (typeof res?.starred !== "boolean") return undefined;
+    rememberStarMeta(res);
+    const upstreamRepo = typeof res.upstreamRepo === "string" ? res.upstreamRepo : RIKKAHUB_UPSTREAM_REPO;
+    const releaseRepo = typeof res.releaseRepo === "string" ? res.releaseRepo : upstreamRepo;
+    const repos =
+      res.repos && typeof res.repos === "object"
+        ? (res.repos as Record<string, boolean>)
+        : { [upstreamRepo]: res.starred };
+    return { starred: res.starred, repos, upstreamRepo, releaseRepo };
   } catch {
     return undefined;
   }
 }
 
-export function triggerDirectGitHubStar(): Promise<"starred" | "opened_browser"> {
+export async function fetchGitHubStarStatus(options?: {
+  fresh?: boolean;
+}): Promise<boolean | undefined> {
+  const details = await fetchGitHubStarDetails(options);
+  return details?.starred;
+}
+
+export function triggerDirectGitHubStar(repo?: string): Promise<"starred" | "opened_browser"> {
   if (typeof window === "undefined") return Promise.resolve("opened_browser");
-  return defaultController.triggerDirectStar();
+  return defaultController.triggerDirectStar(repo);
 }
 
 export function previewGitHubStarPrompt(): void {

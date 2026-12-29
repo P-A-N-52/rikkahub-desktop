@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { PC_AVATAR_TYPE_TO_ANDROID, rewriteAvatarsInSettings } from "../backup/export";
 import {
   buildStarredPath,
+  checkGitHubRepositoriesStarred,
   createGitHubStarService,
   RIKKAHUB_GITHUB_REPO,
+  starGitHubRepositories,
+  starTargetRepositories,
 } from "./github-star";
 
 describe("updates/github-star", () => {
@@ -159,5 +162,85 @@ describe("updates/github-star", () => {
 
     const toPcOut = rewriteAvatarsInSettings(pcSettings, PC_AVATAR_TYPE_TO_ANDROID, "to-pc");
     expect(toPcOut.displaySetting.githubStarPromptDismissed).toBe(true);
+  });
+
+  test("fork 构建同时支持上游与 fork 双仓库预检、一键双星与单仓白名单 Star", async () => {
+    expect(starTargetRepositories("yuh-G/rikkahub-desktop")).toEqual(["yuh-G/rikkahub-desktop"]);
+    expect(starTargetRepositories("P-A-N-52/rikkahub-desktop")).toEqual([
+      "yuh-G/rikkahub-desktop",
+      "P-A-N-52/rikkahub-desktop",
+    ]);
+
+    const starredSet = new Set<string>(["/user/starred/yuh-G/rikkahub-desktop"]);
+    const service = createGitHubStarService({
+      env: { GH_TOKEN: "gho_dual_token" },
+      probeGhToken: async () => null,
+      fetchFn: async (url, init) => {
+        const pathname = new URL(url).pathname;
+        if ((init.method ?? "GET") === "PUT") {
+          starredSet.add(pathname);
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: starredSet.has(pathname) ? 204 : 404 });
+      },
+    });
+
+    const before = await checkGitHubRepositoriesStarred({
+      releaseRepo: "P-A-N-52/rikkahub-desktop",
+      service,
+    });
+    expect(before).toEqual({
+      starred: false,
+      repos: {
+        "yuh-G/rikkahub-desktop": true,
+        "P-A-N-52/rikkahub-desktop": false,
+      },
+      upstreamRepo: "yuh-G/rikkahub-desktop",
+      releaseRepo: "P-A-N-52/rikkahub-desktop",
+    });
+
+    await expect(
+      starGitHubRepositories({
+        repo: "evil/arbitrary-repo",
+        releaseRepo: "P-A-N-52/rikkahub-desktop",
+        service,
+      }),
+    ).rejects.toThrow("Unsupported repository");
+
+    const single = await starGitHubRepositories({
+      repo: "P-A-N-52/rikkahub-desktop",
+      releaseRepo: "P-A-N-52/rikkahub-desktop",
+      service,
+    });
+    expect(single).toEqual({
+      starred: true,
+      repo: "P-A-N-52/rikkahub-desktop",
+      repos: { "P-A-N-52/rikkahub-desktop": true },
+    });
+
+    const after = await checkGitHubRepositoriesStarred({
+      releaseRepo: "P-A-N-52/rikkahub-desktop",
+      service,
+    });
+    expect(after.starred).toBe(true);
+    expect(after.repos).toEqual({
+      "yuh-G/rikkahub-desktop": true,
+      "P-A-N-52/rikkahub-desktop": true,
+    });
+
+    // 无 repo 参数时一次点亮全部目标仓库
+    starredSet.clear();
+    service.resetCache();
+    const both = await starGitHubRepositories({
+      releaseRepo: "P-A-N-52/rikkahub-desktop",
+      service,
+    });
+    expect(both).toEqual({
+      starred: true,
+      repos: {
+        "yuh-G/rikkahub-desktop": true,
+        "P-A-N-52/rikkahub-desktop": true,
+      },
+    });
   });
 });

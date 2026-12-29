@@ -9,6 +9,7 @@ import { CopyButton } from "~/components/ui/copy-button";
 import { PresenceSurface } from "~/components/ui/motion";
 import { Progress } from "~/components/ui/progress";
 import { openExternal } from "~/lib/external-link";
+import { isMacPlatform } from "~/lib/system-info";
 
 // R1-1:服务端"先绑端口、迁移后置"期间 /api 一律 503,api.ts 探明未就绪后广播事件,
 // 本组件整页遮罩展示迁移进度(阶段 + 计数),每秒轮询状态端点,就绪后整页 reload。
@@ -96,7 +97,11 @@ export function StartupGate() {
             <Button
               variant="outline"
               onClick={() =>
-                void openExternal("https://github.com/yuh-G/rikkahub-desktop/issues/new")
+                void openExternal(
+                  isMacPlatform()
+                    ? "https://github.com/P-A-N-52/rikkahub-desktop/issues/new"
+                    : "https://github.com/yuh-G/rikkahub-desktop/issues/new",
+                )
               }
             >
               <Bug className="size-4" />

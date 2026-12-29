@@ -4,8 +4,18 @@
 
 import process from "node:process";
 import { fetchWithTimeout, type FetchWithTimeoutInit } from "../foundation/net";
+import { UPSTREAM_RELEASE_REPOSITORY } from "../shared/release-source";
+import { RELEASE_REPOSITORY } from "./releases";
 
-export const RIKKAHUB_GITHUB_REPO = "yuh-G/rikkahub-desktop";
+export const RIKKAHUB_GITHUB_REPO = UPSTREAM_RELEASE_REPOSITORY;
+
+/** 返回当前构建需要展示与支持 Star 的目标仓库列表（上游官方版 1 个，macOS fork 版含上游 + fork 共 2 个）。 */
+export function starTargetRepositories(releaseRepo = RELEASE_REPOSITORY): readonly string[] {
+  if (releaseRepo.toLowerCase() === UPSTREAM_RELEASE_REPOSITORY.toLowerCase()) {
+    return [UPSTREAM_RELEASE_REPOSITORY];
+  }
+  return [UPSTREAM_RELEASE_REPOSITORY, releaseRepo];
+}
 
 const GITHUB_API_BASE = "https://api.github.com";
 const GITHUB_API_HEADERS = {
@@ -274,10 +284,56 @@ export function createGitHubStarService(deps: GitHubStarDeps = {}): GitHubStarSe
 
 const defaultGitHubStarService = createGitHubStarService();
 
+export interface GitHubStarStatusSnapshot {
+  readonly starred: boolean;
+  readonly repos: Record<string, boolean>;
+  readonly upstreamRepo: string;
+  readonly releaseRepo: string;
+}
+
 export function checkGitHubRepositoryStarred(options?: { forceRefresh?: boolean }): Promise<boolean> {
   return defaultGitHubStarService.checkStarred(RIKKAHUB_GITHUB_REPO, options);
 }
 
 export function starGitHubRepository(): Promise<boolean> {
   return defaultGitHubStarService.starRepository(RIKKAHUB_GITHUB_REPO);
+}
+
+export async function checkGitHubRepositoriesStarred(
+  options?: { forceRefresh?: boolean; releaseRepo?: string; service?: GitHubStarService },
+): Promise<GitHubStarStatusSnapshot> {
+  const service = options?.service ?? defaultGitHubStarService;
+  const releaseRepo = options?.releaseRepo ?? RELEASE_REPOSITORY;
+  const targets = starTargetRepositories(releaseRepo);
+  const results = await Promise.all(
+    targets.map(async (repo) => [repo, await service.checkStarred(repo, { forceRefresh: options?.forceRefresh })] as const),
+  );
+  const repos = Object.fromEntries(results);
+  const starred = results.every(([, ok]) => ok);
+  return { starred, repos, upstreamRepo: UPSTREAM_RELEASE_REPOSITORY, releaseRepo };
+}
+
+export async function starGitHubRepositories(options?: {
+  repo?: string;
+  releaseRepo?: string;
+  service?: GitHubStarService;
+}): Promise<{ starred: boolean; repo?: string; repos: Record<string, boolean> }> {
+  const service = options?.service ?? defaultGitHubStarService;
+  const releaseRepo = options?.releaseRepo ?? RELEASE_REPOSITORY;
+  const targets = starTargetRepositories(releaseRepo);
+  const requested = options?.repo?.trim();
+  if (requested) {
+    const matched = targets.find((candidate) => candidate.toLowerCase() === requested.toLowerCase());
+    if (!matched) {
+      throw new Error(`Unsupported repository for star: ${requested}`);
+    }
+    const ok = await service.starRepository(matched);
+    return { starred: ok, repo: matched, repos: { [matched]: ok } };
+  }
+  const results = await Promise.all(
+    targets.map(async (repo) => [repo, await service.starRepository(repo)] as const),
+  );
+  const repos = Object.fromEntries(results);
+  const starred = results.every(([, ok]) => ok);
+  return { starred, repos };
 }

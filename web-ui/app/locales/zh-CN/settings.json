@@ -178,6 +178,8 @@
     "version": "版本",
     "system": "系统",
     "website": "官网",
+    "github_upstream": "GitHub（上游）",
+    "github_macos": "GitHub（macOS 版）",
     "check_update": "检查更新",
     "check_failed": "检查更新失败",
     "star": "Star",

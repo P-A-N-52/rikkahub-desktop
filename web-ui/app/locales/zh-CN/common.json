@@ -497,9 +497,12 @@
   "github_star_prompt": {
     "title": "喜欢 RikkaHub 吗？",
     "description": "在 GitHub 上给我们点亮一颗 Star，让更多人发现它吧！",
+    "description_dual": "在 GitHub 上为上游仓库与 macOS 仓库点亮 Star，让更多人发现它吧！",
     "star": "在 GitHub 点亮 Star",
     "starring": "正在点亮…",
     "open_github": "前往 GitHub",
+    "open_upstream": "上游仓库",
+    "open_macos": "macOS 仓库",
     "dismiss": "不再提示",
     "close": "关闭",
     "thanks_title": "感谢你的 Star！",

@@ -442,4 +442,75 @@ describe("GitHubStarPrompt 低打扰与一键原地 Star 状态机", () => {
       expect(html).toContain("ds-inset-overlay");
     }
   });
+
+  test("双仓库（上游 + macOS fork）降级时原地展示两个仓库入口并支持单仓直达 Star", async () => {
+    const fallbackRepos = [
+      { repo: "yuh-G/rikkahub-desktop", url: "https://github.com/yuh-G/rikkahub-desktop", label: "上游仓库" },
+      { repo: "P-A-N-52/rikkahub-desktop", url: "https://github.com/P-A-N-52/rikkahub-desktop", label: "macOS 仓库" },
+    ];
+    const openedUrls: string[] = [];
+    const renderedToasts: StarToastHandleOptions[] = [];
+    const store = new Map<string, string>([[GITHUB_STAR_SENT_KEY, "5"]]);
+
+    const controller = createGitHubStarPromptController({
+      storage: {
+        getItem: (key) => store.get(key) ?? null,
+        setItem: (key, value) => {
+          store.set(key, value);
+        },
+      },
+      getServerDismissed: () => false,
+      isServerSettingsReady: () => true,
+      waitForServerSettings: async () => true,
+      persistServerDismissed: async () => {},
+      subscribeChanges: () => () => {},
+      checkStarred: async () => false,
+      starRepository: async () => false,
+      getFallbackRepos: () => fallbackRepos,
+      isWindowFocused: () => true,
+      isEmbeddedFrameFocused: () => false,
+      addActivityListener: () => {},
+      removeActivityListener: () => {},
+      setTimer: (fn) => {
+        fn();
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+      isDesktop: () => true,
+      isUserActivationActive: () => true,
+      openGitHubPage: (url) => {
+        openedUrls.push(url);
+      },
+      renderToast: (opts) => {
+        renderedToasts.push(opts);
+      },
+      closeToast: () => {},
+      celebrate: () => {},
+    });
+
+    await controller.recordPromptSent();
+    expect(renderedToasts.at(-1)?.phase).toBe("ask");
+
+    renderedToasts.at(-1)?.onPrimaryAction();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const openState = renderedToasts.at(-1);
+    expect(openState?.phase).toBe("open_github");
+    expect(openState?.repoLinks).toEqual(fallbackRepos);
+
+    openState?.onOpenRepo?.(fallbackRepos[1]!.url);
+    expect(openedUrls).toEqual(["https://github.com/P-A-N-52/rikkahub-desktop"]);
+
+    const html = renderToStaticMarkup(
+      React.createElement(GitHubStarToastCard, {
+        phase: "open_github",
+        repoLinks: fallbackRepos,
+        onPrimaryAction: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    expect(html).toContain("上游仓库");
+    expect(html).toContain("macOS 仓库");
+  });
 });

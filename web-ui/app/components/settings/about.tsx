@@ -15,15 +15,17 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import {
-  fetchGitHubStarStatus,
+  fetchGitHubStarDetails,
   previewGitHubStarPrompt,
+  RIKKAHUB_MACOS_REPO,
+  RIKKAHUB_UPSTREAM_REPO,
   triggerDirectGitHubStar,
 } from "~/components/github-star-prompt";
 import { AppBrandIcon } from "~/components/logo";
 import { Button } from "~/components/ui/button";
 import { UpdateDialog, type UpdateInfo } from "~/components/update-dialog";
 import api from "~/services/api";
-import { getCachedSystemSummary, getSystemInfo } from "~/lib/system-info";
+import { getCachedSystemSummary, getSystemInfo, isMacPlatform } from "~/lib/system-info";
 import { openExternal } from "~/lib/external-link";
 import { cn } from "~/lib/utils";
 import { SettingsRows, SettingsStack } from "~/components/settings/shared";
@@ -84,8 +86,12 @@ export function AboutSection() {
   const [checking, setChecking] = React.useState(false);
   const [updateInfo, setUpdateInfo] = React.useState<UpdateInfo | null>(null);
   const [updateOpen, setUpdateOpen] = React.useState(false);
-  const [isStarred, setIsStarred] = React.useState(false);
-  const [starring, setStarring] = React.useState(false);
+  const [upstreamRepo, setUpstreamRepo] = React.useState(RIKKAHUB_UPSTREAM_REPO);
+  const [releaseRepo, setReleaseRepo] = React.useState(() =>
+    isMacPlatform() ? RIKKAHUB_MACOS_REPO : RIKKAHUB_UPSTREAM_REPO,
+  );
+  const [starredRepos, setStarredRepos] = React.useState<Record<string, boolean>>({});
+  const [starringRepo, setStarringRepo] = React.useState<string | null>(null);
   const logoClickRef = React.useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
   // 真实系统版本(走 Tauri OS 插件),优先读已预热的同步缓存避免切页文字跳变。
   const [systemSummary, setSystemSummary] = React.useState(() => getCachedSystemSummary());
@@ -96,9 +102,11 @@ export function AboutSection() {
 
   React.useEffect(() => {
     let cancelled = false;
-    void fetchGitHubStarStatus({ fresh: true }).then((result) => {
-      if (!cancelled && result === true) {
-        setIsStarred(true);
+    void fetchGitHubStarDetails({ fresh: true }).then((details) => {
+      if (!cancelled && details) {
+        setUpstreamRepo(details.upstreamRepo);
+        setReleaseRepo(details.releaseRepo);
+        setStarredRepos(details.repos);
       }
     });
     return () => {
@@ -106,16 +114,16 @@ export function AboutSection() {
     };
   }, []);
 
-  const handleStarClick = async () => {
-    if (starring) return;
-    setStarring(true);
+  const handleStarClick = async (repo: string) => {
+    if (starringRepo !== null) return;
+    setStarringRepo(repo);
     try {
-      const outcome = await triggerDirectGitHubStar();
+      const outcome = await triggerDirectGitHubStar(repo);
       if (outcome === "starred") {
-        setIsStarred(true);
+        setStarredRepos((prev) => ({ ...prev, [repo]: true }));
       }
     } finally {
-      setStarring(false);
+      setStarringRepo(null);
     }
   };
 
@@ -148,6 +156,40 @@ export function AboutSection() {
     }
   };
 
+  const isForkBuild = releaseRepo.toLowerCase() !== upstreamRepo.toLowerCase();
+  const githubRows = isForkBuild
+    ? [
+        {
+          key: "github-upstream",
+          label: t("settings:about.github_upstream"),
+          value: `https://github.com/${upstreamRepo}`,
+          icon: Github,
+          onClick: () => void openExternal(`https://github.com/${upstreamRepo}/`),
+          action: "star" as const,
+          repo: upstreamRepo,
+        },
+        {
+          key: "github-fork",
+          label: t("settings:about.github_macos"),
+          value: `https://github.com/${releaseRepo}`,
+          icon: Github,
+          onClick: () => void openExternal(`https://github.com/${releaseRepo}/`),
+          action: "star" as const,
+          repo: releaseRepo,
+        },
+      ]
+    : [
+        {
+          key: "github",
+          label: "GitHub",
+          value: `https://github.com/${upstreamRepo}`,
+          icon: Github,
+          onClick: () => void openExternal(`https://github.com/${upstreamRepo}/`),
+          action: "star" as const,
+          repo: upstreamRepo,
+        },
+      ];
+
   const aboutRows = [
     {
       key: "version",
@@ -156,6 +198,7 @@ export function AboutSection() {
       icon: Settings2,
       onClick: undefined,
       action: "update" as const,
+      repo: undefined,
     },
     {
       key: "system",
@@ -164,6 +207,7 @@ export function AboutSection() {
       icon: Smartphone,
       onClick: undefined,
       action: undefined,
+      repo: undefined,
     },
     {
       key: "website",
@@ -172,23 +216,18 @@ export function AboutSection() {
       icon: Globe,
       onClick: () => void openExternal("https://rikkahub-desktop.pages.dev/"),
       action: undefined,
+      repo: undefined,
     },
-    {
-      key: "github",
-      label: "GitHub",
-      value: "https://github.com/yuh-G/rikkahub-desktop",
-      icon: Github,
-      onClick: () => void openExternal("https://github.com/yuh-G/rikkahub-desktop/"),
-      action: "star" as const,
-    },
+    ...githubRows,
     {
       key: "license",
       label: t("settings:about.license"),
-      value: "https://github.com/yuh-G/rikkahub-desktop/blob/master/LICENSE",
+      value: `https://github.com/${upstreamRepo}/blob/master/LICENSE`,
       icon: FileClock,
       onClick: () =>
-        void openExternal("https://github.com/yuh-G/rikkahub-desktop/blob/master/LICENSE"),
+        void openExternal(`https://github.com/${upstreamRepo}/blob/master/LICENSE`),
       action: undefined,
+      repo: undefined,
     },
   ];
   return (
@@ -233,9 +272,9 @@ export function AboutSection() {
                       )}
                       {t("settings:about.check_update")}
                     </Button>
-                  ) : row.action === "star" ? (
+                  ) : row.action === "star" && row.repo ? (
                     <>
-                      {isStarred ? (
+                      {starredRepos[row.repo] ? (
                         <span
                           role="status"
                           aria-live="polite"
@@ -252,11 +291,11 @@ export function AboutSection() {
                           className="ml-2 shrink-0"
                           onClick={(event) => {
                             event.stopPropagation();
-                            void handleStarClick();
+                            void handleStarClick(row.repo);
                           }}
-                          disabled={starring}
+                          disabled={starringRepo !== null}
                         >
-                          {starring ? (
+                          {starringRepo === row.repo ? (
                             <Loader2 className="size-3.5 animate-spin" />
                           ) : (
                             <Star className="size-3.5" />

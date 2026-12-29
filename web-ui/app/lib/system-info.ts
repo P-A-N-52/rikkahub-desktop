@@ -73,6 +73,11 @@ export function isLinuxPlatform(): boolean {
   return getSystemInfoSnapshot().platform === "linux";
 }
 
+/** 是否 macOS 平台。 */
+export function isMacPlatform(): boolean {
+  return getSystemInfoSnapshot().platform === "macos";
+}
+
 /** macOS 由原生红黄绿按钮负责窗控,不渲染自绘 [- □ ×];浏览器不接管窗口控制。 */
 export function usesCustomWindowControls(): boolean {
   return isTauriEnvironment() && getSystemInfoSnapshot().platform !== "macos";
